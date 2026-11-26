@@ -2373,29 +2373,57 @@ async fn fetch_balance(
     axum::extract::State(state): axum::extract::State<AppState>,
     axum::Json(body): axum::Json<serde_json::Value>,
 ) -> Result<axum::Json<serde_json::Value>, (axum::http::StatusCode, String)> {
-    let url = body.get("balance_url").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-    let api_key = body.get("api_key").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let provider_id = body.get("provider_id").and_then(|v| v.as_str()).unwrap_or("");
+    let url = body
+        .get("balance_url")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let api_key = body
+        .get("api_key")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let provider_id = body
+        .get("provider_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
     if url.is_empty() {
-        return Err((axum::http::StatusCode::BAD_REQUEST, "未配置余额地址，不支持查询".into()));
+        return Err((
+            axum::http::StatusCode::BAD_REQUEST,
+            "未配置余额地址，不支持查询".into(),
+        ));
     }
     let mut key = api_key;
-    if key.is_empty() && !provider_id.is_empty() {
-        if let Ok(Some(p)) = state.store.channels.get_provider(provider_id).await {
-            key = crate::crypto::decrypt_or_plain(&state.store.cipher, &p.api_key);
-        }
+    if key.is_empty()
+        && let Ok(Some(p)) = state.store.channels.get_provider(provider_id).await
+    {
+        key = crate::crypto::decrypt_or_plain(&state.store.cipher, &p.api_key);
     }
     if key.is_empty() {
         return Err((axum::http::StatusCode::BAD_REQUEST, "缺少 API Key".into()));
     }
     let client = reqwest::Client::new();
-    let resp = client.get(&url).bearer_auth(&key).send().await
-        .map_err(|e| (axum::http::StatusCode::BAD_GATEWAY, format!("请求失败: {}", e.without_url())))?;
+    let resp = client
+        .get(&url)
+        .bearer_auth(&key)
+        .send()
+        .await
+        .map_err(|e| {
+            (
+                axum::http::StatusCode::BAD_GATEWAY,
+                format!("请求失败: {}", e.without_url()),
+            )
+        })?;
     let status = resp.status();
     let text = resp.text().await.unwrap_or_default();
     if !status.is_success() {
-        return Err((axum::http::StatusCode::BAD_GATEWAY, format!("上游返回 {status}: {text}")));
+        return Err((
+            axum::http::StatusCode::BAD_GATEWAY,
+            format!("上游返回 {status}: {text}"),
+        ));
     }
-    let value: serde_json::Value = serde_json::from_str(&text).unwrap_or(serde_json::Value::String(text));
+    let value: serde_json::Value =
+        serde_json::from_str(&text).unwrap_or(serde_json::Value::String(text));
     Ok(axum::Json(value))
 }

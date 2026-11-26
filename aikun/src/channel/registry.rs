@@ -329,7 +329,7 @@ mod tests {
                 note: String::new(),
                 website_url: String::new(),
                 channel_kind: String::new(),
-            balance_url: String::new(),
+                balance_url: String::new(),
             })
         };
 
@@ -443,7 +443,7 @@ mod tests {
                 note: String::new(),
                 website_url: String::new(),
                 channel_kind: String::new(),
-            balance_url: String::new(),
+                balance_url: String::new(),
             })
         };
         let snap = TopologySnapshot {
