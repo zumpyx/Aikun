@@ -1,7 +1,7 @@
 // 渠道管理:预设点选 + 单建/批量共用表单 + 列表操作(providers.js 迁移;
 // 旧版"单建/批量两份重复表单"在此合并为一个组件,roadmap 阶段 4 的
 // providers.js 弹窗去重随之完成)
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { api, errMsg, type Page } from '@/lib/api'
 import { healthLabel } from '@/lib/utils'
@@ -185,7 +185,9 @@ function ProviderForm({
       protocol: proto,
       proxy_url: form.proxy.trim(),
       channel_kind: preset && 'kind' in preset ? preset.kind : form.kind,
-      provider_id: editing?.id ?? null,
+      // provider_id 只在编辑态带（回退库存密钥/代理）。生成路由按 spec 校验，
+      // 该字段是非空 string：新建态发 null 会被 422 request_validation_failed 拒绝。
+      ...(editing?.id ? { provider_id: editing.id } : {}),
     })
     if (r.ok && (r.data.models ?? []).length > 0) {
       const text = r.data.models!.join(', ')
@@ -195,15 +197,20 @@ function ProviderForm({
     }
   }
 
-  const onKeyChange = (v: string) => {
-    setForm((f) => ({ ...f, key: v }))
-    // 填入 Key 后防抖自动拉取(人手改过模型框则不覆盖)
-    window.clearTimeout((window as unknown as { __kTimer?: number }).__kTimer)
-    ;(window as unknown as { __kTimer?: number }).__kTimer = window.setTimeout(() => {
+  const onKeyChange = (v: string) => setForm((f) => ({ ...f, key: v }))
+
+  // 填入 Key 后防抖自动拉取(人手改过模型框则不覆盖)。放在 effect 里:
+  // onChange 的闭包拿到的是变更前那次渲染的 form(粘贴时 Key 还是空串),
+  // 从那里调 pullModels 会被"Key 太短"的前置判断拦掉,自动拉取从不触发。
+  // 只跟 key 变化触发;pullModels 用的是 key 变化那次渲染的表单值。
+  useEffect(() => {
+    if (!form.key.trim()) return
+    const t = window.setTimeout(() => {
       const manual = form.models.trim() && form.models.trim() !== form.modelsAuto
       if (!manual) void pullModels()
     }, 600)
-  }
+    return () => window.clearTimeout(t)
+  }, [form.key])
 
   const pullBalance = async () => {
     const url = preset && 'balance_url' in preset ? preset.balance_url : form.balanceUrl.trim()
@@ -213,7 +220,7 @@ function ProviderForm({
     const r = await api<Record<string, unknown>>('POST', '/api/providers/fetch-balance', {
       balance_url: url,
       api_key: apiKey,
-      provider_id: editing?.id ?? null,
+      ...(editing?.id ? { provider_id: editing.id } : {}),
     })
     if (r.ok) {
       const infos = (r.data as { balance_infos?: Array<{ currency?: string; total_balance?: string }> }).balance_infos
