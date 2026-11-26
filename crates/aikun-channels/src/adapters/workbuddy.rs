@@ -22,6 +22,10 @@ impl ChannelAdapter for WorkBuddyAdapter {
         "WorkBuddy(实验)"
     }
 
+    fn is_proxy_app(&self) -> bool {
+        true
+    }
+
     fn description(&self) -> &'static str {
         "占位实现:暂按 OpenAI 兼容协议转发,待接入 WorkBuddy 真实协议"
     }

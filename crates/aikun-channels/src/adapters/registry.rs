@@ -59,6 +59,16 @@ impl ChannelRegistry {
         kind.is_empty() || self.adapters.contains_key(kind)
     }
 
+    /// 反代应用渠道的类型集(按 kind 排序):管理面的标准 / 反代两页按它
+    /// 划分,来源是各适配器的 `is_proxy_app`。
+    pub fn proxy_kinds(&self) -> Vec<&'static str> {
+        self.adapters
+            .values()
+            .filter(|a| a.is_proxy_app())
+            .map(|a| a.kind())
+            .collect()
+    }
+
     /// 按 kind 取适配器;空串或未注册(例如库是更新版本的二进制写的)
     /// 一律回退 generic,保证存量渠道照常可用。
     pub fn resolve(&self, kind: &str) -> Arc<dyn ChannelAdapter> {
@@ -131,6 +141,24 @@ mod tests {
         assert!(reg.is_valid_kind("workbuddy"));
         assert!(reg.is_valid_kind("zcode"));
         assert!(!reg.is_valid_kind("nope"));
+    }
+
+    /// 管理面分类用的反代类型集 = 自声明为反代应用的适配器;标准协议适配器
+    /// (generic / deepseek)不在其中。
+    #[test]
+    fn proxy_kinds_come_from_adapters() {
+        let reg = ChannelRegistry::builtin();
+        assert_eq!(
+            reg.proxy_kinds(),
+            vec![
+                "bigmodel-plan",
+                "minimax-code",
+                "qoder",
+                "workbuddy",
+                "zai-plan",
+                "zcode",
+            ]
+        );
     }
 
     /// 自定义适配器可以覆写 URL、鉴权与请求体,其余走默认实现。

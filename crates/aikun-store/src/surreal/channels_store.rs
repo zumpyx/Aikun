@@ -1568,12 +1568,14 @@ impl ChannelStore for SurrealChannels {
         limit: i64,
         offset: i64,
     ) -> Result<(i64, Vec<Provider>), StoreError> {
-        // 管理视图分类(2026-11-18 渠道拆分):standard = channel_kind
-        // 空/generic;proxy = 其余(zcode/workbuddy/…)。谓词为静态枚举
-        // 展开(无用户输入),拼入安全;排序/分页不变。
+        // 管理视图分类(2026-11-18 渠道拆分):按渠道类型的适配器是否为「反代
+        // 应用」划分——反代页 = zcode / minimax-code / …(注册表 proxy_kinds),
+        // 标准渠道页 = 其余(通用、DeepSeek 等)。空串与未注册类型(更新版本
+        // 二进制写入)同归标准页,与 registry().resolve 的 generic 回退同口径。
+        // 类型集来自编译期注册表,以参数绑定,不拼进 SQL。
         let cond = match category {
-            Some("standard") => " WHERE (channel_kind = '' OR channel_kind = 'generic')",
-            Some("proxy") => " WHERE (channel_kind != '' AND channel_kind != 'generic')",
+            Some("standard") => " WHERE (channel_kind NOT IN $cats)",
+            Some("proxy") => " WHERE (channel_kind IN $cats)",
             Some(other) => return Err(StoreError::Failed(format!("未知分类 {other}"))),
             None => "",
         };
@@ -1600,10 +1602,16 @@ impl ChannelStore for SurrealChannels {
         count.push_str(" GROUP ALL;");
         sql.push('\n');
         sql.push_str(&count);
-        let mut res = self
-            .handle
-            .db()
-            .query(sql.as_str())
+        let mut req = self.handle.db().query(sql.as_str());
+        if category.is_some() {
+            let cats: Vec<String> = aikun_channels::registry()
+                .proxy_kinds()
+                .into_iter()
+                .map(str::to_string)
+                .collect();
+            req = req.bind(("cats", cats));
+        }
+        let mut res = req
             .bind(("limit", limit))
             .bind(("offset", offset))
             .await
@@ -2707,6 +2715,55 @@ mod tests {
             );
             // 幂等:下次启动再跑一遍不报错。
             store.handle.ensure_schema().await.expect("幂等");
+        });
+    }
+
+    /// 管理视图分类:按适配器是否为反代应用划分,而不是"channel_kind 非空
+    /// 即反代"。回归——DeepSeek 预设有了自己的 channel_kind 之后被旧谓词划进
+    /// 反代页,在标准渠道页建完就"消失"。
+    #[test]
+    fn category_splits_by_adapter_not_by_kind_presence() {
+        big_stack(async {
+            let store = fixture().await;
+            for (id, kind) in [
+                ("p-generic", ""),
+                ("p-deepseek", "deepseek"),
+                ("p-zcode", "zcode"),
+                // 更新版本二进制写入的未知类型:按 generic 回退归标准页
+                ("p-unknown", "from-the-future"),
+            ] {
+                store
+                    .insert_provider_stored(
+                        id,
+                        &StoredProviderConfig {
+                            name: id.into(),
+                            openai_base_url: "http://up".into(),
+                            channel_kind: kind.into(),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .unwrap();
+            }
+            let ids = |rows: Vec<aikun_channels::Provider>| {
+                rows.into_iter().map(|p| p.id).collect::<Vec<_>>()
+            };
+            let (total, standard) = store
+                .list_providers_by_priority(Some("standard"), None, 100, 0)
+                .await
+                .unwrap();
+            assert_eq!(total, 3);
+            assert_eq!(
+                ids(standard),
+                ["p-deepseek", "p-generic", "p-unknown"],
+                "通用 / DeepSeek / 未知类型归标准页"
+            );
+            let (total, proxy) = store
+                .list_providers_by_priority(Some("proxy"), None, 100, 0)
+                .await
+                .unwrap();
+            assert_eq!(total, 1);
+            assert_eq!(ids(proxy), ["p-zcode"], "只有反代应用归反代页");
         });
     }
 

@@ -54,6 +54,14 @@ pub trait ChannelAdapter: Send + Sync + 'static {
         false
     }
 
+    /// 是否为「反代应用」渠道。管理面按它把渠道分成两页:反代应用
+    /// (zcode / minimax-code / …)归反代页,其余(通用、DeepSeek 等)归标准
+    /// 渠道页。默认 false;分类表由 [`ChannelRegistry::proxy_kinds`] 从这里
+    /// 推导,新增渠道类型不需要再改分类 SQL。
+    fn is_proxy_app(&self) -> bool {
+        false
+    }
+
     /// 给定上游协议的端点路径(相对 Base URL)。
     fn endpoint_path(&self, protocol: Protocol) -> &'static str {
         default_endpoint_path(protocol)

@@ -29,6 +29,10 @@ impl ChannelAdapter for ZaiPlanAdapter {
         "Z.ai Coding Plan(API Key)"
     }
 
+    fn is_proxy_app(&self) -> bool {
+        true
+    }
+
     fn description(&self) -> &'static str {
         "国际区 GLM Coding Plan 的 API Key 形态:Key 在 z.ai 平台签发,\
          Base URL 填 https://api.z.ai/api/anthropic,只勾选 Anthropic 协议;\

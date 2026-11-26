@@ -25,6 +25,10 @@ impl ChannelAdapter for BigModelPlanAdapter {
         "BigModel Coding Plan(API Key)"
     }
 
+    fn is_proxy_app(&self) -> bool {
+        true
+    }
+
     fn description(&self) -> &'static str {
         "国内区 GLM Coding Plan 的 API Key 形态:Key 在智谱开放平台\
          (bigmodel.cn)签发,Base URL 填 https://open.bigmodel.cn/api/anthropic,\

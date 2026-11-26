@@ -115,6 +115,10 @@ impl ChannelAdapter for ZcodeAdapter {
         "ZCode(GLM Coding Plan)"
     }
 
+    fn is_proxy_app(&self) -> bool {
+        true
+    }
+
     fn description(&self) -> &'static str {
         "智谱 ZCode 订阅渠道:API Key 填 ZCode 客户端 JWT(登录后从客户端复制),\
          只勾选 Anthropic 协议,Base URL 填 https://zcode.z.ai。国内账号自动走\

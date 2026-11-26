@@ -46,6 +46,10 @@ impl ChannelAdapter for MiniMaxCodeAdapter {
         "MiniMax Code"
     }
 
+    fn is_proxy_app(&self) -> bool {
+        true
+    }
+
     fn description(&self) -> &'static str {
         "MiniMax Code 订阅反代。API Key 填 managed-login 的 access token，\
          只勾选 Anthropic。国内 Base 填 https://agent.minimax.cn/mavis/api/v1/llm/v1"
