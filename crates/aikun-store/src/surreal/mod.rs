@@ -436,6 +436,12 @@ pub const SCHEMA_SURQL: &str = r#"
     DEFINE FIELD IF NOT EXISTS proxy_url ON TABLE provider TYPE string DEFAULT '';
     DEFINE FIELD IF NOT EXISTS note ON TABLE provider TYPE string DEFAULT '';
     DEFINE FIELD IF NOT EXISTS website_url ON TABLE provider TYPE string DEFAULT '';
+    // 余额地址(可选)。建行 / 改行 SQL 必写这一列,漏定义 = 建任何渠道都失败
+    // (fa5aef7 加列时只改了 SQL)。MIGRATE 子句不能省:provider 表已有行时,
+    // 引擎拒绝不带迁移的 NOT NULL 字段定义;存量行没有这个字段,回填空串,
+    // 与 DEFAULT 一致。变换必须是常量(或另带 FALLBACK):引擎只对"不可能
+    // 失败且结果必合定义"的变换免 FALLBACK,`$value ?? ''` 不在其列。
+    DEFINE FIELD IF NOT EXISTS balance_url ON TABLE provider TYPE string DEFAULT '' MIGRATE EXISTING ROWS AS balance_url_backfill USING '';
     DEFINE FIELD IF NOT EXISTS created_at ON TABLE provider TYPE datetime DEFAULT time::now();
     DEFINE FIELD IF NOT EXISTS updated_at ON TABLE provider TYPE datetime DEFAULT time::now();
     DEFINE INDEX IF NOT EXISTS idx_provider_key_hash ON TABLE provider FIELDS key_hash;

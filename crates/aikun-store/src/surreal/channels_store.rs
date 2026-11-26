@@ -2596,6 +2596,120 @@ mod tests {
         });
     }
 
+    /// 加列回归:建行 SQL 写 `balance_url` 而 DDL 漏定义,曾让建任何渠道都
+    /// 失败(fa5aef7)。这里摆出**存量库升级**的真实形态——provider 表已有
+    /// 行、但还没有这一列——再跑新二进制启动时的幂等 DDL:SurrealDB 4 拒绝
+    /// 给有行的 schemafull 表定义不带迁移子句的 NOT NULL 字段,所以 DDL 带
+    /// `MIGRATE EXISTING ROWS`。升级后存量行回填空串,建行 / 改行 / 回读照常。
+    #[test]
+    fn ensure_schema_adds_balance_url_to_populated_provider_table() {
+        big_stack(async {
+            // 加列之前的库:用去掉 balance_url 定义行的 SCHEMA_SURQL 建库。
+            let old_schema = crate::surreal::SCHEMA_SURQL
+                .lines()
+                .filter(|l| !l.contains("balance_url ON TABLE provider"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert_ne!(
+                old_schema,
+                crate::surreal::SCHEMA_SURQL,
+                "旧 schema 必须真的去掉该列"
+            );
+            let ep = crate::surreal::Endpoint::parse("mem://").unwrap();
+            let handle = crate::surreal::SurrealHandle::connect(&ep).await.unwrap();
+            let store =
+                SurrealChannels::new(handle, crate::crypto::KeyCipher::from_secret("test-secret"));
+            let db = store.handle.db();
+            // 旧二进制的建行不写这一列;直接 SQL 摆一条存量渠道。
+            db.query(old_schema).await.unwrap().check().unwrap();
+            db.query("CREATE type::record('provider', $key) SET name = 'old', openai_base_url = 'http://up'")
+                .bind(("key", "prov-old"))
+                .await
+                .unwrap()
+                .check()
+                .unwrap();
+            let cfg = StoredProviderConfig {
+                name: "new".into(),
+                openai_base_url: "http://up".into(),
+                balance_url: "https://up.example/balance".into(),
+                ..Default::default()
+            };
+            // 前提自证:升级前建行必失败,且不带迁移子句的字段定义被引擎拒绝。
+            let err = store
+                .insert_provider_stored("prov-pre", &cfg)
+                .await
+                .expect_err("旧库缺列,建行必须失败")
+                .to_string();
+            assert!(err.contains("balance_url"), "got: {err}");
+            let err = db
+                .query("DEFINE FIELD balance_url ON TABLE provider TYPE string DEFAULT ''")
+                .await
+                .unwrap()
+                .check()
+                .expect_err("有行的 schemafull 表拒绝不带迁移子句的字段定义")
+                .to_string();
+            assert!(err.contains("MIGRATE EXISTING ROWS"), "got: {err}");
+
+            // 升级:新二进制启动时的幂等 DDL。
+            store.handle.ensure_schema().await.expect("ensure_schema");
+
+            // 存量行回填空串(与 DEFAULT 一致);此刻表里只有这一条。
+            let mut res = db
+                .query("SELECT balance_url FROM type::record('provider', $key)")
+                .bind(("key", "prov-old"))
+                .await
+                .unwrap();
+            let rows: Vec<serde_json::Value> = res.take(0).unwrap();
+            assert_eq!(rows[0]["balance_url"], "", "存量行回填");
+            assert_eq!(
+                store
+                    .read_provider_stored("prov-old")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .balance_url,
+                ""
+            );
+            // 升级后:建行、回读、改余额地址照常。
+            let created = store
+                .insert_provider_stored("prov-new", &cfg)
+                .await
+                .unwrap();
+            assert_eq!(created.balance_url, "https://up.example/balance");
+            assert_eq!(
+                store
+                    .get_provider("prov-new")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .balance_url,
+                "https://up.example/balance"
+            );
+            store
+                .apply_provider_patch(
+                    "prov-old",
+                    StoredProviderPatch {
+                        balance_url: Some("https://old.example/balance".into()),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                store
+                    .read_provider_stored("prov-old")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .balance_url,
+                "https://old.example/balance"
+            );
+            // 幂等:下次启动再跑一遍不报错。
+            store.handle.ensure_schema().await.expect("幂等");
+        });
+    }
+
     /// zcode_oauth 侧表:upsert 覆盖 + 读回 + 未见行 None + key_hash 定位。
     #[test]
     fn zcode_oauth_upsert_and_find() {
