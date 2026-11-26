@@ -121,10 +121,18 @@ pub fn valid_default_protocol(default: &str, protocols: &[String]) -> bool {
 }
 
 /// 协议列表中第一个可作默认的协议(调用前须经 has_defaultable_protocol 校验)。
+/// responses 只在没有 openai / anthropic 可选时才兜底:它复用 openai 的地址
+/// 与鉴权,但上游未必实现 Responses API(省略默认协议时落到 openai 而非
+/// responses)。
 pub fn first_defaultable_protocol(protocols: &[String]) -> String {
     protocols
         .iter()
-        .find(|p| DEFAULTABLE_PROTOCOLS.contains(&p.as_str()))
+        .find(|p| matches!(p.as_str(), "openai" | "anthropic"))
+        .or_else(|| {
+            protocols
+                .iter()
+                .find(|p| DEFAULTABLE_PROTOCOLS.contains(&p.as_str()))
+        })
         .cloned()
         .unwrap_or_else(|| "openai".to_string())
 }
@@ -317,10 +325,7 @@ pub(crate) mod tests {
 
         // responses 可单独成渠道，也可作默认协议
         assert!(has_defaultable_protocol(&[responses()]));
-        assert!(valid_default_protocol(
-            "responses",
-            &[responses()]
-        ));
+        assert!(valid_default_protocol("responses", &[responses()]));
         assert!(valid_default_protocol("openai", &[openai(), responses()]));
         // 默认必须已勾选
         assert!(!valid_default_protocol(

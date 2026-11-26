@@ -1148,10 +1148,12 @@ async fn admin_provider_responses_protocol_validation() {
         .unwrap();
     assert_eq!(r.status(), 201);
 
-    // responses 可单独成渠道，也可作默认协议
+    // responses 可单独成渠道，也可作默认协议。每个要建成功的渠道用不同
+    // key:同一 key 建第二个渠道会按 duplicate_key 被 409 拒绝。
     let r = create(json!({
         "protocols": ["responses"],
-        "default_protocol": "responses"
+        "default_protocol": "responses",
+        "api_key": "k-responses"
     }))
     .send()
     .await
@@ -1174,10 +1176,13 @@ async fn admin_provider_responses_protocol_validation() {
     assert_eq!(v["code"], "invalid_default_protocol");
 
     // 合法组合:省略默认时落到第一个可作默认的协议(openai 而非 responses)
-    let r = create(json!({"protocols": ["responses", "openai"]}))
-        .send()
-        .await
-        .unwrap();
+    let r = create(json!({
+        "protocols": ["responses", "openai"],
+        "api_key": "k-responses-openai"
+    }))
+    .send()
+    .await
+    .unwrap();
     assert_eq!(r.status(), 201);
     let v: Value = r.json().await.unwrap();
     assert_eq!(v["default_protocol"], "openai");

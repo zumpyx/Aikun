@@ -536,10 +536,12 @@ fn api_provider_type(s: &str) -> ProviderProviderType {
 }
 
 fn api_default_protocol(s: &str) -> ProviderDefaultProtocol {
-    if s == "anthropic" {
-        ProviderDefaultProtocol::Anthropic
-    } else {
-        ProviderDefaultProtocol::Openai
+    match s {
+        "anthropic" => ProviderDefaultProtocol::Anthropic,
+        // responses 可作默认协议(9806a59);spec 的出参枚举含 responses,
+        // 落到 else 会把库里的 responses 报成 openai。
+        "responses" => ProviderDefaultProtocol::Responses,
+        _ => ProviderDefaultProtocol::Openai,
     }
 }
 
