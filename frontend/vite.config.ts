@@ -2,9 +2,9 @@ import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 import path from 'node:path'
 
-// 构建产物提交进仓库(frontend/dist),由 aikun-admin 的 build.rs 在
-// cargo 构建时扫描生成 include_bytes! 资产表(与 aikun-openapi 生成物
-// 同一纪律:构建零外部工具)。改前端 → npm run build → 提交 dist。
+// 构建产物不入库(frontend/dist 被 .gitignore 忽略):aikun-admin 的 build.rs
+// 在 cargo 构建时跑 `npm run build` 并把 dist 嵌进二进制。改前端后直接
+// cargo build 即可。
 export default defineConfig({
   plugins: [react()],
   // 资产由后端 embed 后挂在 /static/* 服务,产物引用要用绝对前缀

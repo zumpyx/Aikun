@@ -1,0 +1,448 @@
+// 自定义渠道(通用表单)与 DeepSeek 的添加 / 编辑弹窗。传入内置定义时协议、
+// 地址由适配器决定,表单不展示;编辑态一律以库存值构造请求体,只发变更字段。
+// ZCode / MiniMax 的凭证是逐行粘贴批量建号,见 AccountBatchDialog;它们的编辑
+// 也走这里。
+import { useEffect, useState } from 'react'
+import { useQueryClient } from '@tanstack/react-query'
+import { api, errMsg } from '@/lib/api'
+import { Button } from '@/components/ui/button'
+import { Dialog, DialogContent } from '@/components/ui/dialog'
+import { Input, Textarea } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
+import { sonnerToast } from '@/lib/toast'
+import { PROXY_KEEP, ProxyField } from './ProxyField'
+import { QUICK_FILLS, type BuiltinDef, type QuickFill } from './registry'
+import type { ProviderDetail } from './types'
+
+interface FormState {
+  name: string
+  note: string
+  website: string
+  kind: string
+  protocols: string[]
+  defaultProtocol: string
+  urlOpenai: string
+  urlAnthropic: string
+  balanceUrl: string
+  key: string
+  models: string
+  priority: string
+  weight: string
+  retries: string
+  timeout: string
+  /** '' = 直连;PROXY_KEEP = 不改动;其余 = 代理 URL */
+  proxy: string
+  mapping: string
+  modelsAuto: string
+  modelsStatus: string
+  balanceStatus: string
+}
+
+const toInt = (v: string, d: number) => { const n = parseInt(v, 10); return Number.isNaN(n) ? d : n }
+const toNum = (v: string, d: number) => { const n = parseFloat(v); return Number.isNaN(n) ? d : n }
+const keyList = (v: string) => v.split('\n').map((s) => s.trim()).filter(Boolean)
+const modelList = (v: string) => v.split(',').map((s) => s.trim()).filter(Boolean)
+
+function initialForm(def: BuiltinDef | null, editing: ProviderDetail | null): FormState {
+  const protocols = editing?.protocols?.length ? editing.protocols : def ? [...def.protocols] : ['openai']
+  return {
+    name: editing?.name ?? def?.name ?? '',
+    note: editing?.note ?? '',
+    website: editing?.website_url ?? def?.website_url ?? '',
+    // 新建内置渠道落库为该内置类型;编辑态保持库存值不动
+    kind: editing
+      ? (editing.channel_kind && editing.channel_kind !== 'generic' ? editing.channel_kind : '')
+      : (def?.kind ?? ''),
+    protocols,
+    defaultProtocol: editing?.default_protocol || protocols[0],
+    urlOpenai: editing?.openai_base_url ?? def?.openai_base_url ?? '',
+    urlAnthropic: editing?.anthropic_base_url ?? def?.anthropic_base_url ?? '',
+    balanceUrl: editing?.balance_url ?? def?.balance_url ?? '',
+    key: '',
+    models: (editing?.models ?? []).join(', '),
+    priority: String(editing?.priority ?? 0),
+    weight: String(editing?.weight ?? 1.0),
+    retries: String(editing?.max_retries ?? 3),
+    timeout: String(editing?.timeout_secs ?? 120),
+    proxy: editing ? PROXY_KEEP : '',
+    mapping: editing?.model_mapping && Object.keys(editing.model_mapping).length > 0 ? JSON.stringify(editing.model_mapping) : '',
+    modelsAuto: '',
+    modelsStatus: def && !editing ? '填入 API Key 后会自动从官方拉取最新模型' : '',
+    balanceStatus: '',
+  }
+}
+
+function validate(form: FormState, batch: boolean, editing: ProviderDetail | null, def: BuiltinDef | null) {
+  if (!def && form.protocols.length === 0) return '请至少勾选一个支持协议'
+  if (!form.name.trim()) return batch ? '请填写基础名称' : '请填写名称'
+  if (batch && keyList(form.key).length === 0) return '请至少填写一个 API Key(每行一个)'
+  if (!batch && !editing && !form.key.trim()) return '请填写名称和 API Key'
+  if (!def) {
+    const hasOpenai = form.protocols.includes('openai') || form.protocols.includes('responses')
+    if (hasOpenai && !form.urlOpenai.trim()) return '已勾选 OpenAI/Responses 协议，请填写 Base URL'
+    if (form.protocols.includes('anthropic') && !form.urlAnthropic.trim()) return '已勾选 Anthropic 协议，请填写 Base URL'
+  }
+  return null
+}
+
+function buildBody(form: FormState, batch: boolean, def: BuiltinDef | null, editing: ProviderDetail | null): Record<string, unknown> {
+  // 新建内置渠道:协议 / 地址 / 余额地址取内置定义;编辑态一律用库存值。
+  const d = def && !editing ? def : null
+  const body: Record<string, unknown> = {
+    name: form.name.trim(),
+    // 备注带区域标记([国内])的内置渠道不开放改备注:原样带回,不进 diff。
+    note: def?.note && editing ? (editing.note ?? '') : form.note.trim(),
+    website_url: form.website.trim(),
+    channel_kind: form.kind,
+    protocols: d ? [...d.protocols] : form.protocols,
+    default_protocol: d ? d.default_protocol : form.defaultProtocol,
+    openai_base_url: d ? d.openai_base_url : form.urlOpenai.trim(),
+    anthropic_base_url: d ? d.anthropic_base_url : form.urlAnthropic.trim(),
+    balance_url: d ? (d.balance_url ?? '') : form.balanceUrl.trim(),
+    models: modelList(form.models),
+    priority: toInt(form.priority, 0),
+    weight: toNum(form.weight, 1.0),
+    max_retries: toInt(form.retries, 3),
+    timeout_secs: toInt(form.timeout, 120),
+    proxy_url: form.proxy,
+  }
+  if (batch) body.api_keys = keyList(form.key)
+  else body.api_key = form.key
+  if (form.mapping.trim()) body.model_mapping = JSON.parse(form.mapping)
+  else body.model_mapping = {}
+  return body
+}
+
+type BatchResult = {
+  providers: { id: string; name: string }[]
+  failed: { index: number; message?: string; code?: string }[]
+}
+
+export function ChannelFormDialog({ def, batch = false, editing = null, onOpenChange }: {
+  /** 内置定义;null = 自定义渠道(通用表单) */
+  def: BuiltinDef | null
+  /** 自定义渠道批量添加(每个 key 一个渠道) */
+  batch?: boolean
+  editing?: ProviderDetail | null
+  onOpenChange: (v: boolean) => void
+}) {
+  const qc = useQueryClient()
+  const [form, setForm] = useState(() => initialForm(def, editing))
+  const [busy, setBusy] = useState(false)
+  const [result, setResult] = useState<BatchResult | null>(null)
+  const [testResults, setTestResults] = useState<Record<string, string>>({})
+  // 备注带区域标记的内置渠道:名称即备注,不开放改备注
+  const noteLocked = !!def?.note
+  const invalidate = () => {
+    void qc.invalidateQueries({ queryKey: ['channels'] })
+    void qc.invalidateQueries({ queryKey: ['providers'] })
+  }
+
+  const save = async () => {
+    let body: Record<string, unknown>
+    try {
+      body = buildBody(form, batch, def, editing)
+    } catch {
+      return sonnerToast.error('模型重定向不是有效的 JSON')
+    }
+    const v = validate(form, batch, editing, def)
+    if (v) return sonnerToast.error(v)
+    setBusy(true)
+    try {
+      if (editing) {
+        // 「保持不变」不进请求;空串(直连)= 清除代理,参与 diff
+        if (body.proxy_url === PROXY_KEEP) delete body.proxy_url
+        // 只发变更字段
+        const upd: Record<string, unknown> = {}
+        for (const k of Object.keys(body)) {
+          const nv = typeof body[k] === 'object' && body[k] !== null ? JSON.stringify(body[k]) : String(body[k])
+          let old: unknown = (editing as unknown as Record<string, unknown>)[k]
+          if (old === null || old === undefined || old === '') {
+            old = typeof body[k] === 'object' && body[k] !== null ? (Array.isArray(body[k]) ? [] : {}) : ''
+          }
+          const ov = typeof old === 'object' && old !== null ? JSON.stringify(old) : String(old)
+          if (nv !== ov) upd[k] = body[k]
+        }
+        if (Object.keys(upd).length === 0) {
+          sonnerToast('没有修改')
+          return
+        }
+        const r = await api('PATCH', `/api/providers/${editing.id}`, upd)
+        if (!r.ok) return sonnerToast.error(errMsg(r))
+        sonnerToast.success('渠道已更新')
+        onOpenChange(false)
+        invalidate()
+      } else if (!batch) {
+        const r = await api('POST', '/api/providers', body)
+        if (!r.ok) return sonnerToast.error(errMsg(r))
+        sonnerToast.success('渠道已创建')
+        onOpenChange(false)
+        invalidate()
+      } else {
+        const r = await api<{ providers?: BatchResult['providers']; failed?: BatchResult['failed'] }>('POST', '/api/providers/batch', body)
+        if (!r.ok && !r.data.providers) return sonnerToast.error(errMsg(r) || '批量创建失败')
+        const res: BatchResult = { providers: r.data.providers ?? [], failed: r.data.failed ?? [] }
+        setResult(res)
+        invalidate()
+        // 逐个串行连通性测试,避免瞬时打满上游
+        for (const p of res.providers) {
+          setTestResults((t) => ({ ...t, [p.id]: '测试中…' }))
+          const tr = await api<{ status?: string; message?: string }>('POST', `/api/providers/${p.id}/tests`)
+          const ok = tr.ok && tr.data.status === 'healthy'
+          setTestResults((t) => ({ ...t, [p.id]: `${ok ? '✓ ' : '✗ '}${tr.data.message || tr.data.status || '测试失败'}` }))
+        }
+        invalidate()
+      }
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  if (result) {
+    return (
+      <Dialog open onOpenChange={(v) => { if (!v) onOpenChange(false) }}>
+        <DialogContent title={`批量创建完成:成功 ${result.providers.length} 个${result.failed.length ? `,失败 ${result.failed.length} 个` : ''}`}>
+          {result.failed.length > 0 && (
+            <div className="mb-2.5">
+              {result.failed.map((f) => <div key={f.index} className="text-xs text-destructive">第 {f.index + 1} 个 key:{f.message || f.code || '创建失败'}</div>)}
+            </div>
+          )}
+          <div className="max-h-72 overflow-auto text-xs">
+            {result.providers.map((p) => (
+              <div key={p.id} className={`py-1 ${testResults[p.id]?.startsWith('✓') ? 'text-emerald-600' : ''}`}>
+                {p.name} <span className={testResults[p.id]?.startsWith('✓') ? 'text-emerald-600' : testResults[p.id]?.startsWith('✗') ? 'text-destructive' : 'text-muted-foreground'}>{testResults[p.id] ?? '测试排队中…'}</span>
+              </div>
+            ))}
+          </div>
+          <div className="mt-4 flex justify-end">
+            <Button onClick={() => onOpenChange(false)}>关闭</Button>
+          </div>
+        </DialogContent>
+      </Dialog>
+    )
+  }
+
+  return (
+    <Dialog open onOpenChange={onOpenChange}>
+      <DialogContent title={editing ? `编辑 · ${editing.name}` : def ? `添加${def.label}渠道` : batch ? '批量添加自定义渠道' : '添加自定义渠道'}>
+        <form onSubmit={(e) => { e.preventDefault(); void save() }}>
+          <ChannelFormFields form={form} setForm={setForm} batch={batch} def={def} editing={editing} noteLocked={noteLocked} />
+          <div className="mt-4 flex justify-end gap-2">
+            <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>取消</Button>
+            <Button type="submit" disabled={busy}>
+              {busy ? '请稍候…' : editing ? '保存' : batch ? '批量创建' : '创建'}
+            </Button>
+          </div>
+        </form>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+function ChannelFormFields({ form, setForm, batch, def, editing, noteLocked }: {
+  form: FormState
+  setForm: (updater: (f: FormState) => FormState) => void
+  batch: boolean
+  def: BuiltinDef | null
+  editing: ProviderDetail | null
+  noteLocked: boolean
+}) {
+  const urlFor = (proto: string) => (proto === 'anthropic' ? form.urlAnthropic.trim() || form.urlOpenai.trim() : form.urlOpenai.trim() || form.urlAnthropic.trim())
+  const applyQuickFill = (q: QuickFill) => setForm((f) => {
+    // 只在名称 / 官网还是空或是别的常用地址的值时才覆盖
+    const isFillName = !f.name.trim() || QUICK_FILLS.some((x) => x.name === f.name.trim())
+    const isFillSite = !f.website.trim() || QUICK_FILLS.some((x) => x.website_url === f.website.trim())
+    return {
+      ...f,
+      defaultProtocol: q.protocol,
+      protocols: [q.protocol],
+      urlOpenai: q.protocol === 'anthropic' ? '' : q.base_url,
+      urlAnthropic: q.protocol === 'anthropic' ? q.base_url : '',
+      name: isFillName ? q.name : f.name,
+      website: isFillSite ? q.website_url : f.website,
+    }
+  })
+
+  const pullModels = async () => {
+    const proto = form.protocols.includes(form.defaultProtocol) ? form.defaultProtocol : 'openai'
+    const apiKey = batch ? keyList(form.key)[0] ?? '' : form.key.trim()
+    if (apiKey.length < 8 && !editing?.id) {
+      setForm((f) => ({ ...f, modelsStatus: def ? '填入 API Key 后会自动从官方拉取最新模型' : '' }))
+      return
+    }
+    if (!apiKey && !editing?.id) return
+    setForm((f) => ({ ...f, modelsStatus: '正在获取最新模型…' }))
+    const r = await api<{ models?: string[] }>('POST', '/api/providers/fetch-models', {
+      base_url: def ? (def.anthropic_base_url || def.openai_base_url) : urlFor(proto),
+      api_key: apiKey,
+      protocol: proto,
+      proxy_url: form.proxy === PROXY_KEEP ? '' : form.proxy.trim(),
+      channel_kind: def ? def.kind : form.kind,
+      // provider_id 只在编辑态带(回退库存密钥/代理)。生成路由按 spec 校验,
+      // 该字段是非空 string:新建态发 null 会被 422 request_validation_failed 拒绝。
+      ...(editing?.id ? { provider_id: editing.id } : {}),
+    })
+    if (r.ok && (r.data.models ?? []).length > 0) {
+      const text = r.data.models!.join(', ')
+      setForm((f) => ({ ...f, models: text, modelsAuto: text, modelsStatus: `已获取 ${r.data.models!.length} 个模型（官方当前列表）` }))
+    } else {
+      setForm((f) => ({ ...f, modelsStatus: errMsg(r) || '未能获取模型列表，可点「获取模型列表」重试' }))
+    }
+  }
+
+  // 填入 Key 后防抖自动拉取(人手改过模型框则不覆盖)。放在 effect 里:
+  // onChange 的闭包拿到的是变更前那次渲染的 form(粘贴时 Key 还是空串),
+  // 从那里调 pullModels 会被"Key 太短"的前置判断拦掉,自动拉取从不触发。
+  // 只跟 key 变化触发;pullModels 用的是 key 变化那次渲染的表单值。
+  useEffect(() => {
+    if (!form.key.trim()) return
+    const t = window.setTimeout(() => {
+      const manual = form.models.trim() && form.models.trim() !== form.modelsAuto
+      if (!manual) void pullModels()
+    }, 600)
+    return () => window.clearTimeout(t)
+  }, [form.key])
+
+  const pullBalance = async () => {
+    const url = def?.balance_url ?? form.balanceUrl.trim()
+    if (!url) return setForm((f) => ({ ...f, balanceStatus: '未配置余额地址，不支持查询' }))
+    const apiKey = batch ? keyList(form.key)[0] ?? '' : form.key.trim()
+    setForm((f) => ({ ...f, balanceStatus: '正在查询余额…' }))
+    const r = await api<Record<string, unknown>>('POST', '/api/providers/fetch-balance', {
+      balance_url: url,
+      api_key: apiKey,
+      ...(editing?.id ? { provider_id: editing.id } : {}),
+    })
+    if (r.ok) {
+      const infos = (r.data as { balance_infos?: Array<{ currency?: string; total_balance?: string }> }).balance_infos
+      const text = infos?.length
+        ? infos.map((i) => `${i.currency ?? ''} ${i.total_balance ?? ''}`.trim()).join(' · ')
+        : JSON.stringify(r.data)
+      setForm((f) => ({ ...f, balanceStatus: text || '已返回' }))
+    } else {
+      setForm((f) => ({ ...f, balanceStatus: errMsg(r) || '查询失败' }))
+    }
+  }
+
+  const activeFill = QUICK_FILLS.find((q) => q.base_url === form.urlOpenai.trim() && q.name === form.name.trim())
+
+  return (
+    <div className="space-y-3.5">
+      {def && (
+        <p className="text-xs text-muted-foreground">
+          {def.hint}
+          {def.docs_url && <> · <a className="text-primary hover:underline" href={def.docs_url} target="_blank" rel="noopener">文档</a></>}
+        </p>
+      )}
+      {!def && !editing && (
+        <div className="space-y-1.5">
+          <Label>常用地址(点一下自动填写,仍可修改)</Label>
+          <div className="flex flex-wrap gap-1.5">
+            {QUICK_FILLS.map((q) => (
+              <button
+                key={q.id}
+                type="button"
+                onClick={() => applyQuickFill(q)}
+                className={`rounded-full border px-3 py-1 text-xs font-medium transition-colors ${activeFill?.id === q.id ? 'border-primary bg-primary/10 text-primary' : 'border-border text-muted-foreground hover:bg-muted'}`}
+              >
+                {q.name}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+      <div className="grid grid-cols-2 gap-3">
+        <div className="space-y-1.5"><Label>名称{noteLocked ? '(即备注)' : ''}</Label><Input value={form.name} onChange={(e) => setForm((f) => ({ ...f, name: e.target.value }))} placeholder={batch ? '基础名称(自动编号 -01..)' : '例如: OpenAI'} /></div>
+        {!noteLocked && <div className="space-y-1.5"><Label>备注</Label><Input value={form.note} onChange={(e) => setForm((f) => ({ ...f, note: e.target.value }))} /></div>}
+      </div>
+      {noteLocked && (
+        <p className="text-xs text-muted-foreground">列表里显示的就是这个名称;自动生成的 zcode- 前缀名会在获取账号信息时回填为账号标识,手动改过后不再覆盖。</p>
+      )}
+      <div className="space-y-1.5"><Label>官网地址</Label><Input value={form.website} onChange={(e) => setForm((f) => ({ ...f, website: e.target.value }))} placeholder="https://..." /></div>
+      {!def && (
+        <>
+          <div className="space-y-2">
+            <Label>协议类型</Label>
+            <div className="flex flex-wrap gap-3 text-sm">
+              {([
+                ['openai', 'OpenAI 对话'],
+                ['responses', 'OpenAI Responses'],
+                ['anthropic', 'Anthropic'],
+              ] as const).map(([t, label]) => (
+                <label key={t} className="flex items-center gap-1.5">
+                  <input
+                    type="radio"
+                    checked={form.defaultProtocol === t}
+                    onChange={() => setForm((f) => ({
+                      ...f,
+                      protocols: [t],
+                      defaultProtocol: t,
+                    }))}
+                  />
+                  {label}
+                </label>
+              ))}
+            </div>
+          </div>
+          <div className="space-y-1.5">
+            <Label>Base URL</Label>
+            <Input
+              value={form.defaultProtocol === 'anthropic' ? form.urlAnthropic : form.urlOpenai}
+              onChange={(e) => setForm((f) => (
+                f.defaultProtocol === 'anthropic'
+                  ? { ...f, urlAnthropic: e.target.value, urlOpenai: '' }
+                  : { ...f, urlOpenai: e.target.value, urlAnthropic: '' }
+              ))}
+              placeholder={form.defaultProtocol === 'anthropic' ? 'https://api.anthropic.com' : 'https://api.example.com/v1'}
+            />
+          </div>
+          <div className="space-y-1.5">
+            <Label>余额地址（可选）</Label>
+            <Input
+              value={form.balanceUrl}
+              onChange={(e) => setForm((f) => ({ ...f, balanceUrl: e.target.value }))}
+              placeholder="不填则不支持查余额，例如 https://api.example.com/user/balance"
+            />
+          </div>
+        </>
+      )}
+      {batch ? (
+        <div className="space-y-1.5">
+          <Label>API Keys(每行一个,每个 key 建一个渠道)</Label>
+          <Textarea rows={4} className="font-mono text-xs" value={form.key} onChange={(e) => setForm((f) => ({ ...f, key: e.target.value }))} placeholder={'sk-aaa\nsk-bbb\nsk-ccc'} />
+        </div>
+      ) : (
+        <div className="space-y-1.5">
+          <Label>API Key{editing ? '（留空不修改）' : ''}</Label>
+          <Input type="password" value={form.key} onChange={(e) => setForm((f) => ({ ...f, key: e.target.value }))} placeholder={def?.keyPlaceholder ?? 'sk-...'} />
+        </div>
+      )}
+      <div className="space-y-1.5">
+        <Label>模型（逗号分隔）</Label>
+        <div className="flex gap-2">
+          <Input className="flex-1" value={form.models} onChange={(e) => setForm((f) => ({ ...f, models: e.target.value }))} placeholder="留空则在填写 Key 后自动获取" />
+          <Button type="button" variant="outline" className="shrink-0" onClick={() => void pullModels()}>获取模型列表</Button>
+        </div>
+        {form.modelsStatus && <p className="text-xs text-muted-foreground">{form.modelsStatus}</p>}
+      </div>
+      {(def?.balance_url || form.balanceUrl.trim()) && (
+        <div className="flex items-center gap-2">
+          <Button type="button" variant="outline" onClick={() => void pullBalance()}>查询余额</Button>
+          {form.balanceStatus && <span className="text-xs text-muted-foreground">{form.balanceStatus}</span>}
+        </div>
+      )}
+      <div className="grid grid-cols-4 gap-3">
+        <div className="space-y-1.5"><Label>优先级</Label><Input type="number" value={form.priority} onChange={(e) => setForm((f) => ({ ...f, priority: e.target.value }))} /></div>
+        <div className="space-y-1.5"><Label>权重</Label><Input type="number" step="0.1" value={form.weight} onChange={(e) => setForm((f) => ({ ...f, weight: e.target.value }))} /></div>
+        <div className="space-y-1.5"><Label>最大重试</Label><Input type="number" value={form.retries} onChange={(e) => setForm((f) => ({ ...f, retries: e.target.value }))} /></div>
+        <div className="space-y-1.5"><Label>超时(秒)</Label><Input type="number" value={form.timeout} onChange={(e) => setForm((f) => ({ ...f, timeout: e.target.value }))} /></div>
+      </div>
+      <ProxyField
+        initial={editing ? PROXY_KEEP : ''}
+        onChange={(v) => setForm((f) => ({ ...f, proxy: v ?? PROXY_KEEP }))}
+        hint={editing?.proxy_url ? `当前 ${editing.proxy_url}` : undefined}
+      />
+      <div className="space-y-1.5"><Label>模型重定向（可选，JSON 对象）</Label><Textarea value={form.mapping} onChange={(e) => setForm((f) => ({ ...f, mapping: e.target.value }))} placeholder='{"gpt-4": "gpt-4-turbo"}' /></div>
+    </div>
+  )
+}

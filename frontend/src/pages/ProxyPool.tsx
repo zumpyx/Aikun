@@ -1,5 +1,5 @@
 // 代理池管理:渠道出网代理(socks5/http)的统一目录。
-// 渠道的 proxy_url 是拷贝值——反代应用「批量添加」里从池中选用;
+// 渠道的 proxy_url 是拷贝值——渠道页添加 / 编辑渠道时从池中选用;
 // 删除池条目不影响存量渠道。传输层已支持 socks5/socks5h/http/https。
 import { useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
@@ -40,7 +40,7 @@ export default function ProxyPool() {
         <div>
           <h2 className="text-xl font-bold">代理</h2>
           <p className="text-sm text-muted-foreground">
-            渠道出网代理目录(socks5 / http);在反代应用「批量添加」里选用,删除不影响存量渠道
+            渠道出网代理目录(socks5 / http);在渠道页添加或编辑渠道时选用,删除不影响存量渠道
           </p>
         </div>
         <Button onClick={() => setAddOpen(true)}>+ 添加代理</Button>

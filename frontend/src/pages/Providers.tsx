@@ -1,627 +1,190 @@
-// 渠道管理:预设点选 + 单建/批量共用表单 + 列表操作(providers.js 迁移;
-// 旧版"单建/批量两份重复表单"在此合并为一个组件,roadmap 阶段 4 的
-// providers.js 弹窗去重随之完成)
+// 渠道管理(单页,按类型分区块):内置应用(ZCode 国内 / MiniMax Code 国内 /
+// DeepSeek)各自一个配置点,其余渠道走通用表单(原「反代应用」页已并入——
+// 账号信息、额度领取、签到、批量启停删、导入导出都在这里)。
 import { useEffect, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { api, errMsg, type Page } from '@/lib/api'
-import { healthLabel } from '@/lib/utils'
-import { sonnerToast } from '@/lib/toast'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
-import { Dialog, DialogContent } from '@/components/ui/dialog'
-import { Input, Textarea } from '@/components/ui/input'
-import { Label } from '@/components/ui/label'
-import { Table, TBody, TD, TH, THead, TR } from '@/components/ui/table'
+import { sonnerToast } from '@/lib/toast'
+import { ChannelTable } from './providers/ChannelTable'
+import { ChannelFormDialog } from './providers/ChannelFormDialog'
+import { AccountBatchDialog } from './providers/AccountBatchDialog'
+import { AddChannelDialog, type AddPick } from './providers/AddChannelDialog'
+import { OnlineLoginDialog } from './providers/OnlineLoginDialog'
+import { ChannelDetailDialog } from './providers/ChannelDetailDialog'
+import { ImportDialog } from './providers/ImportDialog'
+import { MiniMaxSchedule } from './providers/MiniMaxSchedule'
+import {
+  DEEPSEEK, MINIMAX_CN, ZCODE_CN,
+  builtinDefFor, sectionOf, type BuiltinDef, type SectionId,
+} from './providers/registry'
+import type { ProviderDetail } from './providers/types'
 
-// ---- 预设(providers.js PROVIDER_PRESETS 原样迁移)----
-const PRESETS = [
-  {
-    id: 'orcarouter', name: 'OrcaRouter', website_url: 'https://www.orcarouter.ai',
-    docs_url: 'https://docs.orcarouter.ai', protocols: ['openai', 'anthropic', 'responses'],
-    default_protocol: 'openai', openai_base_url: 'https://api.orcarouter.ai',
-    anthropic_base_url: 'https://api.orcarouter.ai', key_placeholder: 'sk-orca-...',
-  },
-  {
-    id: 'deepseek', name: 'DeepSeek', website_url: 'https://platform.deepseek.com',
-    docs_url: 'https://api-docs.deepseek.com/zh-cn/', protocols: ['openai'],
-    default_protocol: 'openai', openai_base_url: 'https://api.deepseek.com',
-    anthropic_base_url: '', key_placeholder: 'DeepSeek API Key', kind: 'deepseek',
-    balance_url: 'https://api.deepseek.com/user/balance',
-  },
-  {
-    id: 'glm', name: '智谱 GLM', website_url: 'https://bigmodel.cn',
-    docs_url: 'https://docs.bigmodel.cn/cn/api/introduction', protocols: ['openai'],
-    default_protocol: 'openai', openai_base_url: 'https://open.bigmodel.cn/api/paas/v4',
-    anthropic_base_url: '', key_placeholder: '智谱 API Key',
-  },
-  {
-    id: 'minimax', name: 'MiniMax', website_url: 'https://platform.minimaxi.com',
-    docs_url: 'https://platform.minimaxi.com/docs/api-reference/text-chat-openai',
-    protocols: ['openai', 'anthropic', 'responses'], default_protocol: 'openai',
-    openai_base_url: 'https://api.minimaxi.com/v1', anthropic_base_url: 'https://api.minimaxi.com/anthropic',
-    key_placeholder: 'MiniMax API Key',
-  },
-] as const
+/** 接口单页上限 200;超出部分不显示(页面顶部有提示)。 */
+const PAGE_SIZE = 200
 
-export interface ProviderDetail {
-  id: string
-  name: string
-  note?: string | null
-  website_url?: string | null
-  channel_kind?: string | null
-  protocols?: string[]
-  provider_type: string
-  default_protocol: string
-  openai_base_url: string
-  anthropic_base_url: string
-  balance_url?: string | null
-  api_key?: string
-  models: string[]
-  priority: number
-  weight: number
-  max_retries: number
-  timeout_secs: number
-  proxy_url?: string | null
-  model_mapping?: Record<string, string> | null
-  is_active: boolean
-  health_status: string
-  disabled_reason?: string | null
-  latency_ms: number
-}
-export interface KindRow { kind: string; label: string; description?: string; experimental?: boolean }
-
-const norm = (u: string | null | undefined) => (u ?? '').trim().replace(/\/+$/, '').toLowerCase()
-const presetByUrls = (o?: string | null, a?: string | null) =>
-  PRESETS.find((p) => norm(p.openai_base_url) === norm(o) && norm(p.anthropic_base_url) === norm(a)) ?? null
-const toInt = (v: string, d: number) => { const n = parseInt(v, 10); return Number.isNaN(n) ? d : n }
-const toNum = (v: string, d: number) => { const n = parseFloat(v); return Number.isNaN(n) ? d : n }
-
-// ---- 共用表单(单建/批量同一形状;batch 用多行 keys + api_keys)----
-interface FormState {
-  preset: string
-  name: string
-  note: string
-  website: string
-  kind: string
-  protocols: string[]
-  defaultProtocol: string
-  urlOpenai: string
-  urlAnthropic: string
-  balanceUrl: string
-  key: string
-  models: string
-  priority: string
-  weight: string
-  retries: string
-  timeout: string
-  proxy: string
-  mapping: string
-  modelsAuto: string
-  modelsStatus: string
-  balanceStatus: string
-}
-
-function initialForm(provider: ProviderDetail | null): FormState {
-  const protocols = provider?.protocols?.length ? provider.protocols : ['openai']
-  return {
-    preset: provider ? (presetByUrls(provider.openai_base_url, provider.anthropic_base_url)?.id ?? 'custom') : 'custom',
-    name: provider?.name ?? '',
-    note: provider?.note ?? '',
-    website: provider?.website_url ?? '',
-    kind: provider?.channel_kind && provider.channel_kind !== 'generic' ? provider.channel_kind : '',
-    protocols: [...protocols],
-    defaultProtocol: provider?.default_protocol || protocols[0],
-    urlOpenai: provider?.openai_base_url ?? '',
-    urlAnthropic: provider?.anthropic_base_url ?? '',
-    balanceUrl: provider?.balance_url ?? '',
-    key: '',
-    models: (provider?.models ?? []).join(', '),
-    priority: String(provider?.priority ?? 0),
-    weight: String(provider?.weight ?? 1.0),
-    retries: String(provider?.max_retries ?? 3),
-    timeout: String(provider?.timeout_secs ?? 120),
-    proxy: '',
-    mapping: provider?.model_mapping && Object.keys(provider.model_mapping).length > 0 ? JSON.stringify(provider.model_mapping) : '',
-    modelsAuto: '',
-    modelsStatus: '',
-    balanceStatus: '',
-  }
-}
-
-function ProviderForm({
-  form,
-  setForm,
-  batch,
-  kinds,
-  editing,
-}: {
-  form: FormState
-  setForm: (updater: (f: FormState) => FormState) => void
-  batch: boolean
-  kinds: KindRow[]
-  editing: ProviderDetail | null
-}) {
-  const preset = PRESETS.find((p) => p.id === form.preset)
-  const urlFor = (proto: string) => (proto === 'anthropic' ? form.urlAnthropic.trim() || form.urlOpenai.trim() : form.urlOpenai.trim() || form.urlAnthropic.trim())
-
-  const selectPreset = (id: string) => {
-    setForm((f) => {
-      const p = PRESETS.find((x) => x.id === id)
-      if (!p) return { ...f, preset: 'custom' }
-      const isPresetName = !f.name.trim() || PRESETS.some((x) => x.name === f.name.trim())
-      const isPresetSite = !f.website.trim() || PRESETS.some((x) => x.website_url === f.website.trim())
-      return {
-        ...f,
-        preset: id,
-        name: isPresetName ? p.name : f.name,
-        website: isPresetSite ? p.website_url : f.website,
-        protocols: [...p.protocols],
-        defaultProtocol: p.default_protocol,
-        urlOpenai: p.openai_base_url,
-        urlAnthropic: p.anthropic_base_url,
-        balanceUrl: 'balance_url' in p ? p.balance_url : '',
-        kind: 'kind' in p ? p.kind : '',
-        models: '',
-        modelsAuto: '',
-        modelsStatus: '填入 API Key 后会自动向官方拉取最新模型',
-        balanceStatus: '',
-      }
-    })
-  }
-
-  const pullModels = async () => {
-    const proto = form.protocols.includes(form.defaultProtocol) ? form.defaultProtocol : 'openai'
-    const apiKey = batch ? form.key.split('\n').map((s) => s.trim()).filter(Boolean)[0] || '' : form.key.trim()
-    if (apiKey.length < 8 && !editing?.id) {
-      setForm((f) => ({ ...f, modelsStatus: preset ? '填入 API Key 后会自动向官方拉取最新模型' : '' }))
-      return
-    }
-    if (!apiKey && !editing?.id) return
-    setForm((f) => ({ ...f, modelsStatus: '正在从官方获取最新模型…' }))
-    const r = await api<{ models?: string[] }>('POST', '/api/providers/fetch-models', {
-      base_url: preset ? preset.openai_base_url : urlFor(proto),
-      api_key: apiKey,
-      protocol: proto,
-      proxy_url: form.proxy.trim(),
-      channel_kind: preset && 'kind' in preset ? preset.kind : form.kind,
-      // provider_id 只在编辑态带（回退库存密钥/代理）。生成路由按 spec 校验，
-      // 该字段是非空 string：新建态发 null 会被 422 request_validation_failed 拒绝。
-      ...(editing?.id ? { provider_id: editing.id } : {}),
-    })
-    if (r.ok && (r.data.models ?? []).length > 0) {
-      const text = r.data.models!.join(', ')
-      setForm((f) => ({ ...f, models: text, modelsAuto: text, modelsStatus: `已获取 ${r.data.models!.length} 个模型（官方当前列表）` }))
-    } else {
-      setForm((f) => ({ ...f, modelsStatus: errMsg(r) || '未能获取模型列表，可点「获取模型列表」重试' }))
-    }
-  }
-
-  const onKeyChange = (v: string) => setForm((f) => ({ ...f, key: v }))
-
-  // 填入 Key 后防抖自动拉取(人手改过模型框则不覆盖)。放在 effect 里:
-  // onChange 的闭包拿到的是变更前那次渲染的 form(粘贴时 Key 还是空串),
-  // 从那里调 pullModels 会被"Key 太短"的前置判断拦掉,自动拉取从不触发。
-  // 只跟 key 变化触发;pullModels 用的是 key 变化那次渲染的表单值。
-  useEffect(() => {
-    if (!form.key.trim()) return
-    const t = window.setTimeout(() => {
-      const manual = form.models.trim() && form.models.trim() !== form.modelsAuto
-      if (!manual) void pullModels()
-    }, 600)
-    return () => window.clearTimeout(t)
-  }, [form.key])
-
-  const pullBalance = async () => {
-    const url = preset && 'balance_url' in preset ? preset.balance_url : form.balanceUrl.trim()
-    if (!url) return setForm((f) => ({ ...f, balanceStatus: '未配置余额地址，不支持查询' }))
-    const apiKey = batch ? form.key.split('\n').map((s) => s.trim()).filter(Boolean)[0] || '' : form.key.trim()
-    setForm((f) => ({ ...f, balanceStatus: '正在查询余额…' }))
-    const r = await api<Record<string, unknown>>('POST', '/api/providers/fetch-balance', {
-      balance_url: url,
-      api_key: apiKey,
-      ...(editing?.id ? { provider_id: editing.id } : {}),
-    })
-    if (r.ok) {
-      const infos = (r.data as { balance_infos?: Array<{ currency?: string; total_balance?: string }> }).balance_infos
-      const text = infos?.length
-        ? infos.map((i) => `${i.currency ?? ''} ${i.total_balance ?? ''}`.trim()).join(' · ')
-        : JSON.stringify(r.data)
-      setForm((f) => ({ ...f, balanceStatus: text || '已返回' }))
-    } else {
-      setForm((f) => ({ ...f, balanceStatus: errMsg(r) || '查询失败' }))
-    }
-  }
-
-  const kindRow = kinds.find((k) => (k.kind === 'generic' ? '' : k.kind) === form.kind)
-
-  return (
-    <div className="space-y-3.5">
-      <div className="space-y-1.5">
-        <Label>渠道</Label>
-        <div className="flex flex-wrap gap-1.5">
-          {[...PRESETS.map((p) => ({ id: p.id, label: p.name })), { id: 'custom', label: '自定义' }].map((it) => (
-            <button
-              key={it.id}
-              type="button"
-              onClick={() => selectPreset(it.id)}
-              className={`rounded-full border px-3 py-1 text-xs font-medium transition-colors ${
-                form.preset === it.id ? 'border-primary bg-primary/10 text-primary' : 'border-border text-muted-foreground hover:bg-muted'
-              }`}
-            >
-              {it.label}
-            </button>
-          ))}
-        </div>
-        <p className="text-xs text-muted-foreground">
-          {preset ? (
-            <>只需填写 API Key。协议和地址由渠道适配器决定。 <a className="text-primary hover:underline" href={preset.docs_url} target="_blank" rel="noopener">文档</a></>
-          ) : (
-            '自定义渠道需要选择一个协议并填写 Base URL。'
-          )}
-        </p>
-      </div>
-      <div className="grid grid-cols-2 gap-3">
-        <div className="space-y-1.5"><Label>名称</Label><Input value={form.name} onChange={(e) => setForm((f) => ({ ...f, name: e.target.value }))} placeholder={batch ? '基础名称(自动编号 -01..)' : '例如: OpenAI'} /></div>
-        <div className="space-y-1.5"><Label>备注</Label><Input value={form.note} onChange={(e) => setForm((f) => ({ ...f, note: e.target.value }))} /></div>
-      </div>
-      <div className="space-y-1.5"><Label>官网地址</Label><Input value={form.website} onChange={(e) => setForm((f) => ({ ...f, website: e.target.value }))} placeholder="https://..." /></div>
-      {!preset && (
-      <div className="space-y-1.5">
-        <Label>渠道类型(适配器)</Label>
-        <select className="h-9 w-full rounded-md border border-border bg-card px-3 text-sm" value={form.kind} onChange={(e) => setForm((f) => ({ ...f, kind: e.target.value }))}>
-          {kinds.map((k) => <option key={k.kind} value={k.kind === 'generic' ? '' : k.kind}>{k.label}</option>)}
-        </select>
-        {kindRow?.description && <p className="text-xs text-muted-foreground">{kindRow.experimental ? '⚠ ' : ''}{kindRow.description}</p>}
-      </div>
-      )}
-      {!preset ? (
-        <div className="space-y-2">
-          <Label>协议</Label>
-          <div className="flex flex-wrap gap-3 text-sm">
-            {([
-              ['openai', 'OpenAI 对话'],
-              ['responses', 'OpenAI Responses'],
-              ['anthropic', 'Anthropic'],
-            ] as const).map(([t, label]) => (
-              <label key={t} className="flex items-center gap-1.5">
-                <input
-                  type="radio"
-                  checked={form.defaultProtocol === t}
-                  onChange={() => setForm((f) => ({
-                    ...f,
-                    protocols: [t],
-                    defaultProtocol: t,
-                  }))}
-                />
-                {label}
-              </label>
-            ))}
-          </div>
-          <div className="space-y-1.5">
-            <Label>Base URL</Label>
-            <Input
-              value={form.defaultProtocol === 'anthropic' ? form.urlAnthropic : form.urlOpenai}
-              onChange={(e) => setForm((f) => (
-                f.defaultProtocol === 'anthropic'
-                  ? { ...f, urlAnthropic: e.target.value, urlOpenai: '' }
-                  : { ...f, urlOpenai: e.target.value, urlAnthropic: '' }
-              ))}
-              placeholder={form.defaultProtocol === 'anthropic' ? 'https://api.anthropic.com' : 'https://api.example.com/v1'}
-            />
-          </div>
-          <p className="text-xs text-muted-foreground">自定义渠道选一个协议，填地址和密钥即可。</p>
-          <div className="space-y-1.5">
-            <Label>余额地址（可选）</Label>
-            <Input
-              value={form.balanceUrl}
-              onChange={(e) => setForm((f) => ({ ...f, balanceUrl: e.target.value }))}
-              placeholder="不填则不支持查余额，例如 https://api.example.com/user/balance"
-            />
-          </div>
-        </div>
-      ) : null}
-      {batch ? (
-        <div className="space-y-1.5">
-          <Label>API Keys(每行一个,每个 key 建一个渠道)</Label>
-          <Textarea rows={4} className="font-mono text-xs" value={form.key} onChange={(e) => onKeyChange(e.target.value)} placeholder={'sk-aaa\nsk-bbb\nsk-ccc'} />
-        </div>
-      ) : (
-        <div className="space-y-1.5">
-          <Label>API Key{editing ? '（留空不修改）' : ''}</Label>
-          <Input type="password" value={form.key} onChange={(e) => onKeyChange(e.target.value)} placeholder={preset ? preset.key_placeholder : 'sk-...'} />
-        </div>
-      )}
-      <div className="space-y-1.5">
-        <Label>模型（逗号分隔）</Label>
-        <div className="flex gap-2">
-          <Input className="flex-1" value={form.models} onChange={(e) => setForm((f) => ({ ...f, models: e.target.value }))} placeholder="留空则在填写 Key 后自动获取" />
-          <Button type="button" variant="outline" className="shrink-0" onClick={() => void pullModels()}>获取模型列表</Button>
-        </div>
-        {form.modelsStatus && <p className="text-xs text-muted-foreground">{form.modelsStatus}</p>}
-      </div>
-      {(preset && 'balance_url' in preset && preset.balance_url) || form.balanceUrl.trim() ? (
-        <div className="space-y-1.5">
-          <div className="flex gap-2">
-            <Button type="button" variant="outline" className="shrink-0" onClick={() => void pullBalance()}>查询余额</Button>
-            {form.balanceStatus && <p className="self-center text-xs text-muted-foreground">{form.balanceStatus}</p>}
-          </div>
-        </div>
-      ) : null}
-      <div className="grid grid-cols-4 gap-3">
-        <div className="space-y-1.5"><Label>优先级</Label><Input type="number" value={form.priority} onChange={(e) => setForm((f) => ({ ...f, priority: e.target.value }))} /></div>
-        <div className="space-y-1.5"><Label>权重</Label><Input type="number" step="0.1" value={form.weight} onChange={(e) => setForm((f) => ({ ...f, weight: e.target.value }))} /></div>
-        <div className="space-y-1.5"><Label>最大重试</Label><Input type="number" value={form.retries} onChange={(e) => setForm((f) => ({ ...f, retries: e.target.value }))} /></div>
-        <div className="space-y-1.5"><Label>超时(秒)</Label><Input type="number" value={form.timeout} onChange={(e) => setForm((f) => ({ ...f, timeout: e.target.value }))} /></div>
-      </div>
-      <div className="space-y-1.5"><Label>代理{editing ? '（留空不修改）' : '（可选）'}</Label><Input value={form.proxy} onChange={(e) => setForm((f) => ({ ...f, proxy: e.target.value }))} placeholder="socks5://127.0.0.1:1080 或 http://127.0.0.1:8080" /></div>
-      <div className="space-y-1.5"><Label>模型重定向（可选，JSON 对象）</Label><Textarea value={form.mapping} onChange={(e) => setForm((f) => ({ ...f, mapping: e.target.value }))} placeholder='{"gpt-4": "gpt-4-turbo"}' /></div>
-    </div>
-  )
-}
-
-function validate(form: FormState, batch: boolean, editing: ProviderDetail | null): string | null {
-  const preset = PRESETS.find((p) => p.id === form.preset)
-  if (!preset && form.protocols.length === 0) return '请至少勾选一个支持协议'
-  if (!form.name.trim()) return batch ? '请填写基础名称' : '请填写名称'
-  if (batch && form.key.split('\n').map((s) => s.trim()).filter(Boolean).length === 0) return '请至少填写一个 API Key(每行一个)'
-  if (!batch && !editing && !form.key.trim()) return '请填写名称和 API Key'
-  if (!preset) {
-    const hasOpenai = form.protocols.includes('openai') || form.protocols.includes('responses')
-    if (hasOpenai && !form.urlOpenai.trim()) return '已勾选 OpenAI/Responses 协议，请填写 Base URL'
-    if (form.protocols.includes('anthropic') && !form.urlAnthropic.trim()) return '已勾选 Anthropic 协议，请填写 Base URL'
-  }
-  return null
-}
-
-function buildBody(form: FormState, batch: boolean): Record<string, unknown> {
-  const preset = PRESETS.find((p) => p.id === form.preset)
-  const body: Record<string, unknown> = {
-    name: form.name.trim(),
-    note: form.note.trim(),
-    website_url: form.website.trim(),
-    channel_kind: form.kind,
-    // 预设渠道的协议和地址由适配器决定，这里只占位，不作为调用依据。
-    protocols: preset ? [...preset.protocols] : form.protocols,
-    default_protocol: preset ? preset.default_protocol : form.defaultProtocol,
-    openai_base_url: preset ? preset.openai_base_url : form.urlOpenai.trim(),
-    anthropic_base_url: preset ? preset.anthropic_base_url : form.urlAnthropic.trim(),
-    balance_url: preset && 'balance_url' in preset ? preset.balance_url : form.balanceUrl.trim(),
-    models: form.models.split(',').map((s) => s.trim()).filter(Boolean),
-    priority: toInt(form.priority, 0),
-    weight: toNum(form.weight, 1.0),
-    max_retries: toInt(form.retries, 3),
-    timeout_secs: toInt(form.timeout, 120),
-    proxy_url: form.proxy.trim(),
-  }
-  if (batch) body.api_keys = form.key.split('\n').map((s) => s.trim()).filter(Boolean)
-  else body.api_key = form.key
-  if (form.mapping.trim()) body.model_mapping = JSON.parse(form.mapping)
-  else body.model_mapping = {}
-  return body
-}
-
-function ProviderModal({ editing, onOpenChange }: { editing: ProviderDetail | null; onOpenChange: (v: boolean) => void }) {
-  const appGroup = (editing as any)?._appGroup as ProviderDetail[] | undefined
-  if (appGroup) {
-    const enabled = appGroup.filter((p) => p.is_active).length
-    const maxPrio = Math.max(...appGroup.map((p) => p.priority), 0)
-    const models = Array.from(new Set(appGroup.flatMap((p) => p.models ?? [])))
-    const recentErrors = appGroup
-      .filter((p) => p.disabled_reason || p.health_status === 'down' || p.health_status === 'degraded')
-      .slice(0, 5)
-      .map((p) => `${p.name}: ${p.disabled_reason || healthLabel(p.health_status)}`)
-    return (
-      <Dialog open onOpenChange={onOpenChange}>
-        <DialogContent title={`${editing?.name} 摘要`}>
-          <div className="space-y-3 text-sm">
-            <div>账号数量：{appGroup.length}（启用 {enabled}）</div>
-            <div>组内最高优先级：{maxPrio}</div>
-            <div>健康度：{appGroup.filter((p) => p.health_status === 'healthy').length}/{appGroup.length} 健康</div>
-            <div>可用模型：{models.join(', ') || '-'}</div>
-            <div>
-              最近错误：
-              {recentErrors.length === 0 ? ' 无' : (
-                <ul className="mt-1 list-disc pl-4 text-xs text-destructive">
-                  {recentErrors.map((e, i) => <li key={i}>{e}</li>)}
-                </ul>
-              )}
-            </div>
-            <p className="text-xs text-muted-foreground">账号级配置与优先级请到「反代」页管理。此处优先级决定本应用整体与标准渠道的选路顺序。</p>
-          </div>
-          <div className="mt-4 flex justify-end">
-            <Button onClick={() => onOpenChange(false)}>关闭</Button>
-          </div>
-        </DialogContent>
-      </Dialog>
-    )
-  }
-  const qc = useQueryClient()
-  const [form, setForm] = useState(() => initialForm(editing))
-  const [busy, setBusy] = useState(false)
-  const kinds = useQuery({
-    queryKey: ['channel-kinds'],
-    queryFn: async () => {
-      const r = await api<Page<KindRow>>('GET', '/api/channel-kinds')
-      return r.ok && r.data.items ? r.data.items : [{ kind: 'generic', label: '通用', description: '' }]
-    },
-    staleTime: Infinity,
-  })
-  const save = async () => {
-    let body: Record<string, unknown>
-    try {
-      body = buildBody(form, false)
-    } catch {
-      return sonnerToast.error('模型重定向不是有效的 JSON')
-    }
-    const v = validate(form, false, editing)
-    if (v) return sonnerToast.error(v)
-    setBusy(true)
-    try {
-      if (editing) {
-        // proxy 留空 = 不修改(后端返回脱敏值,不回填);空串不参与 diff
-        if (!body.proxy_url) delete body.proxy_url
-        // 只发变更字段(与旧实现同一 diff 口径)
-        const upd: Record<string, unknown> = {}
-        for (const k of Object.keys(body)) {
-          const nv = typeof body[k] === 'object' && body[k] !== null ? JSON.stringify(body[k]) : String(body[k])
-          let old: unknown = (editing as unknown as Record<string, unknown>)[k]
-          if (old === null || old === undefined || old === '') {
-            old = typeof body[k] === 'object' && body[k] !== null ? (Array.isArray(body[k]) ? [] : {}) : ''
-          }
-          const ov = typeof old === 'object' && old !== null ? JSON.stringify(old) : String(old)
-          if (nv !== ov) upd[k] = body[k]
-        }
-        if (Object.keys(upd).length === 0) {
-          sonnerToast('没有修改')
-          return
-        }
-        const r = await api('PATCH', `/api/providers/${editing.id}`, upd)
-        if (!r.ok) return sonnerToast.error(errMsg(r))
-        sonnerToast.success('渠道已更新')
-      } else {
-        const r = await api('POST', '/api/providers', body)
-        if (!r.ok) return sonnerToast.error(errMsg(r))
-        sonnerToast.success('渠道已创建')
-      }
-      onOpenChange(false)
-      void qc.invalidateQueries({ queryKey: ['providers'] })
-    } finally {
-      setBusy(false)
-    }
-  }
-  return (
-    <Dialog open onOpenChange={onOpenChange}>
-      <DialogContent title={editing ? '编辑渠道' : '添加渠道'}>
-        <form onSubmit={(e) => { e.preventDefault(); void save() }}>
-          <ProviderForm form={form} setForm={setForm} batch={false} kinds={kinds.data ?? [{ kind: 'generic', label: '通用', description: '' }]} editing={editing} />
-          <div className="mt-4 flex justify-end gap-2">
-            <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>取消</Button>
-            <Button type="submit" disabled={busy}>{editing ? '保存' : '创建'}</Button>
-          </div>
-        </form>
-      </DialogContent>
-    </Dialog>
-  )
-}
-
-function BatchModal({ onOpenChange }: { onOpenChange: (v: boolean) => void }) {
-  const qc = useQueryClient()
-  const [form, setForm] = useState(() => initialForm(null))
-  const [busy, setBusy] = useState(false)
-  const [result, setResult] = useState<{ providers: { id: string; name: string }[]; failed: { index: number; message?: string; code?: string }[] } | null>(null)
-  const [testResults, setTestResults] = useState<Record<string, string>>({})
-  const kinds = useQuery({
-    queryKey: ['channel-kinds'],
-    queryFn: async () => {
-      const r = await api<Page<KindRow>>('GET', '/api/channel-kinds')
-      return r.ok && r.data.items ? r.data.items : [{ kind: 'generic', label: '通用', description: '' }]
-    },
-    staleTime: Infinity,
-  })
-
-  const save = async () => {
-    let body: Record<string, unknown>
-    try {
-      body = buildBody(form, true)
-    } catch {
-      return sonnerToast.error('模型重定向不是有效的 JSON')
-    }
-    const v = validate(form, true, null)
-    if (v) return sonnerToast.error(v)
-    setBusy(true)
-    try {
-      const r = await api<{ providers?: { id: string; name: string }[]; failed?: { index: number; message?: string; code?: string }[] }>('POST', '/api/providers/batch', body)
-      if (!r.ok && !r.data.providers) return sonnerToast.error(errMsg(r) || '批量创建失败')
-      setResult({ providers: r.data.providers ?? [], failed: r.data.failed ?? [] })
-      void qc.invalidateQueries({ queryKey: ['providers'] })
-      // 逐个串行连通性测试,避免瞬时打满上游
-      for (const p of r.data.providers ?? []) {
-        setTestResults((t) => ({ ...t, [p.id]: '测试中…' }))
-        const tr = await api<{ status?: string; message?: string }>('POST', `/api/providers/${p.id}/tests`)
-        const ok = tr.ok && tr.data.status === 'healthy'
-        setTestResults((t) => ({ ...t, [p.id]: `${ok ? '✓ ' : '✗ '}${tr.data.message || tr.data.status || '测试失败'}` }))
-      }
-      void qc.invalidateQueries({ queryKey: ['providers'] })
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  if (result) {
-    return (
-      <Dialog open onOpenChange={(v) => { if (!v) { onOpenChange(false) } }}>
-        <DialogContent title={`批量创建完成:成功 ${result.providers.length} 个${result.failed.length ? `,失败 ${result.failed.length} 个` : ''}`}>
-          {result.failed.length > 0 && (
-            <div className="mb-2.5">
-              {result.failed.map((f) => <div key={f.index} className="text-xs text-destructive">第 {f.index + 1} 个 key:{f.message || f.code || '创建失败'}</div>)}
-            </div>
-          )}
-          <div className="max-h-72 overflow-auto text-xs">
-            {result.providers.map((p) => (
-              <div key={p.id} className={`py-1 ${testResults[p.id]?.startsWith('✓') ? 'text-emerald-600' : ''}`}>
-                {p.name} <span className={testResults[p.id]?.startsWith('✓') ? 'text-emerald-600' : testResults[p.id]?.startsWith('✗') ? 'text-destructive' : 'text-muted-foreground'}>{testResults[p.id] ?? '测试排队中…'}</span>
-              </div>
-            ))}
-          </div>
-          <div className="mt-4 flex justify-end">
-            <Button onClick={() => onOpenChange(false)}>关闭</Button>
-          </div>
-        </DialogContent>
-      </Dialog>
-    )
-  }
-
-  return (
-    <Dialog open onOpenChange={onOpenChange}>
-      <DialogContent title="批量添加渠道">
-        <form onSubmit={(e) => { e.preventDefault(); void save() }}>
-          <ProviderForm form={form} setForm={setForm} batch kinds={kinds.data ?? [{ kind: 'generic', label: '通用', description: '' }]} editing={null} />
-          <div className="mt-4 flex justify-end gap-2">
-            <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>取消</Button>
-            <Button type="submit" disabled={busy}>{busy ? '创建中…' : '批量创建'}</Button>
-          </div>
-        </form>
-      </DialogContent>
-    </Dialog>
-  )
-}
+type Dialog =
+  | { kind: 'picker' }
+  | { kind: 'account'; def: BuiltinDef }
+  | { kind: 'form'; def: BuiltinDef | null; batch: boolean; editing: ProviderDetail | null }
+  | { kind: 'login'; def: BuiltinDef }
+  | { kind: 'detail'; id: string }
+  | { kind: 'import' }
 
 export default function Providers() {
   const qc = useQueryClient()
-  const [editModal, setEditModal] = useState<{ open: boolean; provider: ProviderDetail | null }>({ open: false, provider: null })
-  const [batchOpen, setBatchOpen] = useState(false)
+  const [dialog, setDialog] = useState<Dialog | null>(null)
+  const [selected, setSelected] = useState<Set<string>>(new Set())
   const [testing, setTesting] = useState<string | null>(null)
+  const [claiming, setClaiming] = useState<Set<string>>(new Set())
+  const [claimingAll, setClaimingAll] = useState(false)
 
   const list = useQuery({
-    queryKey: ['providers'],
-    queryFn: async () => (await api<Page<ProviderDetail>>('GET', '/api/providers?category=standard')).data.items ?? [],
+    queryKey: ['channels'],
+    queryFn: async () => {
+      const r = await api<Page<ProviderDetail>>('GET', `/api/providers?limit=${PAGE_SIZE}`)
+      return r.ok ? r.data : { items: [], total: 0 }
+    },
   })
-  const proxies = useQuery({
-    queryKey: ['proxies-all'],
-    queryFn: async () => (await api<Page<ProviderDetail>>('GET', '/api/providers?category=proxy&limit=200')).data.items ?? [],
-  })
+  const rows = list.data?.items ?? []
+  // 被删掉的渠道不再留在多选集合里(rows 每次渲染都是新数组,以 list.data 为准)
+  useEffect(() => {
+    setSelected((prev) => {
+      const next = new Set([...prev].filter((id) => rows.some((r) => r.id === id)))
+      return next.size === prev.size ? prev : next
+    })
+  }, [list.data])
   const invalidate = () => {
+    void qc.invalidateQueries({ queryKey: ['channels'] })
+    // 「模型」页的渠道缓存
     void qc.invalidateQueries({ queryKey: ['providers'] })
-    void qc.invalidateQueries({ queryKey: ['proxies-all'] })
   }
 
+  const groups: Record<SectionId, ProviderDetail[]> = { 'zcode-cn': [], 'minimax-code-cn': [], deepseek: [], other: [], custom: [] }
+  for (const p of rows) groups[sectionOf(p)].push(p)
+
+  // ---- 多选批量 ----
+  const toggleOne = (id: string) => setSelected((prev) => {
+    const next = new Set(prev)
+    if (next.has(id)) next.delete(id)
+    else next.add(id)
+    return next
+  })
+  // 本区块全选 / 取消全选(只动本区块的行)
+  const toggleAll = (items: ProviderDetail[]) => setSelected((prev) => {
+    const next = new Set(prev)
+    const all = items.every((p) => prev.has(p.id))
+    for (const p of items) all ? next.delete(p.id) : next.add(p.id)
+    return next
+  })
+  const bulk = useMutation({
+    mutationFn: async (p: { action: 'enable' | 'disable' | 'delete'; ids: string[] }) =>
+      await api<{ requested?: number; succeeded?: number; failed?: { code: string; message?: string }[] }>('POST', '/api/providers/bulk', p),
+    onSuccess: (r) => {
+      if (r.ok) {
+        sonnerToast.success(`批量操作完成:成功 ${r.data.succeeded ?? 0}/${r.data.requested ?? 0}`)
+        setSelected(new Set())
+        invalidate()
+      } else sonnerToast.error(errMsg(r))
+    },
+  })
+  const selIds = [...selected]
+  const bulkBtn = (action: 'enable' | 'disable' | 'delete', label: string, variant?: 'default' | 'destructive') => (
+    <Button size="sm" variant={variant ?? 'outline'} disabled={selected.size === 0 || bulk.isPending}
+      onClick={() => { if (action !== 'delete' || confirm(`确定删除所选 ${selected.size} 个渠道吗?(不可恢复)`)) bulk.mutate({ action, ids: selIds }) }}>
+      {label}{selected.size > 0 ? `(${selected.size})` : ''}
+    </Button>
+  )
+
+  // ---- 导出(全部渠道;文件含明文凭证) ----
+  const doExport = async () => {
+    const r = await fetch('/api/providers/export', { headers: { Authorization: `Bearer ${localStorage.getItem('token') ?? ''}` } })
+    if (!r.ok) {
+      sonnerToast.error('导出失败')
+      return
+    }
+    const blob = await r.blob()
+    const a = document.createElement('a')
+    a.href = URL.createObjectURL(blob)
+    a.download = `aikun-channels-${new Date().toISOString().slice(0, 10)}.json`
+    a.click()
+    URL.revokeObjectURL(a.href)
+    sonnerToast.success('已导出(⚠ 文件含明文凭证,仅可信环境存储)')
+  }
+
+  // ---- ZCode 领取闲时额度 ----
+  const doClaim = async (id: string, name: string) => {
+    setClaiming((prev) => new Set(prev).add(id))
+    const r = await api<{ claimed: string[]; skipped: string[]; problems: string[] }>('POST', `/api/providers/${id}/zcode/claim`)
+    setClaiming((prev) => {
+      const next = new Set(prev)
+      next.delete(id)
+      return next
+    })
+    if (!r.ok) {
+      sonnerToast.error(`${name} 领取失败:${errMsg(r)}`)
+      return
+    }
+    if (r.data.problems.length > 0) sonnerToast.warning(`${name} 领取存在问题:${r.data.problems.join(';')}`)
+    const parts: string[] = []
+    if (r.data.claimed.length > 0) parts.push(`已领取 ${r.data.claimed.join('、')}`)
+    if (r.data.skipped.length > 0) parts.push(`已持有 ${r.data.skipped.join('、')}`)
+    if (parts.length > 0) sonnerToast.success(`${name}:${parts.join(' · ')}`)
+    else if (r.data.problems.length === 0) sonnerToast.info(`${name}:当前没有可领的额度`)
+    invalidate()
+  }
+  const claimAll = async () => {
+    const targets = groups['zcode-cn'].filter((p) => p.channel_kind === 'zcode')
+    if (targets.length === 0) return sonnerToast.info('没有可领取的国内 ZCode 订阅渠道')
+    sonnerToast.info(`开始领取 ${targets.length} 个渠道的免费额度…`)
+    setClaimingAll(true)
+    try {
+      for (const p of targets) await doClaim(p.id, p.name)
+    } finally {
+      setClaimingAll(false)
+    }
+  }
+
+  // ---- 组优先级:整体平移,组内相对顺序保持 ----
+  const setGroupPriority = async (label: string, items: ProviderDetail[]) => {
+    const maxPrio = Math.max(...items.map((p) => p.priority), 0)
+    const input = prompt(`设置 ${label} 的优先级（当前最高 ${maxPrio}，组内相对顺序保持）`, String(maxPrio))
+    const parsed = parseInt(input ?? '', 10)
+    if (Number.isNaN(parsed)) return
+    const target = Math.min(100, Math.max(0, parsed))
+    let failed = 0
+    for (const p of items) {
+      const rel = maxPrio === 0 ? 0 : p.priority - maxPrio
+      // 接口范围 0..=100,越界会被校验层拒掉
+      const np = Math.min(100, Math.max(0, target + rel))
+      if (np === p.priority) continue
+      const r = await api('PATCH', `/api/providers/${p.id}`, { priority: np })
+      if (!r.ok) failed++
+    }
+    if (failed === 0) sonnerToast.success(`${label} 优先级已更新`)
+    else sonnerToast.warning(`${label} 优先级更新:${failed} 个失败`)
+    invalidate()
+  }
+
+  // ---- 自定义 / DeepSeek 的逐行操作 ----
   const toggle = useMutation({
     mutationFn: async (p: ProviderDetail) => ({ r: await api('PATCH', `/api/providers/${p.id}`, { is_active: !p.is_active }), active: !p.is_active }),
     onSuccess: ({ r, active }) => {
-      if (r.ok) { sonnerToast.success(active ? '渠道已启用' : '渠道已禁用'); void invalidate() } else sonnerToast.error(errMsg(r))
+      if (r.ok) { sonnerToast.success(active ? '渠道已启用' : '渠道已禁用'); invalidate() } else sonnerToast.error(errMsg(r))
     },
   })
   const duplicate = useMutation({
     mutationFn: async (id: string) => await api<{ name?: string }>('POST', `/api/providers/${id}/duplicates`),
     onSuccess: (r) => {
-      if (r.ok) { sonnerToast.success(`已创建副本: ${r.data.name || '新渠道'}`); void invalidate() } else sonnerToast.error('复制失败: ' + errMsg(r))
+      if (r.ok) { sonnerToast.success(`已创建副本: ${r.data.name || '新渠道'}`); invalidate() } else sonnerToast.error('复制失败: ' + errMsg(r))
     },
   })
   const del = useMutation({
     mutationFn: async (id: string) => await api('DELETE', `/api/providers/${id}`),
     onSuccess: (r) => {
-      if (r.ok) { sonnerToast.success('渠道已删除'); void invalidate() } else sonnerToast.error(errMsg(r))
+      if (r.ok) { sonnerToast.success('渠道已删除'); invalidate() } else sonnerToast.error(errMsg(r))
     },
   })
   const test = async (id: string) => {
@@ -630,133 +193,181 @@ export default function Providers() {
       const r = await api<{ status?: string; message?: string }>('POST', `/api/providers/${id}/tests`)
       if (r.ok) { if (r.data.status === 'healthy') sonnerToast.success(r.data.message || '测试完成'); else sonnerToast(r.data.message || '测试完成') }
       else sonnerToast.error('测试失败: ' + errMsg(r))
-      void invalidate()
+      invalidate()
     } finally {
       setTesting(null)
     }
   }
-  const openEdit = async (id: string) => {
-    const r = await api<ProviderDetail>('GET', `/api/providers/${id}`)
-    if (r.ok) setEditModal({ open: true, provider: r.data })
-    else sonnerToast.error(errMsg(r) || '加载渠道详情失败')
+  const openEdit = async (p: ProviderDetail) => {
+    const r = await api<ProviderDetail>('GET', `/api/providers/${p.id}`)
+    if (!r.ok) return sonnerToast.error(errMsg(r) || '加载渠道详情失败')
+    setDialog({ kind: 'form', def: builtinDefFor(r.data), batch: false, editing: r.data })
   }
 
-  const data = list.data ?? []
-  const allProxies = proxies.data ?? []
-  const isDomestic = (p: ProviderDetail) =>
-    p.channel_kind === 'bigmodel-plan' || (p.note ?? '').trim().startsWith('[国内]')
-  const cnGroup = allProxies.filter((p) => isDomestic(p) && p.channel_kind !== 'minimax-code')
-  const intGroup = allProxies.filter((p) => !isDomestic(p) && (p.channel_kind === 'zcode' || p.channel_kind === 'zai-plan'))
-  const cnMiniMax = allProxies.filter((p) =>
-    p.channel_kind === 'minimax-code' && (
-      (p.note ?? '').includes('国内') ||
-      (p.anthropic_base_url ?? '').includes('minimax.cn') ||
-      (p.openai_base_url ?? '').includes('minimax.cn')
-    ))
+  // 反代类账号:行操作只留详情 / 编辑(启停删走多选批量)
+  const accountActions = (p: ProviderDetail) => (<>
+    <Button size="sm" variant="outline" onClick={() => setDialog({ kind: 'detail', id: p.id })}>详情</Button>
+    <Button size="sm" variant="outline" onClick={() => void openEdit(p)}>编辑</Button>
+  </>)
+  const standardActions = (p: ProviderDetail) => (<>
+    <Button size="sm" variant="outline" onClick={() => setDialog({ kind: 'detail', id: p.id })}>详情</Button>
+    <Button size="sm" variant="outline" onClick={() => void openEdit(p)}>编辑</Button>
+    <Button size="sm" variant="outline" onClick={() => duplicate.mutate(p.id)}>复制</Button>
+    <Button size="sm" variant="outline" disabled={testing === p.id} onClick={() => void test(p.id)}>{testing === p.id ? '…' : '测试'}</Button>
+    <Button size="sm" variant={p.is_active ? 'outline' : 'default'} onClick={() => toggle.mutate(p)}>{p.is_active ? '禁用' : '启用'}</Button>
+    <Button size="sm" variant="destructive" onClick={() => { if (confirm('确定要删除此渠道吗？')) del.mutate(p.id) }}>删除</Button>
+  </>)
 
-  const renderAppRow = (label: string, items: ProviderDetail[], key: string) => {
-    if (items.length === 0) return null
-    const enabled = items.filter((p) => p.is_active)
-    const maxPrio = Math.max(...items.map((p) => p.priority), 0)
-    const models = Array.from(new Set(items.flatMap((p) => p.models ?? []))).slice(0, 4)
-    const healthy = items.filter((p) => p.health_status === 'healthy').length
-    return (
-      <TR key={key} className="bg-muted/30">
-        <TD><strong>{label}</strong> <Badge tone="muted">应用</Badge></TD>
-        <TD className="text-xs text-muted-foreground">反代应用 · {items.length} 账号</TD>
-        <TD className="text-xs">{models.join(', ') || '-'}</TD>
-        <TD>
-          <Badge tone={healthy === items.length ? 'success' : healthy > 0 ? 'warn' : 'destructive'}>
-            {healthy}/{items.length} 健康
-          </Badge>
-        </TD>
-        <TD>-</TD>
-        <TD>{maxPrio}</TD>
-        <TD>-</TD>
-        <TD>
-          <div className="flex flex-wrap gap-1.5">
-            <Button size="sm" variant="outline" onClick={() => setEditModal({ open: true, provider: { id: key, name: label, is_active: enabled.length > 0, priority: maxPrio, models, health_status: healthy === items.length ? 'healthy' : 'degraded', _appGroup: items } as any })}>摘要</Button>
-            <Button size="sm" variant="outline" onClick={async () => {
-              const input = prompt(`设置 ${label} 组优先级（当前最高 ${maxPrio}，组内相对顺序保持）`, String(maxPrio))
-              const target = parseInt(input ?? '', 10)
-              if (Number.isNaN(target)) return
-              for (const p of items) {
-                const rel = maxPrio === 0 ? 0 : p.priority - maxPrio
-                const np = target + rel
-                if (np !== p.priority) await api('PATCH', `/api/providers/${p.id}`, { priority: np })
-              }
-              sonnerToast.success(`${label} 组优先级已更新`)
-              invalidate()
-            }}>优先级</Button>
-          </div>
-        </TD>
-      </TR>
-    )
-  }
+  const onPick = (pick: AddPick) => setDialog(
+    pick.kind === 'account'
+      ? { kind: 'account', def: pick.def }
+      : { kind: 'form', def: pick.def, batch: pick.batch, editing: null },
+  )
+  const close = () => setDialog(null)
+  // 详情跟随列表刷新(「获取模型」写回后模型列表即时更新)
+  const detailTarget = dialog?.kind === 'detail' ? rows.find((r) => r.id === dialog.id) ?? null : null
+  const loading = list.isLoading
 
   return (
     <div className="space-y-4">
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-xl font-bold">渠道管理</h2>
-          <p className="text-sm text-muted-foreground">标准协议渠道与反代应用（CN-ZCode / INT-ZCode）同级，按优先级统一选路</p>
+          <p className="text-sm text-muted-foreground">内置应用与自定义渠道同级,按优先级统一选路</p>
         </div>
-        <div className="flex gap-2">
-          <Button variant="outline" onClick={() => setBatchOpen(true)}>批量添加</Button>
-          <Button onClick={() => setEditModal({ open: true, provider: null })}>+ 添加渠道</Button>
+        <div className="flex flex-wrap gap-2">
+          <Button variant="outline" onClick={() => void doExport()}>导出</Button>
+          <Button variant="outline" onClick={() => setDialog({ kind: 'import' })}>导入</Button>
+          <Button onClick={() => setDialog({ kind: 'picker' })}>+ 添加渠道</Button>
         </div>
       </div>
-      {editModal.open && <ProviderModal editing={editModal.provider} onOpenChange={(v) => setEditModal({ open: v, provider: null })} />}
-      {batchOpen && <BatchModal onOpenChange={setBatchOpen} />}
-      <Card>
-        <CardContent className="p-0">
-          {data.length === 0 && cnGroup.length === 0 && intGroup.length === 0 && cnMiniMax.length === 0 ? (
-            <div className="py-10 text-center text-sm text-muted-foreground">{list.isLoading ? '加载中...' : '暂无渠道，点击上方按钮添加'}</div>
-          ) : (
-            <Table>
-              <THead><TR><TH>名称</TH><TH>地址</TH><TH>模型</TH><TH>状态</TH><TH>延迟</TH><TH>优先级</TH><TH>权重</TH><TH>操作</TH></TR></THead>
-              <TBody>
-                {renderAppRow('CN-ZCode', cnGroup, 'app-cn-zcode')}
-                {renderAppRow('INT-ZCode', intGroup, 'app-int-zcode')}
-                {renderAppRow('CN-MiniMax-Code', cnMiniMax, 'app-cn-minimax')}
-                {data.map((p) => (
-                  <TR key={p.id}>
-                    <TD><strong>{p.name}</strong></TD>
-                    <TD className="max-w-56">
-                      <div className="flex items-center gap-1.5 truncate">
-                        {p.website_url
-                          ? /^https?:\/\//.test(p.website_url)
-                            ? <a href={p.website_url} target="_blank" rel="noopener" className="truncate text-primary hover:underline" title="官网地址">{p.website_url}</a>
-                            : <span className="truncate" title="官网地址">{p.website_url}</span>
-                          : '-'}
-                        {p.proxy_url && <Badge className="shrink-0" title={p.proxy_url}>代理</Badge>}
-                      </div>
-                    </TD>
-                    <TD className="text-xs">{(p.models ?? []).slice(0, 2).join(', ')}{(p.models?.length ?? 0) > 2 && <Badge className="ml-1" tone="muted">+{(p.models?.length ?? 0) - 2}</Badge>}</TD>
-                    <TD>
-                      {!p.is_active
-                        ? <Badge tone="destructive" title={p.disabled_reason || '已手动禁用'}>已禁用</Badge>
-                        : <Badge tone={p.health_status === 'healthy' ? 'success' : p.health_status === 'degraded' ? 'warn' : p.health_status === 'down' ? 'destructive' : 'muted'} title={p.disabled_reason ?? ''}>{healthLabel(p.health_status)}</Badge>}
-                    </TD>
-                    <TD>{p.latency_ms > 0 ? `${Math.round(p.latency_ms)}ms` : '-'}</TD>
-                    <TD>{p.priority}</TD>
-                    <TD>{p.weight}</TD>
-                    <TD>
-                      <div className="flex flex-wrap gap-1.5">
-                        <Button size="sm" variant="outline" onClick={() => void openEdit(p.id)}>编辑</Button>
-                        <Button size="sm" variant="outline" onClick={() => duplicate.mutate(p.id)}>复制</Button>
-                        <Button size="sm" variant="outline" disabled={testing === p.id} onClick={() => void test(p.id)}>{testing === p.id ? '…' : '测试'}</Button>
-                        <Button size="sm" variant={p.is_active ? 'outline' : 'default'} onClick={() => toggle.mutate(p)}>{p.is_active ? '禁用' : '启用'}</Button>
-                        <Button size="sm" variant="destructive" onClick={() => { if (confirm('确定要删除此渠道吗？')) del.mutate(p.id) }}>删除</Button>
-                      </div>
-                    </TD>
-                  </TR>
-                ))}
-              </TBody>
-            </Table>
-          )}
-        </CardContent>
-      </Card>
+
+      {(list.data?.total ?? 0) > rows.length && (
+        <p className="text-xs text-amber-600">共 {list.data?.total} 条渠道,当前只显示前 {rows.length} 条。</p>
+      )}
+
+      {selected.size > 0 && (
+        <Card>
+          <CardContent className="flex flex-wrap items-center gap-2 p-3">
+            <span className="text-sm text-muted-foreground">已选 {selected.size} 项:</span>
+            {bulkBtn('enable', '启用')}
+            {bulkBtn('disable', '禁用')}
+            {bulkBtn('delete', '删除', 'destructive')}
+            <Button size="sm" variant="ghost" onClick={() => setSelected(new Set())}>取消选择</Button>
+          </CardContent>
+        </Card>
+      )}
+
+      <Section
+        title={ZCODE_CN.label} desc={ZCODE_CN.desc} rows={groups['zcode-cn']} unit="账号"
+        toolbar={<>
+          <Button variant="outline" onClick={() => setDialog({ kind: 'login', def: ZCODE_CN })}>在线登录</Button>
+          <Button onClick={() => setDialog({ kind: 'account', def: ZCODE_CN })}>添加账号</Button>
+          <Button variant="outline" disabled={claimingAll || claiming.size > 0} onClick={() => void claimAll()}>领取闲时额度</Button>
+          <Button variant="outline" onClick={() => void setGroupPriority(ZCODE_CN.label, groups['zcode-cn'])}>统一优先级</Button>
+        </>}
+        footnote="领取闲时额度(仅国内账号有;不自动到账):工作日窗口(晚 23:00–次日 09:00)3 亿 tokens,周末窗口(周五 23:00–周一 09:00,含周末全天)5 亿。服务端每日北京时间 07:10 自动领取(工作日早 7 点领当晚额度,周五领周末 5 亿;AIKUN_ZCODE_AUTO_CLAIM / AIKUN_ZCODE_CLAIM_HOUR 可调)。"
+      >
+        <ChannelTable rows={groups['zcode-cn']} selected={selected} onToggle={toggleOne} onToggleAll={toggleAll} actions={accountActions} emptyText={loading ? '加载中...' : '暂无账号——「添加账号」批量粘贴 JWT,或用「在线登录」一键接入'} />
+      </Section>
+
+      <Section
+        title={MINIMAX_CN.label} desc={MINIMAX_CN.desc} rows={groups['minimax-code-cn']} unit="账号"
+        toolbar={<>
+          <Button variant="outline" onClick={() => setDialog({ kind: 'login', def: MINIMAX_CN })}>在线登录</Button>
+          <Button onClick={() => setDialog({ kind: 'account', def: MINIMAX_CN })}>添加账号</Button>
+          <Button variant="outline" onClick={() => void setGroupPriority(MINIMAX_CN.label, groups['minimax-code-cn'])}>统一优先级</Button>
+        </>}
+      >
+        <div className="px-4 pt-3"><MiniMaxSchedule /></div>
+        <ChannelTable rows={groups['minimax-code-cn']} selected={selected} onToggle={toggleOne} onToggleAll={toggleAll} actions={accountActions} emptyText={loading ? '加载中...' : '暂无账号——「添加账号」批量粘贴 access token,或用「在线登录」一键接入'} />
+      </Section>
+
+      <Section
+        title={DEEPSEEK.label} desc={DEEPSEEK.desc} rows={groups.deepseek} unit="渠道"
+        toolbar={<Button onClick={() => setDialog({ kind: 'form', def: DEEPSEEK, batch: false, editing: null })}>添加渠道</Button>}
+      >
+        <ChannelTable rows={groups.deepseek} selected={selected} onToggle={toggleOne} onToggleAll={toggleAll} actions={standardActions} emptyText={loading ? '加载中...' : '暂无 DeepSeek 渠道,点击「添加渠道」接入'} />
+      </Section>
+
+      {groups.other.length > 0 && (
+        <Section
+          title="其他内置渠道" desc="暂未开放添加入口的类型(国际区 ZCode、Coding Plan API Key、WorkBuddy、Qoder 等);已有渠道照常可用,勾选后可批量启停或删除。"
+          rows={groups.other} unit="渠道"
+        >
+          <ChannelTable rows={groups.other} selected={selected} onToggle={toggleOne} onToggleAll={toggleAll} actions={accountActions} showType />
+        </Section>
+      )}
+
+      <Section
+        title="自定义渠道" desc="中转站等 OpenAI / Anthropic 兼容接口:填 Base URL、协议类型、API Key。"
+        rows={groups.custom} unit="渠道"
+        toolbar={<>
+          <Button variant="outline" onClick={() => setDialog({ kind: 'form', def: null, batch: true, editing: null })}>批量添加</Button>
+          <Button onClick={() => setDialog({ kind: 'form', def: null, batch: false, editing: null })}>+ 添加</Button>
+        </>}
+      >
+        <ChannelTable rows={groups.custom} selected={selected} onToggle={toggleOne} onToggleAll={toggleAll} actions={standardActions} emptyText={loading ? '加载中...' : '暂无自定义渠道,点击「添加」接入中转站或其它兼容接口'} />
+      </Section>
+
+      {dialog?.kind === 'picker' && <AddChannelDialog onPick={onPick} onClose={close} />}
+      {dialog?.kind === 'account' && (
+        <AccountBatchDialog
+          def={dialog.def}
+          onOpenChange={(v) => { if (!v) close() }}
+          onOnlineLogin={() => setDialog({ kind: 'login', def: dialog.def })}
+        />
+      )}
+      {dialog?.kind === 'form' && (
+        <ChannelFormDialog
+          def={dialog.def}
+          batch={dialog.batch}
+          editing={dialog.editing}
+          onOpenChange={(v) => { if (!v) close() }}
+        />
+      )}
+      {dialog?.kind === 'login' && <OnlineLoginDialog def={dialog.def} onClose={close} onDone={invalidate} />}
+      {detailTarget && (
+        <ChannelDetailDialog target={detailTarget} onClose={close} onDone={invalidate} onClaim={doClaim} claiming={claiming} />
+      )}
+      {dialog?.kind === 'import' && <ImportDialog onClose={close} onDone={invalidate} />}
     </div>
+  )
+}
+
+/** 一个区块:标题行(名称 / 数量 / 健康度 + 该类型自己的操作栏)+ 表格。 */
+function Section({ title, desc, rows, unit, toolbar, footnote, children }: {
+  title: string
+  desc: string
+  rows: ProviderDetail[]
+  unit: '账号' | '渠道'
+  toolbar?: React.ReactNode
+  footnote?: React.ReactNode
+  children: React.ReactNode
+}) {
+  const healthy = rows.filter((p) => p.health_status === 'healthy').length
+  // 还没探测过(未知)不算故障:只有确有禁用 / 降级 / 故障的渠道时才标红
+  const hasTrouble = rows.some((p) => !p.is_active || p.health_status === 'degraded' || p.health_status === 'down')
+  const healthTone = healthy === rows.length ? 'success' : healthy > 0 ? 'warn' : hasTrouble ? 'destructive' : 'muted'
+  return (
+    <Card>
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-4 py-3">
+        <div className="min-w-0">
+          <div className="flex flex-wrap items-center gap-2">
+            <h3 className="font-semibold">{title}</h3>
+            {rows.length > 0 && <Badge tone="muted">{rows.length} 个{unit}</Badge>}
+            {rows.length > 0 && (
+              <Badge tone={healthTone}>
+                {healthy}/{rows.length} 健康
+              </Badge>
+            )}
+          </div>
+          <p className="mt-0.5 text-xs text-muted-foreground">{desc}</p>
+        </div>
+        {toolbar && <div className="flex flex-wrap gap-2">{toolbar}</div>}
+      </div>
+      <CardContent className="p-0">{children}</CardContent>
+      {footnote && <div className="border-t border-border px-4 py-2 text-xs text-muted-foreground">{footnote}</div>}
+    </Card>
   )
 }

@@ -9,7 +9,6 @@ import { Loader2 } from 'lucide-react'
 const Dashboard = lazy(() => import('./pages/Dashboard'))
 const Wallet = lazy(() => import('./pages/Wallet'))
 const Providers = lazy(() => import('./pages/Providers'))
-const ProxyProviders = lazy(() => import('./pages/ProxyProviders'))
 const ProxyPool = lazy(() => import('./pages/ProxyPool'))
 const Users = lazy(() => import('./pages/Users'))
 const Billing = lazy(() => import('./pages/Billing'))
@@ -52,8 +51,8 @@ function LoginGate() {
           <Route path="/logs" element={<Logs />} />
           <Route path="/docs" element={<Docs />} />
           <Route path="/providers" element={<AdminRoute><Providers /></AdminRoute>} />
-          <Route path="/proxies" element={<AdminRoute><ProxyProviders /></AdminRoute>} />
-          <Route path="/proxies/:app" element={<AdminRoute><ProxyProviders /></AdminRoute>} />
+          {/* 反代应用页已并入渠道页;旧地址(/proxies、/proxies/:app)跳转过去 */}
+          <Route path="/proxies/*" element={<Navigate to="/providers" replace />} />
           <Route path="/proxy-pool" element={<AdminRoute><ProxyPool /></AdminRoute>} />
           <Route path="/users" element={<AdminRoute><Users /></AdminRoute>} />
           <Route path="/billing" element={<AdminRoute><Billing /></AdminRoute>} />

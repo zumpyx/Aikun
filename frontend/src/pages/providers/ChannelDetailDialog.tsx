@@ -1,0 +1,549 @@
+// 渠道详情弹窗(所有类型共用):条目信息 + 账号信息(ZCode:缓存优先,可拉新;
+// MiniMax:模型 / 额度 / 签到)+ 逐模型测试。
+import { useState } from 'react'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { api, errMsg } from '@/lib/api'
+import { Badge } from '@/components/ui/badge'
+import { Button } from '@/components/ui/button'
+import { Dialog, DialogContent } from '@/components/ui/dialog'
+import { healthLabel } from '@/lib/utils'
+import { sonnerToast } from '@/lib/toast'
+import { isDomestic } from './registry'
+import type { ProviderDetail } from './types'
+
+// ---- 账号信息(订阅 / 5h·周额度 / 重置次数) ----
+
+type ZcodeAccountInfo = {
+  account_id?: string
+  display?: string
+  plan_name?: string
+  name_updated: boolean
+  plan_credentials: boolean
+  warnings: string[]
+  balance: {
+    balances?: Array<{ show_name?: string; used_units?: number; total_units?: number; remaining_units?: number; expires_at?: number }>
+  }
+  reset_status?: {
+    available_five_hour_resets?: Array<{ expire_at: number }>
+    available_week_resets?: Array<{ expire_at: number }>
+    latest_five_hour_reset_history?: { used_at: number } | null
+    latest_week_reset_history?: { used_at: number } | null
+  } | null
+  subscription?: unknown
+  quota?: { level?: string; limits?: Array<{ type?: string; unit?: number; number?: number; usage?: number; remaining?: number; percentage?: number; nextResetTime?: number }> } | null
+}
+
+/// 北京时间是否处于闲时免费窗口(与后端 is_off_peak 同口径:
+/// 任意日 23:00–次日 09:00,周六/周日全天)。
+function beijingOffPeakNow(): boolean {
+  const now = new Date(Date.now() + 8 * 3600 * 1000)
+  const day = now.getUTCDay() // 0=周日 … 6=周六
+  const h = now.getUTCHours()
+  return day === 0 || day === 6 || h >= 23 || h < 9
+}
+
+/// 时间戳(s)→ 本地短时间;空值 '-'。
+function ts(v?: number | null): string {
+  return v && v > 0 ? new Date(v * (v > 1e12 ? 1 : 1000)).toLocaleString('zh-CN', { hour12: false }) : '-'
+}
+
+/// 千分位紧凑量纲(token 数常为亿级)。
+function fmtTokens(v?: number | null): string {
+  if (v == null || !Number.isFinite(v)) return '-'
+  if (v >= 1e8) return `${(v / 1e8).toFixed(2)} 亿`
+  if (v >= 1e4) return `${(v / 1e4).toFixed(1)} 万`
+  return v.toLocaleString()
+}
+
+/// monitor 额度条标签(客户端 i18n 口径:5 小时提示词池/每周配额/月度)。
+function quotaLabel(l: { type?: string; unit?: number }): string {
+  // unit 是窗口类型，不是总量：3=5小时窗，6=每周窗（ZCode 口径）
+  if (l.unit === 3) return '5 小时额度'
+  if (l.unit === 6) return '每周额度'
+  const t = (l.type ?? '').toLowerCase()
+  if (t.includes('five') || t.includes('5h')) return '5 小时额度'
+  if (t.includes('week')) return '每周额度'
+  if (t.includes('credit') || t.includes('limit') || t.includes('token')) return '订阅额度'
+  return l.type || '额度'
+}
+
+function quotaUsedTotal(l: { usage?: number; remaining?: number; number?: number; unit?: number }): { used?: number; total?: number } {
+  const used = l.usage
+  // number 是窗口参数（5=5小时），不是 token 总量。总量用 usage+remaining。
+  if (used != null && l.remaining != null) {
+    return { used, total: used + l.remaining }
+  }
+  if (l.remaining != null) return { used: used ?? 0, total: (used ?? 0) + l.remaining }
+  return { used, total: undefined }
+}
+
+function bucketLabel(show?: string): string {
+  const s = (show ?? '').trim()
+  if (!s || /credit|limit|quota/i.test(s)) return '额度'
+  return s
+}
+
+// ---- 详情 ----
+
+export function ChannelDetailDialog({ target, onClose, onDone, onClaim, claiming }: {
+  target: ProviderDetail
+  onClose: () => void
+  onDone: () => void
+  onClaim: (id: string, name: string) => Promise<void>
+  claiming: Set<string>
+}) {
+  const qc = useQueryClient()
+  const kind = (target.channel_kind ?? '').trim()
+  const isZcode = kind === 'zcode'
+  const isMiniMax = kind === 'minimax-code'
+  const [mmInfo, setMmInfo] = useState<Record<string, unknown> | null>(null)
+  const [mmBusy, setMmBusy] = useState(false)
+  const [resetBusy, setResetBusy] = useState<string | null>(null)
+  const [fetching, setFetching] = useState(false)
+  const [pullingModels, setPullingModels] = useState(false)
+  const [testingModel, setTestingModel] = useState<string | null>(null)
+  const [modelResult, setModelResult] = useState<Record<string, string>>({})
+
+  const invalidate = () => {
+    void qc.invalidateQueries({ queryKey: ['channels'] })
+    onDone()
+  }
+
+  const refreshMiniMax = async () => {
+    setMmBusy(true)
+    try {
+      const r = await api<Record<string, unknown>>('POST', `/api/providers/${target.id}/minimax/account-info`)
+      if (r.ok) {
+        setMmInfo(r.data)
+        sonnerToast.success('已拉取模型、额度与签到状态')
+        invalidate()
+      } else sonnerToast.error(errMsg(r))
+    } finally { setMmBusy(false) }
+  }
+  const claimCheckin = async () => {
+    setMmBusy(true)
+    try {
+      const r = await api<Record<string, unknown>>('POST', `/api/providers/${target.id}/minimax/checkin`)
+      if (r.ok) {
+        sonnerToast.success('签到已提交')
+        void refreshMiniMax()
+      } else sonnerToast.error(errMsg(r))
+    } finally { setMmBusy(false) }
+  }
+
+  const domestic = isZcode && isDomestic(target)
+
+  // 缓存读(GET 零上游调用);「获取/重新获取」走 POST 拉新并刷新缓存
+  const cached = useQuery({
+    queryKey: ['zcode-account-cached', target.id],
+    queryFn: async () => (await api<{ fetched_at?: string | null; info?: ZcodeAccountInfo | null }>(
+      'GET', `/api/providers/${target.id}/zcode/account-info`)).data,
+    enabled: isZcode, retry: false,
+  })
+
+  const refreshInfo = async () => {
+    setFetching(true)
+    try {
+      const r = await api<ZcodeAccountInfo & { name_updated: boolean }>(
+        'POST', `/api/providers/${target.id}/zcode/account-info`)
+      if (r.ok) {
+        sonnerToast.success(`${target.name}:账号信息已获取${r.data.name_updated ? '(名称已回填)' : ''}，模型已同步`)
+        void qc.invalidateQueries({ queryKey: ['zcode-account-cached', target.id] })
+        invalidate()
+      } else {
+        sonnerToast.error(`${target.name} 获取失败:${errMsg(r)}`)
+      }
+    } finally {
+      setFetching(false)
+    }
+  }
+
+  // 从上游拉模型并写回渠道。协议按渠道默认协议(responses 复用 openai 地址与
+  // 鉴权);编辑态同理带 provider_id 回退库存密钥 / 代理。
+  const pullModels = async () => {
+    setPullingModels(true)
+    try {
+      const anthropic = target.default_protocol === 'anthropic'
+      const base = anthropic
+        ? (target.anthropic_base_url || target.openai_base_url)
+        : (target.openai_base_url || target.anthropic_base_url)
+      const r = await api<{ models?: string[] }>('POST', '/api/providers/fetch-models', {
+        base_url: base,
+        protocol: anthropic ? 'anthropic' : 'openai',
+        channel_kind: kind,
+        provider_id: target.id,
+      })
+      if (!r.ok || !(r.data.models ?? []).length) {
+        sonnerToast.error(errMsg(r) || '上游没有返回模型')
+        return
+      }
+      const models = r.data.models!
+      const u = await api('PATCH', `/api/providers/${target.id}`, { models })
+      if (u.ok) {
+        sonnerToast.success(`已同步 ${models.length} 个模型`)
+        invalidate()
+      } else {
+        sonnerToast.error(errMsg(u))
+      }
+    } finally {
+      setPullingModels(false)
+    }
+  }
+
+  const useReset = async (resetType: 'FIVE_HOUR' | 'WEEK') => {
+    const label = resetType === 'FIVE_HOUR' ? '5 小时' : '每周'
+    if (!confirm(`确定使用一次「${label}额度重置」吗?\n这是消耗性动作:扣一次重置机会,把${label}额度窗清零重来。`)) return
+    setResetBusy(resetType)
+    try {
+      const r = await api<{ used: boolean }>(
+        'POST', `/api/providers/${target.id}/zcode/reset-quota`, { reset_type: resetType })
+      if (r.ok && r.data.used) {
+        sonnerToast.success(`${target.name}:${label}额度已重置`)
+        void refreshInfo()
+      } else if (r.ok) {
+        sonnerToast.warning(`${target.name}:上游未确认重置(used=false)`)
+      } else {
+        sonnerToast.error(`${target.name} 重置失败:${errMsg(r)}`)
+      }
+    } finally {
+      setResetBusy(null)
+    }
+  }
+
+  const testOne = async (laneKey: string, model: string) => {
+    setTestingModel(laneKey)
+    try {
+      const r = await api<{ ok?: boolean; status?: number; error?: string; snippet?: string }>(
+        'POST', `/api/providers/${target.id}/model-tests`, { model, message: '回复两个字:成功', stream: false })
+      if (r.ok) {
+        const d = r.data
+        const verdict = d.ok
+          ? `✓ ${(d.snippet || '').slice(0, 30)}`
+          : (d.error || `上游 ${d.status ?? ''}`)
+        setModelResult((m) => ({ ...m, [laneKey]: verdict }))
+        if (d.ok) sonnerToast.success(`${target.name} · ${model}:调用成功`)
+        else sonnerToast.warning(`${target.name} · ${model}:${verdict}`)
+      } else {
+        const msg = errMsg(r)
+        setModelResult((m) => ({ ...m, [laneKey]: msg }))
+        sonnerToast.error(`${target.name} · ${model} 测试失败:${msg}`)
+      }
+    } finally {
+      setTestingModel(null)
+    }
+  }
+
+  const info = cached.data?.info
+  const models = target.models ?? []
+  const offPeak = beijingOffPeakNow()
+  // 按实际模型列表展示,不写死车道。
+  const lanes: Array<{ key: string; model: string; badge: string; tone: 'default' | 'success'; hint?: string }> =
+    models.map((m) => {
+      const flash = isZcode && m.toLowerCase().includes('flash')
+      return {
+        key: m,
+        model: m,
+        badge: flash ? (offPeak ? '闲时优先' : '订阅') : '',
+        tone: flash && offPeak ? 'success' as const : 'default' as const,
+        hint: flash
+          ? (offPeak ? '闲时窗口内优先走免费桶' : '非闲时走订阅额度')
+          : undefined,
+      }
+    })
+  const endpoint = target.default_protocol === 'anthropic'
+    ? (target.anthropic_base_url || target.openai_base_url)
+    : (target.openai_base_url || target.anthropic_base_url)
+
+  return (
+    <Dialog open onOpenChange={onClose}>
+      <DialogContent title={`详情 · ${target.name}`}>
+        <div className="max-h-[70vh] space-y-4 overflow-y-auto pr-1 text-sm">
+          {/* 条目信息 */}
+          <section className="space-y-1.5">
+            <h4 className="font-medium">条目信息</h4>
+            <div className="grid grid-cols-[5rem_1fr] items-baseline gap-x-2 text-xs">
+              <span className="text-muted-foreground">名称(备注)</span><span className="break-all">{target.name}</span>
+              {target.note && <><span className="text-muted-foreground">备注</span><span className="break-all">{target.note}</span></>}
+              <span className="text-muted-foreground">类型</span><span>{kind || '通用'}</span>
+              <span className="text-muted-foreground">优先级 / 权重</span><span>{target.priority} / {target.weight}</span>
+              <span className="text-muted-foreground">状态</span>
+              <span>{!target.is_active ? '已禁用' : `${healthLabel(target.health_status)}${target.latency_ms > 0 ? ` · ${Math.round(target.latency_ms)}ms` : ''}`}</span>
+              <span className="text-muted-foreground">端点</span>
+              <span className="font-mono break-all text-[11px]">{endpoint}</span>
+            </div>
+          </section>
+
+          {/* 账号信息(zcode;缓存优先,未获取可拉新) */}
+          {isZcode && (
+            <section className="space-y-2">
+              <div className="flex items-center justify-between">
+                <h4 className="font-medium">账号信息</h4>
+                <div className="flex gap-2">
+                  {domestic && (
+                    <Button size="sm" variant="outline" disabled={claiming.has(target.id)}
+                      onClick={() => void onClaim(target.id, target.name)}>
+                      {claiming.has(target.id) ? '领取中…' : '领取闲时额度'}
+                    </Button>
+                  )}
+                  <Button size="sm" variant="outline" disabled={fetching} onClick={() => void refreshInfo()}>
+                    {fetching ? '获取中…' : info ? '重新获取' : '获取账号信息'}
+                  </Button>
+                </div>
+              </div>
+              {cached.isLoading ? (
+                <p className="py-3 text-center text-xs text-muted-foreground">读取缓存…</p>
+              ) : info ? (
+                <>
+                  {cached.data?.fetched_at && (
+                    <p className="text-[11px] text-muted-foreground">
+                      拉取于 {new Date(cached.data.fetched_at).toLocaleString('zh-CN', { hour12: false })}
+                    </p>
+                  )}
+                  <AccountInfoBody d={info} resetBusy={resetBusy} useReset={useReset} />
+                </>
+              ) : (
+                <div className="space-y-2 rounded-md border border-dashed p-3">
+                  <p className="text-xs text-muted-foreground">
+                    尚未获取账号信息——点击「获取账号信息」用渠道凭证查上游(零消耗:免费额度桶、订阅、5 小时/每周额度、重置次数),结果会保存在这里,下次打开直接显示。
+                  </p>
+                </div>
+              )}
+            </section>
+          )}
+
+          {isMiniMax && (
+            <section className="space-y-2">
+              <div className="flex items-center justify-between">
+                <h4 className="font-medium">账号 / 活动</h4>
+                <div className="flex gap-2">
+                  <Button size="sm" variant="outline" disabled={mmBusy} onClick={() => void claimCheckin()}>每日签到</Button>
+                  <Button size="sm" variant="outline" disabled={mmBusy} onClick={() => void refreshMiniMax()}>
+                    {mmBusy ? '获取中…' : '获取模型与额度'}
+                  </Button>
+                </div>
+              </div>
+              {mmInfo ? (
+                <div className="space-y-2 text-xs">
+                  {Array.isArray(mmInfo.models) && mmInfo.models.length > 0 && (
+                    <div className="rounded-md border p-2">
+                      <div className="mb-1 text-muted-foreground">模型</div>
+                      <div className="flex flex-wrap gap-1">
+                        {(mmInfo.models as string[]).map((m) => <Badge key={m}>{m}</Badge>)}
+                      </div>
+                    </div>
+                  )}
+                  {mmInfo.quota != null && (
+                    <div className="rounded-md border p-2">
+                      <div className="mb-1 text-muted-foreground">额度</div>
+                      <pre className="overflow-auto text-[11px]">{JSON.stringify(mmInfo.quota, null, 2)}</pre>
+                    </div>
+                  )}
+                  {mmInfo.signin != null && (
+                    <div className="rounded-md border p-2">
+                      <div className="mb-1 text-muted-foreground">签到</div>
+                      <pre className="overflow-auto text-[11px]">{JSON.stringify(mmInfo.signin, null, 2)}</pre>
+                    </div>
+                  )}
+                  {!mmInfo.models && !mmInfo.quota && !mmInfo.signin && (
+                    <pre className="max-h-48 overflow-auto rounded-md border bg-muted/40 p-2 text-[11px]">{JSON.stringify(mmInfo, null, 2)}</pre>
+                  )}
+                </div>
+              ) : (
+                <p className="text-xs text-muted-foreground">
+                  点「获取模型与额度」从官方拉模型列表、套餐额度和签到状态。每日签到领取积分（当天 400，连续第 4/7 天 1000）。
+                </p>
+              )}
+            </section>
+          )}
+
+          {/* 逐模型测试(zcode 另标注闲时 / 订阅) */}
+          <section className="space-y-1.5">
+            <div className="flex items-center justify-between">
+              <h4 className="font-medium">可用模型</h4>
+              <Button size="sm" variant="outline" disabled={pullingModels} onClick={() => void pullModels()}>
+                {pullingModels ? '获取中…' : '获取模型'}
+              </Button>
+            </div>
+            {lanes.length === 0 ? (
+              <p className="rounded-md border border-dashed p-2 text-xs text-muted-foreground">
+                暂无模型。点右上角「获取模型」从上游同步,或在「编辑」里手动填写。
+              </p>
+            ) : lanes.map((lane) => {
+              const testing = testingModel === lane.key
+              const result = modelResult[lane.key]
+              return (
+                <button
+                  key={lane.key}
+                  type="button"
+                  disabled={testing}
+                  className="flex w-full items-center justify-between gap-3 rounded-md border px-2 py-1.5 text-left text-xs hover:bg-accent disabled:opacity-60"
+                  onClick={() => void testOne(lane.key, lane.model)}
+                >
+                  <span className="flex flex-wrap items-center gap-2">
+                    <span className="font-mono">{lane.model}</span>
+                    {lane.badge && <Badge tone={lane.tone}>{lane.badge}</Badge>}
+                    {lane.hint && <span className="text-[10px] text-muted-foreground">{lane.hint}</span>}
+                  </span>
+                  <span className={result?.startsWith('✓') ? 'text-emerald-600' : result ? 'text-amber-600' : 'text-muted-foreground'}>
+                    {testing ? '测试中…' : result ?? '点击测试'}
+                  </span>
+                </button>
+              )
+            })}
+            {isZcode && (
+              <p className="text-[11px] text-muted-foreground">
+                闲时窗口(北京时间 23:00–09:00 / 周末全天)内网关优先消耗免费额度,免费桶并发超限自动落回订阅额度。
+              </p>
+            )}
+          </section>
+        </div>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+/// 账号信息主体(订阅 / 5h·周额度 / 重置次数)——详情弹窗内嵌,
+/// 数据来自缓存或刚刚拉取的 POST 结果。
+function AccountInfoBody({ d, resetBusy, useReset }: {
+  d: ZcodeAccountInfo
+  resetBusy: string | null
+  useReset: (t: 'FIVE_HOUR' | 'WEEK') => void
+}) {
+  // 订阅:响应可能是对象(active 项)或数组;取第一个 active
+  const subs: Array<Record<string, unknown>> = Array.isArray(d.subscription)
+    ? d.subscription as Array<Record<string, unknown>>
+    : d.subscription ? [d.subscription as Record<string, unknown>] : []
+  const activeSub = subs.find((s) => String(s.status ?? 'active').toLowerCase() === 'active') ?? subs[0]
+
+  return (
+    <div className="space-y-3 text-sm">
+      <section className="space-y-1.5">
+        <div className="grid grid-cols-[5rem_1fr] items-baseline gap-x-2 text-xs">
+          {(d.display || d.account_id) && (
+            <>
+              <span className="text-muted-foreground">标识</span>
+              <span className="font-mono break-all">{d.display || d.account_id}</span>
+            </>
+          )}
+          {d.plan_name && (
+            <>
+              <span className="text-muted-foreground">套餐</span>
+              <span>{d.plan_name}</span>
+            </>
+          )}
+        </div>
+        {(d.balance?.balances ?? []).map((b, i) => (
+          <div key={i} className="rounded-md border p-2">
+            <UsageBar label={bucketLabel(b.show_name)} used={b.used_units} total={b.total_units} />
+            {b.expires_at ? <div className="mt-1 text-[11px] text-muted-foreground">到期 {ts(b.expires_at)}</div> : null}
+          </div>
+        ))}
+      </section>
+
+      {/* 订阅(Lite 等付费计划;需在线登录补全的业务 token) */}
+      <section className="space-y-1.5">
+        {!d.plan_credentials ? (
+          <p className="rounded-md border border-dashed p-2 text-xs text-muted-foreground">
+            未持有订阅查询凭证——重新「在线登录」一次即可补全订阅与 5 小时/每周额度信息(批量粘贴 JWT 的渠道没有此凭证)
+          </p>
+        ) : activeSub ? (
+          <div className="grid grid-cols-[5rem_1fr] items-baseline gap-x-2 text-xs">
+            <span className="text-muted-foreground">计划</span>
+            <span>{String(activeSub.productName ?? activeSub.productId ?? '-')}</span>
+            {activeSub.billingCycle != null && <><span className="text-muted-foreground">周期</span><span>{String(activeSub.billingCycle)}</span></>}
+            {activeSub.expireTime != null && <><span className="text-muted-foreground">到期</span><span>{ts(Number(activeSub.expireTime))}</span></>}
+          </div>
+        ) : (
+          <p className="text-xs text-muted-foreground">无有效订阅记录</p>
+        )}
+      </section>
+
+      {/* 5 小时 / 每周额度(monitor 域) */}
+      {d.plan_credentials && (
+        <section className="space-y-1.5">
+          {d.quota?.limits?.length ? (
+            d.quota.limits.map((l, i) => {
+              const { used, total } = quotaUsedTotal(l)
+              return (
+                <div key={i} className="rounded-md border p-2">
+                  <UsageBar label={quotaLabel(l)} used={used} total={total} percentage={l.percentage} />
+                  <div className="mt-1 flex justify-between text-[11px] text-muted-foreground">
+                    <span>剩余 {fmtTokens(l.remaining)}</span>
+                    <span>重置于 {ts(l.nextResetTime)}</span>
+                  </div>
+                </div>
+              )
+            })
+          ) : (
+            <p className="text-xs text-muted-foreground">{d.quota ? '无额度记录(可能无付费订阅)' : '额度查询失败(见下方说明)'}</p>
+          )}
+        </section>
+      )}
+
+      {/* 重置次数 + 使用按钮 */}
+      {d.reset_status ? (
+        <section className="space-y-2">
+          <div className="flex flex-wrap gap-2">
+            <ResetChip title="5 小时重置" count={d.reset_status.available_five_hour_resets?.length ?? 0}
+              lastUsed={d.reset_status.latest_five_hour_reset_history?.used_at}
+              expires={d.reset_status.available_five_hour_resets?.[0]?.expire_at} />
+            <ResetChip title="每周重置" count={d.reset_status.available_week_resets?.length ?? 0}
+              lastUsed={d.reset_status.latest_week_reset_history?.used_at}
+              expires={d.reset_status.available_week_resets?.[0]?.expire_at} />
+          </div>
+          <div className="flex gap-2">
+            <Button size="sm" variant="outline" disabled={(d.reset_status.available_five_hour_resets?.length ?? 0) === 0 || resetBusy !== null}
+              onClick={() => void useReset('FIVE_HOUR')}>
+              {resetBusy === 'FIVE_HOUR' ? '重置中…' : '使用 5 小时重置'}
+            </Button>
+            <Button size="sm" variant="outline" disabled={(d.reset_status.available_week_resets?.length ?? 0) === 0 || resetBusy !== null}
+              onClick={() => void useReset('WEEK')}>
+              {resetBusy === 'WEEK' ? '重置中…' : '使用每周重置'}
+            </Button>
+          </div>
+        </section>
+      ) : (
+        <p className="text-xs text-muted-foreground">重置次数查询失败(见下方说明)</p>
+      )}
+
+      {d.warnings?.length > 0 && (
+        <p className="text-[11px] text-muted-foreground">⚠ {d.warnings.join(';')}</p>
+      )}
+    </div>
+  )
+}
+
+/// 用量进度条(used/total 或直接给 percentage)。
+function UsageBar({ label, used, total, percentage }: { label: string; used?: number; total?: number; percentage?: number }) {
+  const pct = percentage != null && percentage >= 0 ? percentage
+    : total && total > 0 && used != null ? (used / total) * 100 : 0
+  const clamped = Math.min(100, Math.max(0, pct))
+  return (
+    <div>
+      <div className="flex items-baseline justify-between text-xs">
+        <span>{label}</span>
+        <span className="font-mono text-muted-foreground">
+          {used != null && total ? `${fmtTokens(used)} / ${fmtTokens(total)}` : used != null ? `已用 ${fmtTokens(used)}` : `${Math.round(clamped)}%`}
+        </span>
+      </div>
+      <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-muted">
+        <div className={`h-full rounded-full ${clamped > 90 ? 'bg-destructive' : clamped > 70 ? 'bg-amber-500' : 'bg-emerald-500'}`} style={{ width: `${clamped}%` }} />
+      </div>
+    </div>
+  )
+}
+
+/// 重置次数徽章(可用 N 次 + 最近使用 + 过期时间)。
+function ResetChip({ title, count, lastUsed, expires }: { title: string; count: number; lastUsed?: number | null; expires?: number }) {
+  return (
+    <div className="rounded-md border p-2 text-xs">
+      <div className="flex items-center gap-2">
+        <span className="font-medium">{title}</span>
+        <Badge tone={count > 0 ? 'success' : 'warn'}>可用 {count} 次</Badge>
+      </div>
+      <div className="mt-1 text-[11px] text-muted-foreground">
+        上次使用 {ts(lastUsed)}{count > 0 && expires ? ` · 机会过期 ${ts(expires)}` : ''}
+      </div>
+    </div>
+  )
+}
