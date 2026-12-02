@@ -213,8 +213,10 @@ export function ChannelDetailDialog({ target, onClose, onDone, onClaim, claiming
   const testOne = async (laneKey: string, model: string) => {
     setTestingModel(laneKey)
     try {
+      // 手动测试在闲时窗口会先到免费通道排队(默认预算 90s)再回退订阅通道,
+      // 实测可达 100s 以上——套默认 30s 超时会在后端还在排队时显示网络错误。
       const r = await api<{ ok?: boolean; status?: number; error?: string; snippet?: string }>(
-        'POST', `/api/providers/${target.id}/model-tests`, { model, message: '回复两个字:成功', stream: false })
+        'POST', `/api/providers/${target.id}/model-tests`, { model, message: '回复两个字:成功', stream: false }, 300000)
       if (r.ok) {
         const d = r.data
         const verdict = d.ok

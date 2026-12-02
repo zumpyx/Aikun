@@ -292,12 +292,25 @@ pub async fn send_request(
                 }
                 Ok((resp, _)) => {
                     // 闲时免费桶用尽或不可用（常见「额度已用尽」）时继续走订阅路径，
-                    // 不把免费桶的错误直接返回给用户。
+                    // 不把免费桶的错误直接返回给用户。info 级并带上(脱敏后的)
+                    // 上游原因:这是改走订阅通道的理由,排查时在终端就得看见。
                     let status = resp.status().as_u16();
-                    tracing::debug!("zcode off-peak 非 2xx({status})，回退订阅路径");
+                    let body: Value = read_json_limited(resp, MAX_RESP_BODY)
+                        .await
+                        .unwrap_or_else(|_| json!({}));
+                    let msg = body["error"]["message"]
+                        .as_str()
+                        .or_else(|| body["msg"].as_str())
+                        .unwrap_or("");
+                    let secrets = provider_secrets(provider);
+                    let secrets: Vec<&str> = secrets.iter().map(String::as_str).collect();
+                    tracing::info!(
+                        "zcode off-peak 非 2xx({status})，回退订阅路径: {}",
+                        redact_secrets(msg, &secrets)
+                    );
                 }
                 Err(e) => {
-                    tracing::debug!("zcode off-peak 失败，回退订阅路径: {e}");
+                    tracing::info!("zcode off-peak 失败，回退订阅路径: {e}");
                 }
             }
         }
@@ -328,20 +341,25 @@ pub async fn send_request(
                             );
                             return Ok((resp, latency));
                         }
+                        // 上游对订阅通道的正式答复(429 限额 / 4xx 等)即最终
+                        // 结果:**不再回落裸 JWT**。免费桶要先取号(上面的
+                        // off-peak 分支),裸 JWT 打 ultra 只会得到 401「令牌
+                        // 已过期或验证不正确」——2026-11-29 实录:周额度用尽
+                        // (429 [1310])被这层 401 盖住,界面上像凭据过期,
+                        // 转发链路还会按"上游 401"把渠道自动禁用。
                         Ok(resp) => {
                             let status = resp.status().as_u16();
-                            let body: Value = resp.json().await.unwrap_or(Value::Null);
-                            tracing::warn!(
-                                "zcode ultra(PAT)非 2xx({}),继续后续流程:{}",
-                                status,
-                                body["error"]["message"].as_str().unwrap_or_default()
-                            );
+                            let latency = start.elapsed().as_millis() as f64;
+                            tracing::warn!("zcode ultra(PAT)非 2xx({status}),作为最终结果返回");
+                            return Ok((resp, latency));
                         }
+                        // 传输层失败(连接 / 超时):下面仍用渠道 JWT 再试一次。
                         Err(e) => {
                             tracing::warn!("zcode ultra(PAT)请求失败:{e}");
                         }
                     }
                 }
+                // 没签出 PAT(业务 token 过期等):下面走 JWT。
                 Err(e) => {
                     tracing::warn!("zcode PAT 签发失败:{e}");
                 }
@@ -351,8 +369,10 @@ pub async fn send_request(
                 "zcode 账号无业务 token，将用 JWT 打 ultra。若上游报额度已用尽，请在反代页重新在线登录以补全 business_token（订阅额度只认 PAT）"
             );
         }
-        // 无业务 token 或 PAT 失败时，仍走 adapter 动态路径（国内=ultra，国际=ultra-zai），
-        // 使用渠道 JWT。不再强制降级到 off-peak / 旧 plan。
+        // 无业务 token、PAT 签发失败或 ultra 传输失败时，仍走 adapter 动态路径
+        // （国内=ultra，国际=ultra-zai），使用渠道 JWT。不再强制降级到
+        // off-peak / 旧 plan。(ultra 对 PAT 请求回了 HTTP 错误的不再回落到
+        // 这里,见上。)
         // （off-peak 仅在显式需要免费额度排队时由调用方控制）
     }
 

@@ -13,10 +13,14 @@ export const clearToken = () => localStorage.removeItem(TOKEN_KEY)
 
 export class UnauthorizedError extends Error {}
 
+/** 默认请求超时。后端可能长时间处理的接口单独传更长的(如模型测试)。 */
+export const API_TIMEOUT_MS = 30000
+
 export async function api<T = Record<string, unknown>>(
   method: string,
   path: string,
   body?: unknown,
+  timeoutMs = API_TIMEOUT_MS,
 ): Promise<ApiResult<T>> {
   const h: Record<string, string> = { 'Content-Type': 'application/json' }
   const token = getToken()
@@ -26,7 +30,7 @@ export async function api<T = Record<string, unknown>>(
       method,
       headers: h,
       body: body === undefined ? undefined : JSON.stringify(body),
-      signal: AbortSignal.timeout(30000),
+      signal: AbortSignal.timeout(timeoutMs),
     })
     let data: Record<string, unknown>
     try {
@@ -44,7 +48,17 @@ export async function api<T = Record<string, unknown>>(
     return { ok: res.ok, status: res.status, data: data as ApiResult<T>['data'] }
   } catch (e) {
     if (e instanceof UnauthorizedError) throw e
-    return { ok: false, status: 0, data: { error: 'network_error' } as ApiResult<T>['data'] }
+    // 超时与连不上分开说:超时的时候服务端往往还在处理(例如排队中的模型
+    // 测试),和"服务没起来"不是一回事。
+    const timedOut = (e as { name?: string } | null)?.name === 'TimeoutError'
+    return {
+      ok: false,
+      status: 0,
+      data: {
+        error: 'network_error',
+        message: timedOut ? '请求超时,服务端可能仍在处理' : '无法连接服务',
+      } as ApiResult<T>['data'],
+    }
   }
 }
 

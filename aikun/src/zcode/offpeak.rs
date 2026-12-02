@@ -192,7 +192,7 @@ async fn ensure_ticket(
 
 /// 单次状态刷新(不轮询)。
 async fn refresh_ticket(base: &str, jwt: &str, t: &mut Ticket) -> Result<(), String> {
-    let (_status, body) = request_json(
+    let (status, body) = request_json(
         reqwest::Method::POST,
         base,
         STATUS_PATH,
@@ -204,8 +204,9 @@ async fn refresh_ticket(base: &str, jwt: &str, t: &mut Ticket) -> Result<(), Str
     .await?;
     if body["code"].as_i64() != Some(0) {
         return Err(format!(
-            "off-peak 状态查询失败(code {})",
-            body["code"].as_i64().unwrap_or(-1)
+            "off-peak 状态查询失败(HTTP {status} code {} {})",
+            body["code"].as_i64().unwrap_or(-1),
+            body["msg"].as_str().unwrap_or_default()
         ));
     }
     if let Some(tk) = body["data"]["tickets"].as_array().and_then(|a| a.first()) {
@@ -258,6 +259,8 @@ pub async fn chat(
 
     // 排队等待(预算内;0=不等待)
     let budget = wait_budget_secs();
+    // state 是否来自本次调用里的实时轮询。
+    let mut freshly_polled = false;
     while ticket.state == "queued" && started.elapsed().as_secs() < budget {
         let (status, body) = request_json(
             reqwest::Method::POST,
@@ -281,6 +284,7 @@ pub async fn chat(
             if let Some(pos) = tk["position"].as_i64() {
                 ticket.position = pos;
             }
+            freshly_polled = true;
             TICKETS
                 .lock()
                 .unwrap()
@@ -295,18 +299,24 @@ pub async fn chat(
     match ticket.state.as_str() {
         "ready" | "active" => {
             // 调用前刷新一次:ready 窗口仅 ~5 分钟,缓存里的 ready 可能已
-            // 过期——不刷新会烧一次 400 才发现。
-            refresh_ticket(base, jwt, &mut ticket).await?;
-            TICKETS
-                .lock()
-                .unwrap()
-                .insert(cache_key.clone(), ticket.clone());
-            if !matches!(ticket.state.as_str(), "ready" | "active") {
-                TICKETS.lock().unwrap().remove(&cache_key);
-                return Err(format!(
-                    "off-peak 票已失效(state={}),已丢弃待重取",
-                    ticket.state
-                ));
+            // 过期——不刷新会烧一次 400 才发现。刚在本次调用里轮询到的
+            // ready/active 不刷:几毫秒前的实时结果没有刷新价值,紧挨着
+            // 再发一次状态查询一旦被上游拒掉,到手的就绪票就白丢了
+            //(2026-11-29 实录:轮询到 ready 后紧接着的刷新回 code -1,
+            // 请求回退到已限额的订阅通道而失败)。
+            if !freshly_polled {
+                refresh_ticket(base, jwt, &mut ticket).await?;
+                TICKETS
+                    .lock()
+                    .unwrap()
+                    .insert(cache_key.clone(), ticket.clone());
+                if !matches!(ticket.state.as_str(), "ready" | "active") {
+                    TICKETS.lock().unwrap().remove(&cache_key);
+                    return Err(format!(
+                        "off-peak 票已失效(state={}),已丢弃待重取",
+                        ticket.state
+                    ));
+                }
             }
         }
         "queued" => {
