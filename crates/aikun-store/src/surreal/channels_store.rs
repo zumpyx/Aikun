@@ -167,9 +167,11 @@ pub trait ChannelStore: Send + Sync {
         patch: ProviderPatch,
     ) -> Result<Option<Provider>, StoreError>;
 
-    /// 删除渠道;级联清理 model_health(数组 id 以该 provider 为前缀,
-    /// Surreal 无 FK 级联,需显式 DELETE)。channel_affinity 的残留行
-    /// 由选路时自然失效(设计文档 §四),不在此清理。
+    /// 删除渠道;级联清理 model_health 与按渠道挂的侧表(proxy_task /
+    /// zcode_oauth / zcode_account;Surreal 无 FK 级联,需显式 DELETE。
+    /// zcode 两张是无 DDL 的 schemaless 表:清理失败只留日志,不影响
+    /// 删除结果)。channel_affinity 的残留行由选路时自然失效(设计文档
+    /// §四),不在此清理。
     async fn delete_provider(&self, id: &str) -> Result<bool, StoreError>;
 
     /// 批量创建(逐条结果,成败全在返回值;重复检测 = key_hash 点查,
@@ -985,14 +987,16 @@ impl ChannelStore for SurrealChannels {
     }
 
     async fn delete_provider(&self, id: &str) -> Result<bool, StoreError> {
-        // 显式级联删 model_health(Surreal 无 FK CASCADE);亲和残留行
-        // 由选路自然失效(设计文档 §四)。RETURN BEFORE 取被删行判存在性
-        // (二次删除返回 [])。
+        // 显式级联删(Surreal 无 FK CASCADE):model_health 与 proxy_task 都在
+        // DDL 里(表必存在),按 provider 字段与渠道行同一批语句清理。亲和
+        // 残留行由选路自然失效(设计文档 §四)。RETURN BEFORE 取被删行判存在性
+        //(二次删除返回 [])。
         let mut res = self
             .handle
             .db()
             .query(
                 "DELETE model_health WHERE provider = type::record('provider', $id);
+                 DELETE proxy_task WHERE provider = type::record('provider', $id);
                  DELETE FROM type::record('provider', $id) RETURN BEFORE;",
             )
             .bind(("id", id))
@@ -1000,8 +1004,41 @@ impl ChannelStore for SurrealChannels {
             .map_err(qerr)?
             .check()
             .map_err(qerr)?;
-        let deleted: Vec<serde_json::Value> = res.take(1).map_err(qerr)?;
-        Ok(!deleted.is_empty())
+        // 渠道删除排在最后一条(前面是清理),RETURN BEFORE 在第 3 条语句。
+        let deleted: Vec<serde_json::Value> = res.take(2).map_err(qerr)?;
+        if deleted.is_empty() {
+            return Ok(false);
+        }
+
+        // zcode 侧表(zcode_oauth 登录业务 token / zcode_account 账号信息缓存):
+        // 按 UPSERT 同款记录 id 清理。它们是无 DDL 的 schemaless 表(首次写入
+        // 才建),全新库里表不存在时 DELETE 报 "table does not exist"——所以
+        // 不进上面的批次,单独执行且失败只留日志。渠道 id 是 ULID 不会复用,
+        // 这些行在渠道删掉后再无入口可达,留着只会堆积过期凭证与快照;放在
+        // 渠道行删除之后,清理失败不影响删除本身的结果。
+        for table in ["zcode_oauth", "zcode_account"] {
+            let sql = format!("DELETE type::record('{table}', [type::record('provider', $id)])");
+            let cleaned = self
+                .handle
+                .db()
+                .query(&sql)
+                .bind(("id", id))
+                .await
+                .map_err(qerr)
+                .and_then(|r| r.check().map_err(qerr));
+            match cleaned {
+                // 表还没被首次写入创建 = 本就无行可清,不算故障(引擎错误
+                // 只经 qerr 带出消息串,只能按文案识别;认不出则照常告警)
+                Err(StoreError::Failed(m)) if m.contains("does not exist") => {
+                    tracing::debug!("delete provider {id}: side table {table} not created yet");
+                }
+                Err(e) => {
+                    tracing::warn!("delete provider {id}: clean side table {table}: {e}");
+                }
+                Ok(_) => {}
+            }
+        }
+        Ok(true)
     }
 
     async fn create_providers_batch(
@@ -2806,6 +2843,64 @@ mod tests {
                 .unwrap()
                 .expect("按 hash 定位渠道 id");
             assert_eq!(id, p.id, "record 引用串剥出纯 id 段");
+        });
+    }
+
+    /// 删除渠道级联清理按渠道挂的侧表:zcode_oauth(登录业务 token)、
+    /// zcode_account(账号信息缓存)、proxy_task(任务快照)。回归:此前只清
+    /// model_health,这三张表的行永久残留——凭据过期删渠道后,过期 token
+    /// 与账号快照一直留在库里。
+    #[test]
+    fn delete_provider_cascades_side_tables() {
+        big_stack(async {
+            let store = fixture().await;
+            let p = store
+                .create_provider(new_provider("z1", "jwt-1"))
+                .await
+                .unwrap();
+            let other = store
+                .create_provider(new_provider("z2", "jwt-2"))
+                .await
+                .unwrap();
+            for id in [&p.id, &other.id] {
+                store
+                    .upsert_zcode_oauth(ZcodeOauthRow {
+                        provider_id: id.clone(),
+                        business_token: "enc:v1:abc".to_string(),
+                        refreshed_at: String::new(),
+                    })
+                    .await
+                    .unwrap();
+                store
+                    .upsert_zcode_account(ZcodeAccountRow {
+                        provider_id: id.clone(),
+                        info: r#"{"account_id":"a1"}"#.to_string(),
+                        fetched_at: String::new(),
+                    })
+                    .await
+                    .unwrap();
+                store
+                    .upsert_proxy_task(ProxyTaskRow {
+                        provider_id: id.clone(),
+                        task_type: "zcode_claim".to_string(),
+                        last_run_at: String::new(),
+                        source: "auto".to_string(),
+                        claimed: vec![],
+                        skipped: vec![],
+                        problems: vec![],
+                    })
+                    .await
+                    .unwrap();
+            }
+            assert!(store.delete_provider(&p.id).await.unwrap());
+            assert!(store.find_zcode_oauth(&p.id).await.unwrap().is_none());
+            assert!(store.find_zcode_account(&p.id).await.unwrap().is_none());
+            // 另一个渠道的行原样保留
+            assert!(store.find_zcode_oauth(&other.id).await.unwrap().is_some());
+            assert!(store.find_zcode_account(&other.id).await.unwrap().is_some());
+            let tasks = store.list_proxy_tasks(None).await.unwrap();
+            assert_eq!(tasks.len(), 1, "{tasks:?}");
+            assert_eq!(tasks[0].provider_id, other.id);
         });
     }
 }

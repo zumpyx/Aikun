@@ -1,6 +1,6 @@
 // 渠道区块共用的表格:多选 + 名称 / 类型·地址 / 模型 / 状态 / 延迟 / 优先级 /
-// 权重 / 操作。行操作由各区块传入——反代类渠道只留「详情、编辑」(启停删走
-// 多选批量),自定义 / DeepSeek 渠道保留逐行操作。
+// 权重 / 操作。行操作由各区块传入——反代类渠道留「详情、编辑、删除」(启停
+// 走多选批量),自定义 / DeepSeek 渠道保留全部逐行操作。
 import type { ReactNode } from 'react'
 import { Badge } from '@/components/ui/badge'
 import { Checkbox } from '@/components/ui/checkbox'

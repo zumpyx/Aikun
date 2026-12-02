@@ -187,6 +187,15 @@ export default function Providers() {
       if (r.ok) { sonnerToast.success('渠道已删除'); invalidate() } else sonnerToast.error(errMsg(r))
     },
   })
+  // 行内删除(所有类型共用):确认文案点名渠道;在途时该行按钮禁用,防重复点击
+  const onDelete = (p: ProviderDetail) => {
+    if (confirm(`确定删除渠道「${p.name}」吗？删除后不可恢复。`)) del.mutate(p.id)
+  }
+  const deleteBtn = (p: ProviderDetail) => (
+    <Button size="sm" variant="destructive" disabled={del.isPending && del.variables === p.id} onClick={() => onDelete(p)}>
+      {del.isPending && del.variables === p.id ? '删除中…' : '删除'}
+    </Button>
+  )
   const test = async (id: string) => {
     setTesting(id)
     try {
@@ -204,10 +213,11 @@ export default function Providers() {
     setDialog({ kind: 'form', def: builtinDefFor(r.data), batch: false, editing: r.data })
   }
 
-  // 反代类账号:行操作只留详情 / 编辑(启停删走多选批量)
+  // 反代类账号:行操作留详情 / 编辑 / 删除(启停走多选批量,测试与领取在详情窗)
   const accountActions = (p: ProviderDetail) => (<>
     <Button size="sm" variant="outline" onClick={() => setDialog({ kind: 'detail', id: p.id })}>详情</Button>
     <Button size="sm" variant="outline" onClick={() => void openEdit(p)}>编辑</Button>
+    {deleteBtn(p)}
   </>)
   const standardActions = (p: ProviderDetail) => (<>
     <Button size="sm" variant="outline" onClick={() => setDialog({ kind: 'detail', id: p.id })}>详情</Button>
@@ -215,7 +225,7 @@ export default function Providers() {
     <Button size="sm" variant="outline" onClick={() => duplicate.mutate(p.id)}>复制</Button>
     <Button size="sm" variant="outline" disabled={testing === p.id} onClick={() => void test(p.id)}>{testing === p.id ? '…' : '测试'}</Button>
     <Button size="sm" variant={p.is_active ? 'outline' : 'default'} onClick={() => toggle.mutate(p)}>{p.is_active ? '禁用' : '启用'}</Button>
-    <Button size="sm" variant="destructive" onClick={() => { if (confirm('确定要删除此渠道吗？')) del.mutate(p.id) }}>删除</Button>
+    {deleteBtn(p)}
   </>)
 
   const onPick = (pick: AddPick) => setDialog(
