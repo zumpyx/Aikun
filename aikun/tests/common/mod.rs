@@ -1,7 +1,7 @@
 //! E2E 测试基建:axum mock 上游 + 拉起真实 aikun 二进制 + 管理面 API 检查通道。
 //! 不改生产代码结构:测试通过 CARGO_BIN_EXE 启动完整应用。
 //!
-//! 检查通道:每个被测进程用自己的 mem://,测试进程不直连库——全部改经管理面 API:
+//! 检查通道:每个用例用远程库上的独立命名空间,测试进程不直连库——全部改经管理面 API:
 //! spawn 时注入已知 admin 密码(AIKUN_RESET_ADMIN_PASSWORD,启动即重置)
 //! → 登录 /api/auth/login 拿 JWT → seed(建用户/渠道/价格)与断言(日志/
 //! 余额/渠道状态)全走管理面端点。库内形态检查(密文落库、哈希存储、微元
@@ -223,14 +223,17 @@ pub struct TestApp {
     child: Child,
     dir: tempfile::TempDir,
     extra_env: Vec<(String, String)>,
+    /// 这个用例全程共用的库地址。restart 必须连回同一命名空间,
+    /// 否则跨重启的密文和余额都还在旧库里。
+    db_url: String,
     /// 缓存的 admin JWT;restart 后启动期会重置 admin 密码(token_version+1),
     /// 缓存随之作废。
     admin_token: tokio::sync::Mutex<Option<String>>,
 }
 
-/// 把测试基址换成这个进程独占的命名空间,交给被测二进制。
-fn e2e_database_url(port: u16) -> String {
-    let ep = aikun_store::surreal::endpoint_for_tests(&format!("e2e{port}"));
+/// 把测试基址换成这个用例独占的命名空间。只在 spawn 时取一次。
+fn e2e_database_url() -> String {
+    let ep = aikun_store::surreal::endpoint_for_tests("e2e");
     let mut url = format!("{}?ns={}&db={}", ep.address, ep.ns, ep.db);
     if let Some((user, pass)) = ep.auth {
         url.push_str(&format!("&user={user}&pass={pass}"));
@@ -238,17 +241,29 @@ fn e2e_database_url(port: u16) -> String {
     url
 }
 
-fn spawn_child(dir: &std::path::Path, port: u16, extra_env: &[(String, String)]) -> Child {
+fn spawn_child(
+    dir: &std::path::Path,
+    port: u16,
+    extra_env: &[(String, String)],
+    db_url: &str,
+) -> Child {
     Command::new(env!("CARGO_BIN_EXE_aikun"))
         .envs(extra_env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
         .current_dir(dir)
         .env("AIKUN_HOST", format!("127.0.0.1:{}", port))
         .env("AIKUN_JWT_SECRET", "e2e-test-secret-not-for-production")
-        // 每个被测进程一个独立命名空间。基址来自 AIKUN_TEST_DATABASE_URL。
-        .env("AIKUN_SURREAL_URL", e2e_database_url(port))
+        .env("AIKUN_SURREAL_URL", db_url)
         // 检查通道:已知密码重置 admin,登录 /api/auth/login 拿 JWT
         .env("AIKUN_RESET_ADMIN_PASSWORD", E2E_ADMIN_PASSWORD)
         .env("AIKUN_HEALTH_CHECK_INTERVAL", "3600")
+        // 被测进程要直连本机 mock 和测试库。继承 http_proxy 会把
+        // 127.0.0.1 送进代理,上游调用变成 502。
+        .env_remove("http_proxy")
+        .env_remove("https_proxy")
+        .env_remove("all_proxy")
+        .env_remove("HTTP_PROXY")
+        .env_remove("HTTPS_PROXY")
+        .env_remove("ALL_PROXY")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -257,8 +272,17 @@ fn spawn_child(dir: &std::path::Path, port: u16, extra_env: &[(String, String)])
 
 /// 探测服务就绪;子进程提前退出(端口被抢注 → bind panic 秒退)立即返回 false,
 /// 供调用方换端口重拉。60s 上限覆盖冷启动竞争。
+/// 测试只打本机网关。机器上若有 http_proxy,默认客户端会把
+/// 127.0.0.1 送进代理,健康检查会一直等到超时。
+fn http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("test http client")
+}
+
 async fn probe_ready(child: &mut Child, base: &str) -> bool {
-    let client = reqwest::Client::new();
+    let client = http_client();
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if let Ok(Some(_)) = child.try_wait() {
@@ -329,7 +353,7 @@ impl Default for ProviderSeed<'_> {
 
 impl TestApp {
     /// 拉起真实 aikun 二进制:独立临时目录作为 cwd(避免读到仓库的
-    /// .env)、进程内 mem://、随机端口、超长健康检查间隔
+    /// .env)、远程库上的独立命名空间、随机端口、超长健康检查间隔
     /// (不干扰断言);就绪后经管理面 API 清空默认价格保证用例隔离。
     pub async fn spawn() -> Self {
         Self::spawn_with_env(&[]).await
@@ -342,12 +366,14 @@ impl TestApp {
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
         let dir = tempfile::tempdir().unwrap();
+        // 库地址只生成一次。换端口重拉和 restart 都连回这个命名空间。
+        let db_url = e2e_database_url();
         // 端口竞态根治:free_port() 释放端口后、子进程 bind 前的窗口里,端口可能
         // 被并行测试抢注,子进程 bind 失败秒退。表现为偶发 readiness 超时
         // (全量套件并行时可复现)。对策:探测到子进程早退或超时,换端口
         // 重拉,至多 3 次——正常路径零额外开销。
         let mut port = free_port();
-        let mut child = spawn_child(dir.path(), port, &extra_env);
+        let mut child = spawn_child(dir.path(), port, &extra_env, &db_url);
         let mut ready = false;
         for attempt in 0..3 {
             if probe_ready(&mut child, &format!("http://127.0.0.1:{}", port)).await {
@@ -361,7 +387,7 @@ impl TestApp {
             let _ = child.kill();
             let _ = child.wait();
             port = free_port();
-            child = spawn_child(dir.path(), port, &extra_env);
+            child = spawn_child(dir.path(), port, &extra_env, &db_url);
         }
         assert!(ready);
         let mut app = Self {
@@ -370,6 +396,7 @@ impl TestApp {
             child,
             dir,
             extra_env,
+            db_url,
             admin_token: tokio::sync::Mutex::new(None),
         };
         app.wait_ready().await;
@@ -379,12 +406,12 @@ impl TestApp {
         app
     }
 
-    /// 杀掉进程并在同一目录/数据目录/端口上重新拉起——用于验证重启语义
+    /// 杀掉进程并在同一库、同一端口上重新拉起——用于验证重启语义
     /// (如默认价格重播种、渠道密钥跨重启可用)。
     pub async fn restart(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        self.child = spawn_child(self.dir.path(), self.port, &self.extra_env);
+        self.child = spawn_child(self.dir.path(), self.port, &self.extra_env, &self.db_url);
         // 启动期 AIKUN_RESET_ADMIN_PASSWORD 再次重置(token_version+1),
         // 旧 admin JWT 全部失效:丢弃缓存,下次按需重新登录。
         *self.admin_token.lock().await = None;
@@ -399,7 +426,7 @@ impl TestApp {
     }
 
     pub fn client(&self) -> reqwest::Client {
-        reqwest::Client::new()
+        http_client()
     }
 
     // ---------- 检查通道:管理面 API ----------
