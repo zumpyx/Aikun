@@ -149,6 +149,12 @@ pub fn channel_protocol(p: &Provider) -> Protocol {
 /// 决定与上游通话的协议:客户端为 Responses API 且渠道声明支持 responses
 /// 时原生直通;否则回退渠道默认协议,由 convert 层做协议转换降级。
 /// responses 可作默认协议。
+///
+/// Responses 上游**只服务 Responses 客户端**:协议层没有 Responses → chat 的
+/// 转换(那两种组合是原样透传,chat 请求体会被直接打到 /responses 端点)。所以
+/// 客户端不是 Responses 而渠道默认协议是 responses 时,退到渠道勾选的 openai /
+/// anthropic;都没勾就按客户端协议发——该渠道服务不了这个客户端,交给上游如实
+/// 报错,由故障转移换渠道。
 pub fn upstream_protocol_for(p: &Provider, client_protocol: Protocol) -> Protocol {
     if client_protocol == Protocol::Responses
         && channel_protocols(p)
@@ -157,7 +163,15 @@ pub fn upstream_protocol_for(p: &Provider, client_protocol: Protocol) -> Protoco
     {
         return Protocol::Responses;
     }
-    channel_protocol(p)
+    let default = channel_protocol(p);
+    if default == Protocol::Responses && client_protocol != Protocol::Responses {
+        return channel_protocols(p)
+            .iter()
+            .filter_map(|s| Protocol::parse(s))
+            .find(|proto| matches!(proto, Protocol::OpenAi | Protocol::Anthropic))
+            .unwrap_or(client_protocol);
+    }
+    default
 }
 
 /// 按上游协议选择对应的 base URL:有些供应商对 OpenAI / Anthropic 两种协议
@@ -314,6 +328,53 @@ pub(crate) mod tests {
         assert_eq!(
             upstream_protocol_for(&p, Protocol::Responses),
             Protocol::Anthropic
+        );
+    }
+
+    /// responses 作默认协议的渠道:Responses 客户端原生直通;chat 客户端退到渠道
+    /// 勾选的 openai / anthropic(没有 Responses → chat 的转换,原样打到 /responses
+    /// 必然失败)。
+    #[test]
+    fn responses_default_channel_serves_chat_clients_via_other_protocol() {
+        let mut p = bare_provider();
+        p.default_protocol = "responses".into();
+        p.protocols = "[\"responses\",\"openai\"]".into();
+        assert_eq!(
+            upstream_protocol_for(&p, Protocol::Responses),
+            Protocol::Responses
+        );
+        assert_eq!(
+            upstream_protocol_for(&p, Protocol::OpenAi),
+            Protocol::OpenAi,
+            "chat 客户端走渠道勾选的 openai"
+        );
+        assert_eq!(
+            upstream_protocol_for(&p, Protocol::Anthropic),
+            Protocol::OpenAi,
+            "anthropic 客户端同样退到 openai(再由协议层转换)"
+        );
+
+        // 只勾了 anthropic 作备选:按声明顺序取到它
+        p.protocols = "[\"responses\",\"anthropic\"]".into();
+        assert_eq!(
+            upstream_protocol_for(&p, Protocol::OpenAi),
+            Protocol::Anthropic
+        );
+
+        // 只声明 responses:按客户端协议发(渠道服务不了这个客户端,上游如实报错)
+        p.protocols = "[\"responses\"]".into();
+        assert_eq!(
+            upstream_protocol_for(&p, Protocol::OpenAi),
+            Protocol::OpenAi
+        );
+        assert_eq!(
+            upstream_protocol_for(&p, Protocol::Anthropic),
+            Protocol::Anthropic
+        );
+        // responses 客户端照常原生直通
+        assert_eq!(
+            upstream_protocol_for(&p, Protocol::Responses),
+            Protocol::Responses
         );
     }
 

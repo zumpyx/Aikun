@@ -22,6 +22,7 @@
 //! 行数/rowid、也不触及 updated_at 的**同秒内第二次**直写 UPDATE 可能
 //! 不触发重建(首笔会被 token 捕获;管理端路径无此洞——有世代计数)。
 
+use std::collections::HashMap;
 use std::sync::{Arc, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use aikun_channels::Provider;
@@ -38,6 +39,10 @@ pub(crate) struct ChannelEntry {
     pub models: Vec<String>,
     /// model_mapping 的**非空** key(空前缀不匹配任何模型,同旧口径)。
     pub mapping_keys: Vec<String>,
+    /// `models` / `mapping_keys` 的小写形态(与上两个数组同下标):模型名
+    /// 忽略大小写匹配用。建快照时算一次,选路路径只做字符串比较。
+    models_lower: Vec<String>,
+    mapping_keys_lower: Vec<String>,
 }
 
 impl ChannelEntry {
@@ -53,21 +58,37 @@ impl ChannelEntry {
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
+        let models_lower = models.iter().map(|m| m.to_lowercase()).collect();
+        let mapping_keys_lower = mapping_keys.iter().map(|k| k.to_lowercase()).collect();
         Self {
             provider,
             models,
             mapping_keys,
+            models_lower,
+            mapping_keys_lower,
         }
     }
 
     /// 与旧 `provider_supports_model` 同口径:精确模型名,或任一非空
-    /// 映射 key 的前缀命中。
+    /// 映射 key 的前缀命中。**忽略大小写**:精确比较未命中时再按小写
+    /// 等价比一次(渠道清单写 `MiniMax-M3`,用户请求 `minimax-m3` 也算
+    /// 该渠道支持;发往上游的写法另由管线按清单改写)。
     pub(crate) fn supports_model(&self, model: &str) -> bool {
-        self.models.iter().any(|m| m == model)
+        // 绝大多数请求精确命中:零分配的快路径。
+        if self.models.iter().any(|m| m == model)
             || self
                 .mapping_keys
                 .iter()
                 .any(|k| model.starts_with(k.as_str()))
+        {
+            return true;
+        }
+        let lower = model.to_lowercase();
+        self.models_lower.contains(&lower)
+            || self
+                .mapping_keys_lower
+                .iter()
+                .any(|k| lower.starts_with(k.as_str()))
     }
 }
 
@@ -75,18 +96,56 @@ impl ChannelEntry {
 /// `Arc` 共享给并发的选路请求。
 pub struct TopologySnapshot {
     entries: RwLock<Vec<ChannelEntry>>,
+    /// 小写模型名 → 渠道清单 / 映射 key 里的原始写法(去重):管线入口把
+    /// 请求的模型名解析成网关已知写法用。建快照时算一次;条目被禁用
+    /// 移除后这里可能多留几个名字,只影响写法解析、不影响选路。
+    model_index: HashMap<String, Vec<String>>,
+}
+
+/// 建模型名索引:遍历全部条目的清单与映射 key。
+fn index_models(entries: &[ChannelEntry]) -> HashMap<String, Vec<String>> {
+    let mut index: HashMap<String, Vec<String>> = HashMap::new();
+    for e in entries {
+        for name in e.models.iter().chain(e.mapping_keys.iter()) {
+            let spellings = index.entry(name.to_lowercase()).or_default();
+            if !spellings.iter().any(|s| s == name) {
+                spellings.push(name.clone());
+            }
+        }
+    }
+    index
 }
 
 impl TopologySnapshot {
     fn from_providers(providers: Vec<Provider>) -> Self {
+        let entries: Vec<ChannelEntry> = providers.into_iter().map(ChannelEntry::new).collect();
+        let model_index = index_models(&entries);
         Self {
-            entries: RwLock::new(providers.into_iter().map(ChannelEntry::new).collect()),
+            entries: RwLock::new(entries),
+            model_index,
         }
     }
 
     fn empty() -> Self {
         Self {
             entries: RwLock::new(Vec::new()),
+            model_index: HashMap::new(),
+        }
+    }
+
+    /// 请求的模型名在网关已知模型(启用渠道的清单与映射 key)里的写法:
+    /// * 入参本身就是已知写法 → 原样(`Some(入参)`);
+    /// * 只有一种写法与它忽略大小写相同 → 那种写法;
+    /// * 多种写法只差大小写(渠道之间写法不一致,交不出唯一的规范形)或
+    ///   网关不认识这个名字 → `None`,调用方保留原请求名。
+    pub fn canonical_model(&self, requested: &str) -> Option<String> {
+        let known = self.model_index.get(&requested.to_lowercase())?;
+        if known.iter().any(|n| n == requested) {
+            return Some(requested.to_string());
+        }
+        match known.len() {
+            1 => Some(known[0].clone()),
+            _ => None,
         }
     }
 
@@ -348,6 +407,127 @@ mod tests {
         assert!(!e.supports_model("gpt-4"));
     }
 
+    /// 模型名忽略大小写:清单写 `MiniMax-M3`,请求 `minimax-m3` 也算支持;
+    /// 映射 key 的前缀命中同样忽略大小写。发往上游的写法另由管线的
+    /// `apply_model_mapping` 按被选中渠道的清单改写。
+    #[test]
+    fn entry_supports_model_ignores_case() {
+        let p = |models: &str, mapping: &str| {
+            ChannelEntry::new(Provider {
+                id: "p".into(),
+                name: "p".into(),
+                provider_type: "openai".into(),
+                openai_base_url: "http://x".into(),
+                anthropic_base_url: String::new(),
+                api_key: "k".into(),
+                key_decrypt_failed: false,
+                models: models.into(),
+                priority: 0,
+                weight: 1.0,
+                is_active: true,
+                health_status: "healthy".into(),
+                latency_ms: 0.0,
+                error_rate: 0.0,
+                last_health_check: None,
+                max_retries: 3,
+                timeout_secs: 120,
+                created_at: String::new(),
+                updated_at: String::new(),
+                proxy_url: String::new(),
+                model_mapping: mapping.into(),
+                consecutive_failures: 0,
+                disabled_reason: String::new(),
+                protocols: "[\"openai\"]".into(),
+                default_protocol: "openai".into(),
+                note: String::new(),
+                website_url: String::new(),
+                channel_kind: String::new(),
+                balance_url: String::new(),
+            })
+        };
+        let e = p(r#"["MiniMax-M3","GLM-5.3"]"#, r#"{"Claude-": "x"}"#);
+        assert!(e.supports_model("minimax-m3"));
+        assert!(e.supports_model("MINIMAX-M3"));
+        assert!(e.supports_model("glm-5.3"));
+        assert!(e.supports_model("claude-3-opus"));
+        assert!(!e.supports_model("minimax-m3-flash"));
+        assert!(!e.supports_model("gpt-5.3"));
+    }
+
+    /// 快照级规范写法:全网关只有一种写法时解析成它;写法不一致或未知
+    /// 模型不解析(调用方保留原请求名)。
+    #[test]
+    fn canonical_model_resolves_case_variants() {
+        let provider = |id: &str, models: &str, mapping: &str| Provider {
+            id: id.into(),
+            name: id.into(),
+            provider_type: "openai".into(),
+            openai_base_url: "http://x".into(),
+            anthropic_base_url: String::new(),
+            api_key: "k".into(),
+            key_decrypt_failed: false,
+            models: models.into(),
+            priority: 0,
+            weight: 1.0,
+            is_active: true,
+            health_status: "healthy".into(),
+            latency_ms: 0.0,
+            error_rate: 0.0,
+            last_health_check: None,
+            max_retries: 3,
+            timeout_secs: 120,
+            created_at: String::new(),
+            updated_at: String::new(),
+            proxy_url: String::new(),
+            model_mapping: mapping.into(),
+            consecutive_failures: 0,
+            disabled_reason: String::new(),
+            protocols: "[\"openai\"]".into(),
+            default_protocol: "openai".into(),
+            note: String::new(),
+            website_url: String::new(),
+            channel_kind: String::new(),
+            balance_url: String::new(),
+        };
+        let snap = TopologySnapshot::from_providers(vec![provider(
+            "a",
+            r#"["MiniMax-M3"]"#,
+            r#"{"gpt-": "up"}"#,
+        )]);
+        // 已知写法原样;大小写变体解析成清单 / 映射 key 的写法
+        assert_eq!(
+            snap.canonical_model("MiniMax-M3").as_deref(),
+            Some("MiniMax-M3")
+        );
+        assert_eq!(
+            snap.canonical_model("minimax-m3").as_deref(),
+            Some("MiniMax-M3")
+        );
+        assert_eq!(
+            snap.canonical_model("MINIMAX-M3").as_deref(),
+            Some("MiniMax-M3")
+        );
+        assert_eq!(snap.canonical_model("GPT-").as_deref(), Some("gpt-"));
+        // 只靠前缀命中的名字与未知模型:不解析
+        assert_eq!(snap.canonical_model("gpt-4o"), None);
+        assert_eq!(snap.canonical_model("unknown-model"), None);
+
+        // 两个渠道写法只差大小写:各自的写法原样,第三种写法交不出唯一规范形
+        let snap = TopologySnapshot::from_providers(vec![
+            provider("a", r#"["MiniMax-M3"]"#, ""),
+            provider("b", r#"["minimax-m3"]"#, ""),
+        ]);
+        assert_eq!(
+            snap.canonical_model("MiniMax-M3").as_deref(),
+            Some("MiniMax-M3")
+        );
+        assert_eq!(
+            snap.canonical_model("minimax-m3").as_deref(),
+            Some("minimax-m3")
+        );
+        assert_eq!(snap.canonical_model("MINIMAX-M3"), None);
+    }
+
     /// EMA 镜像公式与 SQL 逐值对拍(公式拷贝自 selector 的 UPDATE 语句)。
     #[test]
     fn mirror_ema_matches_sql_formula() {
@@ -446,11 +626,14 @@ mod tests {
                 balance_url: String::new(),
             })
         };
+        let entries = vec![
+            mk("a", "[\"gpt-4\"]", "healthy", 60),
+            mk("b", "[\"gpt-4\",\"claude-3\"]", "unhealthy", 300),
+        ];
+        let model_index = index_models(&entries);
         let snap = TopologySnapshot {
-            entries: RwLock::new(vec![
-                mk("a", "[\"gpt-4\"]", "healthy", 60),
-                mk("b", "[\"gpt-4\",\"claude-3\"]", "unhealthy", 300),
-            ]),
+            entries: RwLock::new(entries),
+            model_index,
         };
         assert_eq!(snap.max_timeout_secs(), 300);
         // unhealthy 渠道不计入;映射 key 并入

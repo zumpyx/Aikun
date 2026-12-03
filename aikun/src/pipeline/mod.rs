@@ -143,7 +143,6 @@ async fn pipeline_entry(
     );
 
     let model = extract_model(&body);
-    span.record("model", model.as_str());
     // 热路径每请求日志用 debug 级:生产默认 info 级下保持安静,
     // 高并发时不至于让 stdout 日志 I/O 成为瓶颈。
     debug!(
@@ -159,9 +158,32 @@ async fn pipeline_entry(
         }
     );
 
-    let request_type = conversion.request_type(client_protocol);
+    let requested_model = model;
     let is_stream = !matches!(conversion, Conversion::Passthrough { .. })
         && body["stream"].as_bool().unwrap_or(false);
+
+    // ---- 模型名规范化(忽略大小写) ----
+    // 用户按任意大小写请求模型:请求名在网关已知模型(启用渠道的清单与映射
+    // key)里只有一种写法时,后续一律按那种写法走——白名单、计费、渠道亲和、
+    // 日志不会把大小写变体当成不同模型;请求体里的 model 同步改写,发往上游
+    // 的就是规范写法。各渠道清单写法不一致时交不出唯一规范形,以及网关不
+    // 认识的名字:保留原请求名(选路仍忽略大小写,上游写法由
+    // apply_model_mapping 按被选中的渠道再定)。这份快照下面算整体 deadline
+    // 还要用,不多查一次库。
+    let snap = crate::channel::registry::shared()
+        .current(&state.store)
+        .await;
+    let model = snap
+        .canonical_model(&requested_model)
+        .unwrap_or_else(|| requested_model.clone());
+    let mut body = body;
+    if model != requested_model {
+        debug!("Model name normalized: '{}' → '{}'", requested_model, model);
+        body["model"] = json!(model);
+    }
+    span.record("model", model.as_str());
+
+    let request_type = conversion.request_type(client_protocol);
 
     // 与 attempt_loop 共享的已尝试渠道(按选择顺序):整体 deadline 取消
     // 在途尝试时,对最后在试渠道补记一次失败——被取消的尝试不会走任何
@@ -174,6 +196,7 @@ async fn pipeline_entry(
         api_key_id: auth_ctx.api_key_id.clone(),
         client_protocol,
         model: model.clone(),
+        requested_model,
         conversion,
         body,
         is_stream,
@@ -246,7 +269,7 @@ async fn pipeline_entry(
         );
     }
     if let Some(key) = &ctx.cache_key
-        && let Some(hit) = state.cache.get(key).await
+        && let Some(mut hit) = state.cache.get(key).await
     {
         debug!(
             request_id = %request_id,
@@ -254,6 +277,11 @@ async fn pipeline_entry(
             client_protocol, model, claims.username
         );
         span.record("cache_hit", true);
+        // 缓存键按规范写法计算,大小写变体共用一条缓存;回显的模型名跟随
+        // 本次请求的写法(与未命中路径回写 requested_model 同口径)。
+        if hit.body.get("model").is_some_and(|v| v.is_string()) {
+            hit.body["model"] = json!(ctx.requested_model);
+        }
         crate::billing::ledger::record_cache_hit(
             &state,
             &request_id,
@@ -277,13 +305,10 @@ async fn pipeline_entry(
 
     // ---- 整体 deadline ----
     // 单次尝试的超时取全局与渠道级 timeout_secs 的较大者:渠道允许配到
-    // 600s,整体 deadline 若只按全局值算会把它静默截断。取值改走渠道拓扑
+    // 600s,整体 deadline 若只按全局值算会把它静默截断。取值走渠道拓扑
     // 快照(roadmap 阶段 3;与旧 SELECT MAX(timeout_secs) WHERE is_active=1
-    // 同值),探测/取值仍在 blocking 线程。
-    let max_channel_timeout = crate::channel::registry::shared()
-        .current(&state.store)
-        .await
-        .max_timeout_secs();
+    // 同值)——就是上面规范化模型名时拿到的那份,不多查一次库。
+    let max_channel_timeout = snap.max_timeout_secs();
     let per_attempt_secs = state
         .config
         .request_timeout_secs
@@ -382,33 +407,72 @@ fn with_request_id(mut resp: Response, request_id: &str) -> Response {
     resp
 }
 
-/// Rewrite the upstream body's model field using the channel's model mapping.
+/// 按渠道自己的规矩定发往上游的模型名(用户侧模型名忽略大小写):
+/// 1. 渠道模型清单里与请求名忽略大小写相同的写法——清单写 `MiniMax-M3`、
+///    用户请求 `minimax-m3`,发出去的就是 `MiniMax-M3`;
+/// 2. 渠道的模型映射:精确 key → 忽略大小写的精确 key → 最长前缀 key
+///    (区分大小写)→ 最长前缀 key(忽略大小写);命中即换成映射值。
+///
+/// 两步都没命中则原样(非字符串的 model 不动)。
 pub(crate) fn apply_model_mapping(provider: &crate::models::Provider, upstream_body: &mut Value) {
-    if provider.model_mapping.is_empty() {
+    let Some(current) = upstream_body["model"].as_str().map(str::to_string) else {
         return;
-    }
+    };
+    let models: Vec<String> = serde_json::from_str(&provider.models).unwrap_or_default();
+    let mut resolved = models
+        .iter()
+        .find(|m| same_model_name(m, &current))
+        .cloned()
+        .unwrap_or(current);
     let mapping: std::collections::HashMap<String, String> =
-        match serde_json::from_str(&provider.model_mapping) {
-            Ok(m) => m,
-            Err(_) => return,
-        };
-    if mapping.is_empty() {
-        return;
-    }
-    let current = upstream_body["model"].as_str().unwrap_or("").to_string();
+        serde_json::from_str(&provider.model_mapping).unwrap_or_default();
     // Exact match first, then the longest matching prefix key (deterministic,
-    // unlike iterating a HashMap and taking the first prefix hit).
-    let mapped = mapping.get(&current).or_else(|| {
-        mapping
-            .keys()
-            .filter(|k| !k.is_empty() && current.starts_with(k.as_str()))
-            .max_by_key(|k| k.len())
-            .and_then(|k| mapping.get(k))
-    });
-    if let Some(target) = mapped {
-        debug!("Model mapping: '{}' → '{}'", current, target);
-        upstream_body["model"] = json!(target);
+    // unlike iterating a HashMap and taking the first prefix hit); both steps
+    // fall back to a case-insensitive comparison.
+    if !mapping.is_empty() {
+        let mapped = mapping
+            .get(&resolved)
+            .or_else(|| {
+                mapping
+                    .iter()
+                    .find(|(k, _)| same_model_name(k, &resolved))
+                    .map(|(_, v)| v)
+            })
+            .or_else(|| longest_prefix_key(&mapping, &resolved, false))
+            .or_else(|| longest_prefix_key(&mapping, &resolved, true));
+        if let Some(target) = mapped {
+            debug!("Model mapping: '{}' → '{}'", resolved, target);
+            resolved = target.clone();
+        }
     }
+    if upstream_body["model"] != json!(resolved) {
+        upstream_body["model"] = json!(resolved);
+    }
+}
+
+/// 模型名忽略大小写相等(非 ASCII 也成立)。
+fn same_model_name(a: &str, b: &str) -> bool {
+    a.to_lowercase() == b.to_lowercase()
+}
+
+/// 映射表里作为 `current` 前缀的最长非空 key 对应的映射值(无则 None);
+/// `ignore_case` 为真时按小写等价比较前缀。长度相同的 key 再按字典序
+/// 取大,不随 HashMap 迭代顺序漂移。
+fn longest_prefix_key<'a>(
+    mapping: &'a std::collections::HashMap<String, String>,
+    current: &str,
+    ignore_case: bool,
+) -> Option<&'a String> {
+    let lower = ignore_case.then(|| current.to_lowercase());
+    mapping
+        .iter()
+        .filter(|(k, _)| !k.is_empty())
+        .filter(|(k, _)| match &lower {
+            Some(l) => l.starts_with(&k.to_lowercase()),
+            None => current.starts_with(k.as_str()),
+        })
+        .max_by(|(ka, _), (kb, _)| (ka.len(), ka.as_str()).cmp(&(kb.len(), kb.as_str())))
+        .map(|(_, v)| v)
 }
 
 /// 读取上游 JSON 响应体(8MB 上限),错误转成对话路径的英文文案。
@@ -522,6 +586,56 @@ mod tests {
         let p = provider_with_mapping("");
         apply_model_mapping(&p, &mut body);
         assert_eq!(body["model"], "gpt-4");
+    }
+
+    /// 渠道清单的写法即渠道的规矩:用户请求忽略大小写命中清单时,发往上游
+    /// 的是清单里的写法(没有映射也一样);清单里没有的名字原样。
+    #[test]
+    fn upstream_model_follows_channel_list_spelling() {
+        let mut p = provider_with_mapping("");
+        p.models = r#"["MiniMax-M3","GLM-5.3"]"#.into();
+        let mut body = json!({"model": "minimax-m3"});
+        apply_model_mapping(&p, &mut body);
+        assert_eq!(body["model"], "MiniMax-M3");
+        let mut body = json!({"model": "GLM-5.3"});
+        apply_model_mapping(&p, &mut body);
+        assert_eq!(body["model"], "GLM-5.3");
+        // 清单里没有(只靠选路的忽略大小写前缀命中或未知模型):不改写
+        let mut body = json!({"model": "MINIMAX-M3-FLASH"});
+        apply_model_mapping(&p, &mut body);
+        assert_eq!(body["model"], "MINIMAX-M3-FLASH");
+        // model 不是字符串:不动
+        let mut body = json!({"model": 7});
+        apply_model_mapping(&p, &mut body);
+        assert_eq!(body["model"], 7);
+    }
+
+    /// 映射的精确 key 与前缀 key 都忽略大小写;精确(含忽略大小写)仍优先于
+    /// 前缀,前缀仍取最长。
+    #[test]
+    fn mapping_matches_ignoring_case() {
+        let p = provider_with_mapping(
+            r#"{"gpt-4": "exact", "GPT-4O": "ci-exact", "claude-": "prefix"}"#,
+        );
+        let mut body = json!({"model": "GPT-4"});
+        apply_model_mapping(&p, &mut body);
+        assert_eq!(body["model"], "exact", "精确 key 忽略大小写");
+        let mut body = json!({"model": "gpt-4o"});
+        apply_model_mapping(&p, &mut body);
+        assert_eq!(body["model"], "ci-exact", "精确 key 优先于前缀");
+        let mut body = json!({"model": "CLAUDE-3-OPUS"});
+        apply_model_mapping(&p, &mut body);
+        assert_eq!(body["model"], "prefix", "前缀 key 忽略大小写");
+    }
+
+    /// 清单写法先于映射:请求名先改成清单里的写法,再按映射 key 匹配。
+    #[test]
+    fn list_spelling_applies_before_mapping() {
+        let mut p = provider_with_mapping(r#"{"MiniMax-M3": "upstream-m3"}"#);
+        p.models = r#"["MiniMax-M3"]"#.into();
+        let mut body = json!({"model": "MINIMAX-M3"});
+        apply_model_mapping(&p, &mut body);
+        assert_eq!(body["model"], "upstream-m3");
     }
 
     /// 9.6:所有出口都带 X-Request-Id。

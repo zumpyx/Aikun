@@ -111,6 +111,17 @@ async fn async_main() {
         config.breaker_failure_threshold,
         config.breaker_cooldown_secs,
     );
+    // Grok Build 的 OAuth 应用:注入 issuer 并登记进凭证管理器(订阅渠道
+    // 共用的 access token 换发 / refresh token 轮换落库)。
+    channel::grok_build::init(config.grok_oauth_issuer.clone());
+    // Kimi Code 同款:注入国内站 OAuth host、把网关版本交给适配器(诚实 UA)、登记应用。
+    channel::kimi_code::init(config.kimi_oauth_host.clone());
+    // MiniMax Code 同款:渠道行存 refresh token,access token 发送前换(官方客户端
+    // 也是靠 refresh token 续期;只存 access token 的渠道过一阵就失效)。
+    channel::minimax_code::init(config.minimax_oauth_origin.clone());
+    // 在线登录成功后的首拉(昵称 / 模型目录)默认打官方根;端到端测试经配置
+    // 改指模拟服务,封住外网。
+    channel::oauth::set_login_initial_fetch_base(config.login_initial_fetch_base.clone());
 
     // 运维逃生口:设置 AIKUN_RESET_ADMIN_PASSWORD 后,启动即重置 admin 密码
     // 并 token_version + 1(旧会话全部失效)。密码本身绝不打印到日志。
@@ -252,6 +263,24 @@ async fn async_main() {
         ))
         .with_state(state.clone());
 
+    // Grok Build:在线登录 / 账号信息(手写路由,两层中间件与上面同款)
+    let grok_routes = channel::grok_build::routes()
+        .layer(middleware::from_fn(require_admin))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth_middleware,
+        ))
+        .with_state(state.clone());
+
+    // Kimi Code:在线登录 / 账号信息(手写路由,两层中间件与上面同款;全程直连)
+    let kimi_routes = channel::kimi_code::routes()
+        .layer(middleware::from_fn(require_admin))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth_middleware,
+        ))
+        .with_state(state.clone());
+
     // --- Public routes (no auth) ---
     // Auth tag 的 /、/static、/api/auth/login 已迁 crates/aikun-admin,
     // 由上方 auth_routes 承担;管理面(User/Admin tag)同样由生成路由承担。
@@ -342,6 +371,8 @@ async fn async_main() {
         .merge(relay_routes)
         .merge(admin_routes.with_state(()))
         .merge(minimax_routes)
+        .merge(grok_routes)
+        .merge(kimi_routes)
         .merge(user_routes.with_state(()))
         .merge(auth_routes.with_state(()))
         .fallback(move |req: axum::extract::Request| {
@@ -1325,6 +1356,123 @@ impl GatewayProbes {
         let plain = crate::crypto::decrypt_or_plain(&self.store.cipher, &enc.business_token);
         (!plain.trim().is_empty()).then_some(plain)
     }
+
+    /// OAuth 凭证托管渠道(Grok Build / Kimi Code / MiniMax Code):把行内的 refresh token 换成
+    /// access token 的渠道副本(轮换落库);非托管类型原样克隆。传入渠道的
+    /// api_key 密文 / 明文都行(先按需解密——凭证管理器要的是明文 refresh token)。
+    async fn with_access_token(
+        &self,
+        provider: &aikun_channels::Provider,
+    ) -> Result<aikun_channels::Provider, crate::channel::oauth::CredentialError> {
+        let tm = crate::channel::oauth::TokenManager::shared();
+        let mut row = provider.clone();
+        row.api_key = crate::crypto::decrypt_or_plain(&self.store.cipher, &row.api_key);
+        if tm.is_managed(&row) {
+            tm.provider_with_token(&self.store, &row, &self.clients)
+                .await
+        } else {
+            Ok(row)
+        }
+    }
+
+    /// 管理面拉模型:OAuth 凭证托管类型的分流。
+    /// * key 就是库里的当前值且带 provider_id(编辑态没改 key / 详情窗):按渠道
+    ///   换 access token(轮换落库),真打上游目录;
+    /// * 其余(新建态粘贴的 refresh token、编辑态新填的 key):**不换发**。换发会
+    ///   在渠道落库之前把粘贴的 token 轮换掉——旧值作废、新值被丢弃,随后表单
+    ///   仍拿原 token 建渠道,渠道一建好就是死凭证。直接给适配器的兜底目录,
+    ///   token 端点零调用;建好后在详情窗走带 provider_id 的路径拉真实目录。
+    async fn fetch_models_oauth(
+        &self,
+        probe: providers_port::FetchModelsProbe,
+    ) -> Result<Vec<String>, providers_port::FetchModelsError> {
+        use crate::channel::oauth::{CredentialError, RELOGIN_HINT, TokenManager, UpstreamError};
+        let kind = probe.channel_kind.trim();
+        let live = match probe.provider_id.as_deref() {
+            Some(pid) if probe.key_from_store => self
+                .store
+                .channels
+                .get_provider(pid)
+                .await
+                .ok()
+                .flatten()
+                .filter(|row| TokenManager::shared().is_managed(row)),
+            _ => None,
+        };
+        let Some(row) = live else {
+            if kind == aikun_channels::adapters::grok_build::KIND {
+                return Ok(crate::channel::grok_build::default_models());
+            }
+            if kind == aikun_channels::adapters::kimi_code::KIND {
+                return Ok(crate::channel::kimi_code::default_models());
+            }
+            if kind == aikun_channels::adapters::minimax_code::KIND {
+                return Ok(crate::channel::minimax_code::fallback_models());
+            }
+            return Err(providers_port::FetchModelsError::NoModels);
+        };
+        let token = match self.with_access_token(&row).await {
+            Ok(p) => p.api_key,
+            Err(CredentialError::Permanent(_)) => {
+                return Err(providers_port::FetchModelsError::UpstreamStatus {
+                    status: 401,
+                    message: format!("{RELOGIN_HINT}(请在渠道详情里重新登录)"),
+                });
+            }
+            Err(CredentialError::Transient(m)) => {
+                return Err(providers_port::FetchModelsError::Connect {
+                    message: format!("凭证换发暂时失败:{m}"),
+                });
+            }
+        };
+        // 客户端按渠道类型选:Kimi Code 一律直连,Grok Build 走渠道代理。
+        let client = crate::channel::transport::cached_client_for(
+            &self.clients,
+            &row,
+            "fetch-models",
+            15,
+            self.config.connect_timeout_secs,
+        );
+        let map_err = |e: UpstreamError| match e {
+            UpstreamError::Transport(m) | UpstreamError::Read(m) => {
+                providers_port::FetchModelsError::Connect { message: m }
+            }
+            UpstreamError::Status(status, message) => {
+                providers_port::FetchModelsError::UpstreamStatus { status, message }
+            }
+        };
+        if kind == aikun_channels::adapters::grok_build::KIND {
+            return crate::channel::grok_build::fetch_models(&client, &token, &probe.base_url)
+                .await
+                .map_err(map_err);
+        }
+        if kind == aikun_channels::adapters::kimi_code::KIND {
+            // 地址留空时按渠道行的国内 / 国际判定取默认站;账号接口的根须带 /v1。
+            let base = if probe.base_url.trim().is_empty() {
+                aikun_channels::adapters::kimi_code::default_base(&row).to_string()
+            } else {
+                probe.base_url.clone()
+            };
+            return crate::channel::kimi_code::fetch_models(
+                &client,
+                &token,
+                &crate::channel::kimi_code::api_root(&base),
+            )
+            .await
+            .map_err(map_err);
+        }
+        if kind == aikun_channels::adapters::minimax_code::KIND {
+            // 账号网关的模型目录描述符 → catalog;拉不到时模块内回退官方目录。
+            return crate::channel::minimax_code::fetch_models(
+                &client,
+                &token,
+                crate::channel::minimax_code::region_of(&row),
+            )
+            .await
+            .map_err(|m| providers_port::FetchModelsError::Connect { message: m });
+        }
+        Err(providers_port::FetchModelsError::NoModels)
+    }
 }
 
 #[async_trait::async_trait]
@@ -1701,13 +1849,38 @@ impl providers_port::ProviderProbes for GatewayProbes {
     async fn check_health(&self, probe: providers_port::HealthProbe) -> (String, f64) {
         let protocol = aikun_protocol::Protocol::parse(&probe.protocol)
             .unwrap_or_else(|| aikun_protocol::Protocol::for_provider_type(&probe.protocol));
+        let started = std::time::Instant::now();
+        // OAuth 凭证托管渠道:行内 api_key 是 refresh token,先换 access token
+        // (轮换落库)。凭证作废直接判 unhealthy(与请求路径「401 立即禁用」
+        // 口径一致);换发暂时失败只是这次没探成,判 degraded。
+        let (api_key, proxy_url) = match probe.provider_id.as_deref() {
+            Some(pid) => match self.store.channels.get_provider(pid).await {
+                Ok(Some(row)) if crate::channel::oauth::TokenManager::shared().is_managed(&row) => {
+                    match self.with_access_token(&row).await {
+                        Ok(p) => (p.api_key, p.proxy_url),
+                        Err(crate::channel::oauth::CredentialError::Permanent(_)) => {
+                            tracing::warn!("Health check [{}]: OAuth 凭证作废,请重新在线登录", pid);
+                            return (
+                                "unhealthy".to_string(),
+                                started.elapsed().as_millis() as f64,
+                            );
+                        }
+                        Err(crate::channel::oauth::CredentialError::Transient(_)) => {
+                            return ("degraded".to_string(), started.elapsed().as_millis() as f64);
+                        }
+                    }
+                }
+                _ => (probe.api_key, probe.proxy_url),
+            },
+            None => (probe.api_key, probe.proxy_url),
+        };
         crate::channel::health::check_provider_health(
             &self.clients,
             &probe.base_url,
-            &probe.api_key,
+            &api_key,
             protocol,
             probe.timeout_secs,
-            &probe.proxy_url,
+            &proxy_url,
             &probe.channel_kind,
             self.config.connect_timeout_secs,
         )
@@ -1728,6 +1901,21 @@ impl providers_port::ProviderProbes for GatewayProbes {
                 });
             }
         };
+        // OAuth 凭证托管类型:api_key 是 refresh token,不能直接当 Bearer;
+        // 分流规则见 fetch_models_oauth(新建态不换发,给兜底目录)。
+        let kind_for_adapter = if probe.channel_kind.trim().is_empty()
+            && probe.base_url.to_lowercase().contains("api.deepseek.com")
+        {
+            aikun_channels::adapters::deepseek::KIND
+        } else {
+            probe.channel_kind.trim()
+        };
+        if aikun_channels::registry()
+            .resolve(kind_for_adapter)
+            .oauth_managed()
+        {
+            return self.fetch_models_oauth(probe).await;
+        };
         let client = crate::channel::transport::cached_client(
             &self.clients,
             &probe.proxy_url,
@@ -1735,17 +1923,14 @@ impl providers_port::ProviderProbes for GatewayProbes {
             15,
             self.config.connect_timeout_secs,
         );
-        let kind = if probe.channel_kind.trim().is_empty()
-            && probe.base_url.to_lowercase().contains("api.deepseek.com")
-        {
-            aikun_channels::adapters::deepseek::KIND.to_string()
-        } else {
-            probe.channel_kind.trim().to_string()
-        };
-        let adapter = aikun_channels::registry().resolve(&kind);
+        let adapter = aikun_channels::registry().resolve(kind_for_adapter);
         let url = adapter.models_url(&probe.base_url, protocol);
         let mut upstream_req = client.get(&url);
         for (k, v) in adapter.auth_headers(&probe.api_key, protocol) {
+            upstream_req = upstream_req.header(k, v);
+        }
+        // 附加头的恒定部分(与对话 / 健康探测同口径;没有渠道行与请求体)。
+        for (k, v) in adapter.extra_headers_for(None, protocol, None) {
             upstream_req = upstream_req.header(k, v);
         }
         // zcode 无独立 /models 端点。按官方：client/configs → builtin 配置 → builtinModelIds。
@@ -1821,19 +2006,8 @@ impl providers_port::ProviderProbes for GatewayProbes {
             }
             return Ok(models);
         }
-        // MiniMax Code：models-dev catalog，失败回退官方 catalog。
-        if probe.channel_kind.trim() == aikun_channels::adapters::minimax_code::KIND {
-            let client = crate::channel::transport::cached_client(
-                &self.clients,
-                &probe.proxy_url,
-                "minimax-models",
-                15,
-                self.config.connect_timeout_secs,
-            );
-            return crate::channel::minimax_code::fetch_models(&client, &probe.api_key)
-                .await
-                .map_err(|e| providers_port::FetchModelsError::Connect { message: e });
-        }
+        // MiniMax Code 是凭证托管类型,上面已分流到 fetch_models_oauth(行内 api_key
+        // 是 refresh token,不能直接当 Bearer 打模型目录)。
         let resp = match upstream_req.send().await {
             Ok(r) => r,
             Err(e) => {
@@ -1888,6 +2062,22 @@ impl providers_port::ProviderProbes for GatewayProbes {
     ) -> providers_port::ModelProbeOutcome {
         let protocol = aikun_protocol::Protocol::parse(&protocol)
             .unwrap_or_else(|| aikun_protocol::Protocol::for_provider_type(&protocol));
+        // OAuth 凭证托管渠道(Grok Build / Kimi Code):行内 api_key 是 refresh
+        // token,先换 access token;换发失败按探针失败回报(凭证作废 → 401,
+        // 文案含重新登录),由管理面照常落 model_health。
+        let provider = match self.with_access_token(&provider).await {
+            Ok(p) => p,
+            Err(e) => {
+                return providers_port::ModelProbeOutcome {
+                    ok: false,
+                    latency_ms: 0.0,
+                    status: if e.is_permanent() { 401 } else { 0 },
+                    error: Some(e.message().to_string()),
+                    snippet: None,
+                    response: None,
+                };
+            }
+        };
         let probe = crate::channel::model_test::probe_model(
             &self.clients,
             &provider,
@@ -1949,122 +2139,149 @@ impl providers_port::ProviderProbes for GatewayProbes {
             const STREAM_BUF_CAP: usize = 1024 * 1024;
             const STREAM_TEXT_CAP: usize = 64 * 1024;
 
-            let latency;
+            let started = std::time::Instant::now();
+            let mut latency = 0.0_f64;
             let mut text = String::new();
             let mut events: u32 = 0;
             // Some((status, message)) = 传输失败 / 非 200;None = 流式正常收尾。
             let mut fatal: Option<(u16, String)> = None;
             let mut stream_error: Option<String> = None;
 
-            match crate::channel::transport::send_request(
-                &clients,
-                &provider,
-                protocol,
-                body,
-                true,
-                120,
-                config.connect_timeout_secs,
-                config.ttfb_timeout_secs,
-                false, // 诊断辅助不取新号(off-peak 每日限额留给真实流量)
-                None,  // 不签 PAT(同上)
-            )
-            .await
-            {
-                Err((err_body, status, lat)) => {
-                    latency = lat;
-                    fatal = Some((
-                        status,
-                        err_body["error"]["message"]
-                            .as_str()
-                            .unwrap_or("upstream request failed")
-                            .to_string(),
-                    ));
-                }
-                Ok((resp, lat)) => {
-                    latency = lat;
-                    let status = resp.status().as_u16();
-                    if status != 200 {
-                        let v = crate::channel::transport::read_json_limited(
-                            resp,
-                            crate::channel::transport::MAX_RESP_BODY,
-                        )
+            // OAuth 凭证托管渠道(Grok Build / Kimi Code):行内 api_key 是 refresh
+            // token,先换 access token。本函数同步返回 Sse,换发只能写在 stream!
+            // 块内;失败直接以 fatal 收尾(凭证作废 → 401,文案含重新登录)。
+            let credential = {
+                let tm = crate::channel::oauth::TokenManager::shared();
+                if tm.is_managed(&provider) {
+                    tm.provider_with_token(&store, &provider, &clients)
                         .await
-                        .unwrap_or_else(|_| json!({}));
+                        .map(Some)
+                } else {
+                    Ok(None)
+                }
+            };
+            let provider = match credential {
+                Ok(p) => p.unwrap_or(provider),
+                Err(e) => {
+                    latency = started.elapsed().as_millis() as f64;
+                    fatal = Some((
+                        if e.is_permanent() { 401 } else { 0 },
+                        e.message().to_string(),
+                    ));
+                    provider
+                }
+            };
+            if fatal.is_none() {
+                match crate::channel::transport::send_request(
+                    &clients,
+                    &provider,
+                    protocol,
+                    body,
+                    true,
+                    120,
+                    config.connect_timeout_secs,
+                    config.ttfb_timeout_secs,
+                    false, // 诊断辅助不取新号(off-peak 每日限额留给真实流量)
+                    None,  // 不签 PAT(同上)
+                )
+                .await
+                {
+                    Err((err_body, status, lat)) => {
+                        latency = lat;
                         fatal = Some((
                             status,
-                            v["error"]["message"]
+                            err_body["error"]["message"]
                                 .as_str()
-                                .unwrap_or("upstream error")
+                                .unwrap_or("upstream request failed")
                                 .to_string(),
                         ));
-                    } else {
-                        let idle = std::time::Duration::from_secs(
-                            provider.timeout_secs.clamp(1, 600) as u64,
-                        );
-                        let deadline = tokio::time::Instant::now()
-                            + std::time::Duration::from_secs(STREAM_DEADLINE_SECS);
-                        let mut upstream = std::pin::pin!(resp.bytes_stream());
-                        let mut buf: Vec<u8> = Vec::new();
-                        loop {
-                            let now = tokio::time::Instant::now();
-                            if now >= deadline {
-                                stream_error = Some(format!(
-                                    "流式响应超过整体 {STREAM_DEADLINE_SECS}s 上限"
-                                ));
-                                break;
-                            }
-                            let wait = idle.min(deadline - now);
-                            let item = match tokio::time::timeout(wait, upstream.next()).await {
-                                Ok(Some(item)) => item,
-                                Ok(None) => break,
-                                Err(_) => {
-                                    stream_error = Some(
-                                        if tokio::time::Instant::now() >= deadline {
-                                            format!(
-                                                "流式响应超过整体 {STREAM_DEADLINE_SECS}s 上限"
-                                            )
-                                        } else {
-                                            format!("流式响应中断：超过 {}s 无数据", wait.as_secs())
-                                        },
-                                    );
+                    }
+                    Ok((resp, lat)) => {
+                        latency = lat;
+                        let status = resp.status().as_u16();
+                        if status != 200 {
+                            let v = crate::channel::transport::read_json_limited(
+                                resp,
+                                crate::channel::transport::MAX_RESP_BODY,
+                            )
+                            .await
+                            .unwrap_or_else(|_| json!({}));
+                            fatal = Some((
+                                status,
+                                v["error"]["message"]
+                                    .as_str()
+                                    .unwrap_or("upstream error")
+                                    .to_string(),
+                            ));
+                        } else {
+                            let idle = std::time::Duration::from_secs(
+                                provider.timeout_secs.clamp(1, 600) as u64,
+                            );
+                            let deadline = tokio::time::Instant::now()
+                                + std::time::Duration::from_secs(STREAM_DEADLINE_SECS);
+                            let mut upstream = std::pin::pin!(resp.bytes_stream());
+                            let mut buf: Vec<u8> = Vec::new();
+                            loop {
+                                let now = tokio::time::Instant::now();
+                                if now >= deadline {
+                                    stream_error = Some(format!(
+                                        "流式响应超过整体 {STREAM_DEADLINE_SECS}s 上限"
+                                    ));
                                     break;
                                 }
-                            };
-                            match item {
-                                Ok(bytes) => {
-                                    buf.extend_from_slice(&bytes);
-                                    for ev in aikun_protocol::parse_sse_events(&mut buf) {
-                                        events += 1;
-                                        let delta = sse_delta_text(protocol, &ev.data);
-                                        if delta.is_empty() {
-                                            continue;
-                                        }
-                                        if text.len() < STREAM_TEXT_CAP {
-                                            text.push_str(&delta);
-                                            if text.len() > STREAM_TEXT_CAP {
-                                                let mut end = STREAM_TEXT_CAP;
-                                                while !text.is_char_boundary(end) {
-                                                    end -= 1;
-                                                }
-                                                text.truncate(end);
-                                            }
-                                        }
-                                        // 事件契约:每个上游增量一个 delta 事件,
-                                        // data 为 {"text":"..."}。
-                                        yield Ok::<Event, Infallible>(
-                                            Event::default()
-                                                .event("delta")
-                                                .data(json!({"text": delta}).to_string()),
+                                let wait = idle.min(deadline - now);
+                                let item = match tokio::time::timeout(wait, upstream.next()).await {
+                                    Ok(Some(item)) => item,
+                                    Ok(None) => break,
+                                    Err(_) => {
+                                        stream_error = Some(
+                                            if tokio::time::Instant::now() >= deadline {
+                                                format!(
+                                                    "流式响应超过整体 {STREAM_DEADLINE_SECS}s 上限"
+                                                )
+                                            } else {
+                                                format!("流式响应中断：超过 {}s 无数据", wait.as_secs())
+                                            },
                                         );
-                                    }
-                                    if buf.len() > STREAM_BUF_CAP {
-                                        stream_error = Some("流式缓冲超过 1MB 上限".to_string());
                                         break;
                                     }
-                                }
-                                Err(e) => {
-                                    stream_error = Some(format!("流式传输出错: {e}"));
-                                    break;
+                                };
+                                match item {
+                                    Ok(bytes) => {
+                                        buf.extend_from_slice(&bytes);
+                                        for ev in aikun_protocol::parse_sse_events(&mut buf) {
+                                            events += 1;
+                                            let delta = sse_delta_text(protocol, &ev.data);
+                                            if delta.is_empty() {
+                                                continue;
+                                            }
+                                            if text.len() < STREAM_TEXT_CAP {
+                                                text.push_str(&delta);
+                                                if text.len() > STREAM_TEXT_CAP {
+                                                    let mut end = STREAM_TEXT_CAP;
+                                                    while !text.is_char_boundary(end) {
+                                                        end -= 1;
+                                                    }
+                                                    text.truncate(end);
+                                                }
+                                            }
+                                            // 事件契约:每个上游增量一个 delta 事件,
+                                            // data 为 {"text":"..."}。
+                                            yield Ok::<Event, Infallible>(
+                                                Event::default()
+                                                    .event("delta")
+                                                    .data(json!({"text": delta}).to_string()),
+                                            );
+                                        }
+                                        if buf.len() > STREAM_BUF_CAP {
+                                            stream_error = Some("流式缓冲超过 1MB 上限".to_string());
+                                            break;
+                                        }
+                                    }
+                                    Err(e) => {
+                                        stream_error = Some(format!("流式传输出错: {e}"));
+                                        break;
+                                    }
                                 }
                             }
                         }
@@ -2161,45 +2378,97 @@ impl stats_port::StatsStore for SurrealStatsStore {
     }
 }
 
+/// MiniMax 账号接口的失败响应:problem 形态(前端 errMsg 取 detail)。纯文本
+/// 响应体前端解析不出字段,界面上只会显示 unknown_error,看不到原因。
+fn minimax_error(
+    status: axum::http::StatusCode,
+    code: &str,
+    detail: impl Into<String>,
+) -> (axum::http::StatusCode, axum::Json<serde_json::Value>) {
+    (
+        status,
+        axum::Json(serde_json::json!({
+            "error": code,
+            "code": code,
+            "detail": detail.into(),
+            "status": status.as_u16(),
+            "title": status.canonical_reason().unwrap_or("Error"),
+        })),
+    )
+}
+
+type MinimaxError = (axum::http::StatusCode, axum::Json<serde_json::Value>);
+
 async fn minimax_provider_token(
     state: &AppState,
     id: &str,
-) -> Result<(String, reqwest::Client), (axum::http::StatusCode, String)> {
+) -> Result<
+    (
+        String,
+        reqwest::Client,
+        crate::channel::minimax_code::Region,
+    ),
+    MinimaxError,
+> {
     let p = state
         .store
         .channels
         .get_provider(id)
         .await
         .map_err(|_| {
-            (
+            minimax_error(
                 axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                "读取渠道失败".into(),
+                "store_error",
+                "读取渠道失败",
             )
         })?
-        .ok_or((axum::http::StatusCode::NOT_FOUND, "渠道不存在".into()))?;
+        .ok_or_else(|| {
+            minimax_error(axum::http::StatusCode::NOT_FOUND, "not_found", "渠道不存在")
+        })?;
     if p.channel_kind.trim() != "minimax-code" {
-        return Err((
+        return Err(minimax_error(
             axum::http::StatusCode::BAD_REQUEST,
-            "不是 MiniMax Code 渠道".into(),
+            "invalid_channel_kind",
+            "不是 MiniMax Code 渠道",
         ));
     }
-    let token = crate::crypto::decrypt_or_plain(&state.store.cipher, &p.api_key);
+    let region = crate::channel::minimax_code::region_of(&p);
+    // 渠道行的 api_key 是 refresh token:换成 access token 再打账号接口(过期前
+    // 自动续期、轮换落库)。凭证作废回 non-401 的 problem(api() 会把 401 当管理员
+    // 会话过期),code 写明原因;换发暂时失败另给一个 code。
+    let mut row = p;
+    row.api_key = crate::crypto::decrypt_or_plain(&state.store.cipher, &row.api_key);
+    let token = crate::channel::oauth::TokenManager::shared()
+        .access_token(&state.store, &row, &state.clients)
+        .await
+        .map_err(|e| match e {
+            crate::channel::oauth::CredentialError::Permanent(_) => minimax_error(
+                axum::http::StatusCode::BAD_GATEWAY,
+                "credentials_revoked",
+                crate::channel::oauth::RELOGIN_HINT,
+            ),
+            crate::channel::oauth::CredentialError::Transient(m) => minimax_error(
+                axum::http::StatusCode::BAD_GATEWAY,
+                "credentials_refresh_failed",
+                format!("凭证换发暂时失败,请稍后重试:{m}"),
+            ),
+        })?;
     let client = crate::channel::transport::cached_client(
         &state.clients,
-        &p.proxy_url,
+        &row.proxy_url,
         "minimax",
         30,
         state.config.connect_timeout_secs,
     );
-    Ok((token, client))
+    Ok((token, client, region))
 }
 
 async fn minimax_account_info(
     axum::extract::State(state): axum::extract::State<AppState>,
     axum::extract::Path(id): axum::extract::Path<String>,
-) -> Result<axum::Json<serde_json::Value>, (axum::http::StatusCode, String)> {
-    let (token, client) = minimax_provider_token(&state, &id).await?;
-    let info = crate::channel::minimax_code::account_info(&client, &token).await;
+) -> Result<axum::Json<serde_json::Value>, MinimaxError> {
+    let (token, client, region) = minimax_provider_token(&state, &id).await?;
+    let info = crate::channel::minimax_code::account_info(&client, &token, region).await;
     if let Some(models) = info.get("models").and_then(|m| m.as_array()) {
         let names: Vec<String> = models
             .iter()
@@ -2235,11 +2504,15 @@ async fn minimax_account_info(
 async fn minimax_checkin(
     axum::extract::State(state): axum::extract::State<AppState>,
     axum::extract::Path(id): axum::extract::Path<String>,
-) -> Result<axum::Json<serde_json::Value>, (axum::http::StatusCode, String)> {
-    let (token, client) = minimax_provider_token(&state, &id).await?;
-    match crate::channel::minimax_code::claim_signin(&client, &token).await {
+) -> Result<axum::Json<serde_json::Value>, MinimaxError> {
+    let (token, client, region) = minimax_provider_token(&state, &id).await?;
+    match crate::channel::minimax_code::claim_signin(&client, &token, region).await {
         Ok(v) => Ok(axum::Json(v)),
-        Err(e) => Err((axum::http::StatusCode::BAD_GATEWAY, e)),
+        Err(e) => Err(minimax_error(
+            axum::http::StatusCode::BAD_GATEWAY,
+            "minimax_checkin_failed",
+            e,
+        )),
     }
 }
 
@@ -2315,6 +2588,21 @@ async fn minimax_login_poll(
             "没有 access_token".into(),
         ));
     }
+    // 渠道行存 **refresh token**(长期凭证):access token 寿命有限,只存它的渠道
+    // 过一阵就失效(2026-12-03 实录)。access token 由凭证管理器在发送前换、
+    // 过期前续。上游没给 refresh token 就不建渠道——官方客户端同样把它当成功
+    // 的必要条件(parseTokenGrant)。
+    let refresh = tok["refresh_token"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| {
+            (
+                axum::http::StatusCode::BAD_GATEWAY,
+                "上游没有返回 refresh_token,这样接入的凭据会过期;请重新在线登录".into(),
+            )
+        })?;
     let base = if cn {
         aikun_channels::adapters::minimax_code::CN_BASE
     } else {
@@ -2336,7 +2624,7 @@ async fn minimax_login_poll(
         channel_kind: "minimax-code".into(),
         anthropic_base_url: base.into(),
         openai_base_url: base.into(),
-        api_key_plain: access,
+        api_key_plain: refresh,
         models_json: "[]".into(),
         model_mapping_json: "{}".into(),
         protocols_json: "[\"anthropic\"]".into(),
@@ -2394,6 +2682,16 @@ async fn fetch_balance(
             "未配置余额地址，不支持查询".into(),
         ));
     }
+    // OAuth 凭证托管的渠道(Grok Build / Kimi Code)不查余额:行里的 api_key 是
+    // 长期 refresh token,不能当查询密钥发往任意 balance_url(会外泄长期凭证)。
+    if let Ok(Some(p)) = state.store.channels.get_provider(provider_id).await
+        && crate::channel::oauth::TokenManager::shared().is_managed(&p)
+    {
+        return Err((
+            axum::http::StatusCode::BAD_REQUEST,
+            "OAuth 凭证托管的渠道不支持查余额(额度请看渠道详情的账号信息)".into(),
+        ));
+    }
     let mut key = api_key;
     if key.is_empty()
         && let Ok(Some(p)) = state.store.channels.get_provider(provider_id).await
@@ -2426,4 +2724,131 @@ async fn fetch_balance(
     let value: serde_json::Value =
         serde_json::from_str(&text).unwrap_or(serde_json::Value::String(text));
     Ok(axum::Json(value))
+}
+
+/// `GatewayProbes::fetch_models_oauth` 对 Kimi Code 的分流单测(夹具见
+/// `channel::test_support`):新建态不换发、给兜底目录;编辑态(key 就是库内值)按
+/// 渠道换发并真打上游目录,全程直连;编辑态填了新 key 同样不换发。
+#[cfg(test)]
+mod kimi_fetch_models_tests {
+    use super::*;
+    use crate::channel::test_support::{
+        MockServer, Reply, kimi_row, lock_kimi_host, mem_store, run_big_stack, seed_row,
+    };
+    use serde_json::json;
+
+    /// 测试结束把国内站 OAuth host 还原成默认值。
+    struct RestoreHost;
+
+    impl Drop for RestoreHost {
+        fn drop(&mut self) {
+            channel::kimi_code::init(channel::kimi_code::DEFAULT_CN_OAUTH_HOST.to_string());
+        }
+    }
+
+    fn probe(
+        row: Option<&aikun_channels::Provider>,
+        base: &str,
+        key_from_store: bool,
+    ) -> providers_port::FetchModelsProbe {
+        providers_port::FetchModelsProbe {
+            base_url: base.into(),
+            api_key: String::new(),
+            protocol: "anthropic".into(),
+            proxy_url: String::new(),
+            channel_kind: aikun_channels::adapters::kimi_code::KIND.into(),
+            provider_id: row.map(|r| r.id.clone()),
+            key_from_store,
+        }
+    }
+
+    #[test]
+    fn kimi_fetch_models_new_state_and_live() {
+        // host 锁在外层同步持有:std 守卫跨 await 会让 future 变非 Send。
+        let _host = lock_kimi_host();
+        run_big_stack(async {
+            let upstream = MockServer::start().await;
+            channel::kimi_code::init(upstream.base.clone());
+            let _restore = RestoreHost;
+            upstream.on(
+                "/api/oauth/token",
+                // 只给 300s:阈值 max(300s, 150s) = 300s,之后每次调用都会重新换发
+                vec![
+                    Reply::ok(json!({"access_token": "access-1", "expires_in": 300})),
+                    Reply::json(400, json!({"error": "invalid_grant"})),
+                ],
+            );
+            upstream.on(
+                "/coding/v1/models",
+                vec![Reply::ok(
+                    json!({"data": [{"id": "k3"}, {"id": "k3.1-pro"}]}),
+                )],
+            );
+            let store = mem_store().await;
+            let clients = Arc::new(Mutex::new(HashMap::new()));
+            let probes = GatewayProbes {
+                store: store.clone(),
+                clients: clients.clone(),
+                config: Arc::new(AppConfig::default()),
+            };
+            let defaults = channel::kimi_code::default_models();
+
+            // 新建态(没有 provider_id):兜底目录,token 端点零调用
+            assert_eq!(
+                probes
+                    .fetch_models_oauth(probe(None, "", true))
+                    .await
+                    .ok()
+                    .expect("新建态应给兜底目录"),
+                defaults
+            );
+            assert!(upstream.requests().is_empty(), "新建态不换发、不打上游");
+
+            // 编辑态(key 就是库内值):按渠道换发、直连真打上游目录;渠道行里填的
+            // 不可达代理被忽略
+            let base = format!("{}/coding/v1", upstream.base);
+            let row = seed_row(&store, kimi_row("refresh-0", &base, "http://127.0.0.1:9")).await;
+            assert_eq!(
+                probes
+                    .fetch_models_oauth(probe(Some(&row), &base, true))
+                    .await
+                    .ok()
+                    .expect("编辑态应拉到上游目录"),
+                vec!["k3".to_string(), "k3.1-pro".to_string()]
+            );
+            let hits = upstream.requests_to("/coding/v1/models");
+            assert_eq!(hits.len(), 1);
+            assert_eq!(
+                hits[0].header("authorization"),
+                Some("Bearer access-1".to_string())
+            );
+            assert_eq!(hits[0].header("x-msh-platform").as_deref(), Some("aikun"));
+            assert_eq!(upstream.requests_to("/api/oauth/token").len(), 1);
+            let keys: Vec<String> = clients.lock().unwrap().keys().cloned().collect();
+            assert!(keys.iter().all(|k| k.starts_with("no-proxy|")), "{keys:?}");
+
+            // 编辑态填了新 key(key_from_store=false):不换发,仍给兜底目录
+            assert_eq!(
+                probes
+                    .fetch_models_oauth(probe(Some(&row), &base, false))
+                    .await
+                    .ok()
+                    .expect("编辑态填了新 key 也应给兜底目录"),
+                defaults
+            );
+            assert_eq!(upstream.requests_to("/api/oauth/token").len(), 1);
+            assert_eq!(upstream.requests_to("/coding/v1/models").len(), 1);
+
+            // 凭证作废:401 形态 + 重新登录提示
+            let err = probes
+                .fetch_models_oauth(probe(Some(&row), &base, true))
+                .await
+                .expect_err("凭证作废应报错");
+            assert!(matches!(
+                err,
+                providers_port::FetchModelsError::UpstreamStatus { status: 401, ref message }
+                    if message.contains("重新在线登录")
+            ));
+        });
+    }
 }

@@ -1,37 +1,130 @@
-//! MiniMax Code 账号信息：模型、额度、每日签到。
+//! MiniMax Code 账号信息：身份、模型、额度、每日签到。
 //!
-//! 对照 MiniMax-AI/minimax-code：
-//! * 签到：`https://agent.minimaxi.com/minimax-cloud/api/v1/signin/{status,claim}`
-//! * 额度：`https://www.minimaxi.com/v1/api/openplatform/coding_plan/remains`
+//! 对照 MiniMax-AI/minimax-code（runtime/public-gateway.ts、
+//! account/matrix-account-client.ts、checkin/http-gateway.ts，2026-12-02 核对）：
+//! * 账号网关按区域选（国内 `https://agent.minimaxi.com`，国际
+//!   `https://agent.minimax.io`）：
+//!   - 身份 `GET /v1/api/user/info`：只凭 access token 就能拿到 realUserID。
+//!     国内登录拿到的是不可读的 token（不是 JWT），用户 id 只能从这里取。
+//!   - 签到 `GET/POST /minimax-cloud/api/v1/signin/{status,claim}`：查询串必须
+//!     带 `user_id=<realUserID>` 与 `timezone_offset`（秒），缺后者上游回
+//!     `invalid timezone_id`。
+//! * 额度：开放平台（国内 `https://www.minimaxi.com`，国际
+//!   `https://platform.minimax.io`）`/v1/api/openplatform/coding_plan/remains`
 //! * 模型：models-dev catalog 描述符，失败时回退官方 catalog
+//!
+//! 凭证（2026-12-03 修复）：渠道行的 `api_key` 存 **refresh token**，access token
+//! 由 `channel::oauth::TokenManager` 在每次发送前换、过期前续（与 Grok Build /
+//! Kimi Code 同一套）。此前只存登录时拿到的 access token——它寿命有限、网关
+//! 也没有 refresh token 可续，过一阵整条渠道就 401。对照官方
+//! `packages/oauth-core/src/oauth-client.ts` 的 `refreshToken`：换发与设备码授权
+//! 一样要带 `scope` 与 `audience`，且响应里必须有 refresh token。
 
 use md5::{Digest, Md5};
 use serde_json::Value;
 
-const CN_GATEWAY: &str = "https://agent.minimaxi.com";
-const CN_OPEN: &str = "https://www.minimaxi.com";
+use crate::channel::oauth::{OAuthApp, TokenManager};
+
+const USER_INFO: &str = "/v1/api/user/info";
 const SIGNIN_STATUS: &str = "/minimax-cloud/api/v1/signin/status";
 const SIGNIN_CLAIM: &str = "/minimax-cloud/api/v1/signin/claim";
 const REMAINS: &str = "/v1/api/openplatform/coding_plan/remains";
 const MODELS_DESC: &str = "/mavis/api/v1/models-dev/catalog";
+/// 签到请求查询串里的 desktop_version（官方送客户端版本号）。
+const CLIENT_VERSION: &str = "0.6.9";
+/// user/info 的「需要重新登录」业务码。
+const NEED_LOGIN_CODE: i64 = 1_000_048;
 
-pub async fn account_info(client: &reqwest::Client, token: &str) -> Value {
-    let user_id = jwt_user_id(token).unwrap_or_default();
-    let mut out = serde_json::json!({ "user_id": user_id });
+/// 账号区域（与适配器的国内判定同口径）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Region {
+    Cn,
+    En,
+}
 
-    match signed_get(
-        client,
-        &format!("{CN_GATEWAY}{SIGNIN_STATUS}"),
-        token,
-        &user_id,
-    )
-    .await
-    {
-        Ok(v) => out["signin"] = v,
-        Err(e) => out["signin_error"] = Value::String(e),
+impl Region {
+    /// 账号网关（身份 / 签到 / 模型目录）。
+    fn gateway(self) -> &'static str {
+        match self {
+            Self::Cn => "https://agent.minimaxi.com",
+            Self::En => "https://agent.minimax.io",
+        }
+    }
+
+    /// 开放平台（额度）。
+    fn open_platform(self) -> &'static str {
+        match self {
+            Self::Cn => "https://www.minimaxi.com",
+            Self::En => "https://platform.minimax.io",
+        }
+    }
+
+    fn language(self) -> &'static str {
+        match self {
+            Self::Cn => "zh",
+            Self::En => "en",
+        }
+    }
+
+    /// 查询串里的 timezone_offset（秒，东为正）。官方客户端送本机偏移；国内
+    /// 账号固定北京时间——上游按它判「今天」，要和网关的签到排程（北京时间）
+    /// 是同一天。
+    fn timezone_offset(self) -> i32 {
+        match self {
+            Self::Cn => 8 * 3600,
+            Self::En => {
+                let local = chrono::Local::now().timestamp();
+                let utc = chrono::Utc::now().timestamp();
+                (local - utc) as i32
+            }
+        }
+    }
+}
+
+/// 账号身份：签到签名要用的 realUserID，外加展示用的邮箱 / 昵称。
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
+pub struct AccountIdentity {
+    pub real_user_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+/// 解析账号身份。token 是带用户 id 的 JWT 时直接取；否则按官方客户端的做法
+/// 调 user/info——只凭 access token 即可，不必重新登录。
+pub async fn resolve_identity(
+    client: &reqwest::Client,
+    token: &str,
+    region: Region,
+) -> Result<AccountIdentity, String> {
+    if let Some(id) = jwt_user_id(token).filter(|s| !s.trim().is_empty()) {
+        return Ok(AccountIdentity {
+            real_user_id: id,
+            ..Default::default()
+        });
+    }
+    let body = gateway_request(client, "GET", region, USER_INFO, None, token, None).await?;
+    parse_identity(&body)
+}
+
+pub async fn account_info(client: &reqwest::Client, token: &str, region: Region) -> Value {
+    let mut out = serde_json::json!({});
+
+    let identity = resolve_identity(client, token, region).await;
+    match &identity {
+        Ok(id) => out["identity"] = serde_json::to_value(id).unwrap_or(Value::Null),
+        // 身份解析不到只报这一条：签到依赖它，不再追加一条签到失败。
+        Err(e) => out["identity_error"] = Value::String(e.clone()),
+    }
+    if let Ok(id) = &identity {
+        match signin_status(client, token, region, &id.real_user_id).await {
+            Ok(v) => out["signin"] = v,
+            Err(e) => out["signin_error"] = Value::String(e),
+        }
     }
     match client
-        .get(format!("{CN_OPEN}{REMAINS}"))
+        .get(format!("{}{REMAINS}", region.open_platform()))
         .header("Authorization", format!("Bearer {token}"))
         .header("Accept", "application/json")
         .send()
@@ -41,58 +134,172 @@ pub async fn account_info(client: &reqwest::Client, token: &str) -> Value {
             Ok(v) => out["quota"] = v,
             Err(e) => out["quota_error"] = Value::String(e.to_string()),
         },
-        Err(e) => out["quota_error"] = Value::String(e.to_string()),
+        Err(e) => out["quota_error"] = Value::String(format!("请求失败: {}", describe(e))),
     }
-    match fetch_models(client, token).await {
+    match fetch_models(client, token, region).await {
         Ok(m) => out["models"] = Value::Array(m.into_iter().map(Value::String).collect()),
         Err(e) => out["models_error"] = Value::String(e),
     }
     out
 }
 
-pub async fn claim_signin(client: &reqwest::Client, token: &str) -> Result<Value, String> {
-    let user_id = jwt_user_id(token).ok_or("token 里没有 user id")?;
-    signed_post(
+/// 签到面板（7 天：status 1 未到 / 2 可领 / 3 已领 / 4 禁用）。
+pub async fn signin_status(
+    client: &reqwest::Client,
+    token: &str,
+    region: Region,
+    real_user_id: &str,
+) -> Result<Value, String> {
+    let body = gateway_request(
         client,
-        &format!("{CN_GATEWAY}{SIGNIN_CLAIM}"),
+        "GET",
+        region,
+        SIGNIN_STATUS,
+        Some(real_user_id),
         token,
-        &user_id,
-        "{}",
+        None,
     )
-    .await
+    .await?;
+    let msg = status_msg(&body);
+    if !msg.is_empty() {
+        return Err(format!("签到状态查询失败:{msg}"));
+    }
+    Ok(body["data"].clone())
 }
 
-pub async fn fetch_models(client: &reqwest::Client, token: &str) -> Result<Vec<String>, String> {
-    let desc_url = format!("{CN_GATEWAY}{MODELS_DESC}");
+/// 每日签到。返回上游的 data（claim_result 1 = 本次领到、2 = 今天已领过，
+/// day_no / points / panel）。
+pub async fn claim_signin(
+    client: &reqwest::Client,
+    token: &str,
+    region: Region,
+) -> Result<Value, String> {
+    let id = resolve_identity(client, token, region).await?;
+    let body = gateway_request(
+        client,
+        "POST",
+        region,
+        SIGNIN_CLAIM,
+        Some(&id.real_user_id),
+        token,
+        Some("{}"),
+    )
+    .await?;
+    let msg = status_msg(&body);
+    if !msg.is_empty() {
+        return Err(format!("签到失败:{msg}"));
+    }
+    Ok(body["data"].clone())
+}
+
+/// 健康探测：llm 网关没有 /models（实测 401），改打账号网关的模型目录描述符
+/// ——与账号信息拉模型是同一个请求。2xx 健康；401/403 是凭证失效；其余降级。
+pub async fn probe_health(
+    clients: &std::sync::Mutex<std::collections::HashMap<String, reqwest::Client>>,
+    base_url: &str,
+    api_key: &str,
+    timeout_secs: u64,
+    proxy_url: &str,
+    connect_timeout_secs: u64,
+) -> (String, f64) {
+    let start = std::time::Instant::now();
+    let client = crate::channel::transport::cached_client(
+        clients,
+        proxy_url,
+        base_url,
+        timeout_secs,
+        connect_timeout_secs,
+    );
+    let region = region_of_base(base_url);
+    let url = format!("{}{MODELS_DESC}", region.gateway());
+    let result = client
+        .get(&url)
+        .header("Authorization", format!("Bearer {api_key}"))
+        .send()
+        .await;
+    let latency = start.elapsed().as_millis() as f64;
+    // 日志行与通用探测(check_provider_health)同款,终端里按渠道就能对上。
+    let log_url = crate::channel::transport::sanitize_log_url(&url);
+    match result {
+        Ok(resp) if resp.status().is_success() => {
+            tracing::info!(
+                "Health check OK: {} -> {} ({}ms)",
+                log_url,
+                resp.status(),
+                latency as i64
+            );
+            ("healthy".to_string(), latency)
+        }
+        Ok(resp)
+            if resp.status().is_server_error()
+                || resp.status() == reqwest::StatusCode::UNAUTHORIZED
+                || resp.status() == reqwest::StatusCode::FORBIDDEN =>
+        {
+            tracing::info!(
+                "Health check unhealthy: {} -> {} ({}ms)",
+                log_url,
+                resp.status(),
+                latency as i64
+            );
+            ("unhealthy".to_string(), latency)
+        }
+        Ok(resp) => {
+            tracing::info!(
+                "Health check degraded: {} -> {} ({}ms)",
+                log_url,
+                resp.status(),
+                latency as i64
+            );
+            ("degraded".to_string(), latency)
+        }
+        Err(e) => {
+            tracing::info!(
+                "Health check failed: {} -> {} ({}ms)",
+                log_url,
+                describe(e),
+                latency as i64
+            );
+            ("unhealthy".to_string(), latency)
+        }
+    }
+}
+
+pub async fn fetch_models(
+    client: &reqwest::Client,
+    token: &str,
+    region: Region,
+) -> Result<Vec<String>, String> {
+    let desc_url = format!("{}{MODELS_DESC}", region.gateway());
     let Ok(r) = client
         .get(&desc_url)
         .header("Authorization", format!("Bearer {token}"))
         .send()
         .await
     else {
-        return Ok(minimax_fallback());
+        return Ok(fallback_models());
     };
     let Ok(body) = r.json::<Value>().await else {
-        return Ok(minimax_fallback());
+        return Ok(fallback_models());
     };
     let Some(url) = body.get("catalog_url").and_then(|v| v.as_str()) else {
-        return Ok(minimax_fallback());
+        return Ok(fallback_models());
     };
     let Ok(cat) = client.get(url).send().await else {
-        return Ok(minimax_fallback());
+        return Ok(fallback_models());
     };
     let Ok(catalog) = cat.json::<Value>().await else {
-        return Ok(minimax_fallback());
+        return Ok(fallback_models());
     };
     let models = extract_model_ids(&catalog);
     if models.is_empty() {
-        Ok(minimax_fallback())
+        Ok(fallback_models())
     } else {
         Ok(models)
     }
 }
 
-fn minimax_fallback() -> Vec<String> {
+/// 官方 catalog 的兜底模型清单（管理面新建态拉模型也直接给它）。
+pub fn fallback_models() -> Vec<String> {
     aikun_channels::adapters::minimax_code::DEFAULT_MODELS
         .iter()
         .map(|s| s.to_string())
@@ -119,65 +326,69 @@ fn extract_model_ids(catalog: &Value) -> Vec<String> {
     out
 }
 
-async fn signed_get(
-    client: &reqwest::Client,
-    url: &str,
-    token: &str,
-    user_id: &str,
-) -> Result<Value, String> {
-    signed(client, "GET", url, token, user_id, None).await
+/// 账号网关的查询串。**顺序不能动**：yy 签名覆盖整段 `path?search`，必须与
+/// 官方逐字一致。签到家族带桌面端标识（device_platform=web / is_desktop /
+/// desktop_version），身份接口是 mcode；没有 realUserID 时 user_id 送 0。
+fn gateway_query(region: Region, now_ms: i64, user_id: &str, signin: bool) -> String {
+    let mut q: Vec<(&str, String)> = vec![
+        (
+            "device_platform",
+            if signin { "web" } else { "mcode" }.to_string(),
+        ),
+        ("biz_id", "3".to_string()),
+        ("app_id", "3001".to_string()),
+        ("version_code", "22201".to_string()),
+    ];
+    if signin {
+        q.push(("is_desktop", "1".to_string()));
+        q.push(("desktop_version", CLIENT_VERSION.to_string()));
+    }
+    q.push(("unix", now_ms.to_string()));
+    q.push(("timezone_offset", region.timezone_offset().to_string()));
+    q.push(("sys_language", region.language().to_string()));
+    q.push(("lang", region.language().to_string()));
+    q.push(("device_id", "0".to_string()));
+    q.push(("os_name", std::env::consts::OS.to_string()));
+    q.push(("browser_name", "mcode".to_string()));
+    q.push((
+        "user_id",
+        if user_id.is_empty() {
+            "0".to_string()
+        } else {
+            user_id.to_string()
+        },
+    ));
+    q.push(("client", "mcode".to_string()));
+    q.into_iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("&")
 }
 
-async fn signed_post(
-    client: &reqwest::Client,
-    url: &str,
-    token: &str,
-    user_id: &str,
-    body: &str,
-) -> Result<Value, String> {
-    signed(client, "POST", url, token, user_id, Some(body)).await
-}
-
-async fn signed(
+/// 账号网关请求（身份 / 签到）。GET 的签名体为空（官方：yy 用 `{}`，
+/// x-signature 用空串）；POST 的 `{}` 两者都用。返回解析后的响应体，业务失败
+/// （base_resp.status_code 非 0）由调用方按场景措辞。
+async fn gateway_request(
     client: &reqwest::Client,
     method: &str,
-    endpoint: &str,
+    region: Region,
+    path: &str,
+    real_user_id: Option<&str>,
     token: &str,
-    user_id: &str,
     body: Option<&str>,
 ) -> Result<Value, String> {
     let now_ms = chrono::Utc::now().timestamp_millis();
-    let mut url = reqwest::Url::parse(endpoint).map_err(|e| e.to_string())?;
-    {
-        let mut q = url.query_pairs_mut();
-        q.append_pair("device_platform", "web");
-        q.append_pair("biz_id", "3");
-        q.append_pair("app_id", "3001");
-        q.append_pair("version_code", "22201");
-        q.append_pair("is_desktop", "1");
-        q.append_pair("desktop_version", "0.6.9");
-        q.append_pair("unix", &now_ms.to_string());
-        q.append_pair("sys_language", "zh");
-        q.append_pair("lang", "zh");
-        q.append_pair("device_id", "0");
-        q.append_pair("os_name", "linux");
-        q.append_pair("browser_name", "mcode");
-        q.append_pair("user_id", user_id);
-        q.append_pair("client", "mcode");
-    }
-    let path = format!("{}?{}", url.path(), url.query().unwrap_or(""));
-    let yy_body = body.unwrap_or("{}");
-    let sig_body = body.unwrap_or("");
-    let second = now_ms / 1000;
-    let yy = md5_hex(&format!(
-        "{}_{}{}ooui",
-        urlencoding(&path),
-        yy_body,
-        md5_hex(&now_ms.to_string())
-    ));
-    let signature = md5_hex(&format!("{second}I*7Cf%WZ#S&%1RlZJ&C2{sig_body}"));
+    let query = gateway_query(
+        region,
+        now_ms,
+        real_user_id.unwrap_or(""),
+        path.starts_with("/minimax-cloud/"),
+    );
+    let path_with_query = format!("{path}?{query}");
+    let (yy, second, signature) = sign_headers(&path_with_query, body, now_ms);
+    let method = reqwest::Method::from_bytes(method.as_bytes()).map_err(|e| e.to_string())?;
     let mut req = client
-        .request(method.parse().unwrap_or(reqwest::Method::GET), url)
+        .request(method, format!("{}{path_with_query}", region.gateway()))
         .header("Accept", "application/json")
         .header("Content-Type", "application/json")
         .header("User-Agent", "MiniMaxCode")
@@ -188,11 +399,109 @@ async fn signed(
     if let Some(b) = body {
         req = req.body(b.to_string());
     }
-    let resp = req.send().await.map_err(|e| e.to_string())?;
-    if !resp.status().is_success() {
-        return Err(format!("HTTP {}", resp.status()));
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("请求失败: {}", describe(e)))?;
+    let status = resp.status();
+    let parsed: Value = resp.json().await.unwrap_or(Value::Null);
+    if !status.is_success() {
+        return Err(format!("HTTP {status}{}", status_msg(&parsed)));
     }
-    resp.json().await.map_err(|e| e.to_string())
+    Ok(parsed)
+}
+
+/// 账号网关的签名头 (yy, x-timestamp, x-signature)。两个 md5 字面量是官方
+/// 客户端的线上常量(仅标记第一方客户端,不是凭证);GET 的签名体为空(官方:
+/// yy 用 `{}`、x-signature 用空串),POST 的 `{}` 两者都用。
+fn sign_headers(path_with_query: &str, body: Option<&str>, now_ms: i64) -> (String, i64, String) {
+    let second = now_ms / 1000;
+    let yy = md5_hex(&format!(
+        "{}_{}{}ooui",
+        urlencoding(path_with_query),
+        body.unwrap_or("{}"),
+        md5_hex(&now_ms.to_string())
+    ));
+    let signature = md5_hex(&format!(
+        "{second}I*7Cf%WZ#S&%1RlZJ&C2{}",
+        body.unwrap_or("")
+    ));
+    (yy, second, signature)
+}
+
+/// 上游业务失败（base_resp.status_code 非 0）的文案 `" <code>: <msg>"`；
+/// 成功或没有该字段返回空串。
+fn status_msg(body: &Value) -> String {
+    match body["base_resp"]["status_code"].as_i64() {
+        Some(code) if code != 0 => format!(
+            " {}: {}",
+            code,
+            body["base_resp"]["status_msg"].as_str().unwrap_or_default()
+        ),
+        _ => String::new(),
+    }
+}
+
+/// user/info 响应 → 身份。成功判定同官方：statusInfo.code 非 0 即失败
+/// （1000048 = 登录已过期），base_resp.status_code 非 0 也算。
+fn parse_identity(body: &Value) -> Result<AccountIdentity, String> {
+    if let Some(code) = body["statusInfo"]["code"].as_i64()
+        && code != 0
+    {
+        return Err(if code == NEED_LOGIN_CODE {
+            "登录已过期,请重新在线登录".to_string()
+        } else {
+            format!(
+                "账号信息查询失败(code {code} {})",
+                body["statusInfo"]["message"].as_str().unwrap_or_default()
+            )
+        });
+    }
+    let msg = status_msg(body);
+    if !msg.is_empty() {
+        return Err(format!("账号信息查询失败:{msg}"));
+    }
+    let ui = [
+        &body["data"]["userInfo"],
+        &body["data"]["user_info"],
+        &body["userInfo"],
+        &body["user_info"],
+    ]
+    .into_iter()
+    .find(|v| v.is_object());
+    let Some(ui) = ui else {
+        return Err("账号信息查询失败:响应里没有用户资料".to_string());
+    };
+    let pick = |keys: &[&str]| -> Option<String> {
+        keys.iter()
+            .find_map(|k| ui[k].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let real_user_id = pick(&["realUserID", "real_user_id"])
+        .ok_or_else(|| "账号信息查询失败:响应里没有 realUserID".to_string())?;
+    Ok(AccountIdentity {
+        real_user_id,
+        email: pick(&["email", "userMail", "user_email"]),
+        name: pick(&["name", "userName", "user_name"]),
+    })
+}
+
+/// reqwest 错误的可读描述：顶层文案 + 错误链。URL 不进文案（查询串带
+/// user_id 等参数）；只看顶层会得到一句「error sending request」，分不清
+/// 是代理拒连还是 TLS 失败。消耗错误值（reqwest 的 without_url 按值取）。
+fn describe(e: reqwest::Error) -> String {
+    use std::error::Error as _;
+    let e = e.without_url();
+    let mut out = e.to_string();
+    let mut cur = e.source();
+    while let Some(s) = cur {
+        out.push_str(": ");
+        out.push_str(&s.to_string());
+        cur = s.source();
+    }
+    out
 }
 
 fn md5_hex(s: &str) -> String {
@@ -355,12 +664,12 @@ pub fn spawn_auto_checkin(
                 tracing::info!("minimax 自动签到:抖动 {jitter}s 后开始");
                 tokio::time::sleep(std::time::Duration::from_secs(jitter)).await;
             }
-            run_checkins(&store, sched.jitter_secs).await;
+            run_checkins(store.clone(), sched.jitter_secs).await;
         }
     });
 }
 
-async fn run_checkins(store: &crate::store::AppStore, jitter_secs: u64) {
+async fn run_checkins(store: std::sync::Arc<crate::store::AppStore>, jitter_secs: u64) {
     let providers = match store.channels.active_channels().await {
         Ok(v) => v,
         Err(e) => {
@@ -380,12 +689,55 @@ async fn run_checkins(store: &crate::store::AppStore, jitter_secs: u64) {
     for p in targets {
         let gap = rand_secs(jitter_secs.clamp(1, 30));
         tokio::time::sleep(std::time::Duration::from_secs(gap)).await;
-        let token = crate::crypto::decrypt_or_plain(&store.cipher, &p.api_key);
-        let client = reqwest::Client::new();
-        match claim_signin(&client, &token).await {
-            Ok(_) => tracing::info!("minimax 自动签到({}) 完成", p.id),
-            Err(e) => tracing::warn!("minimax 自动签到({}) 失败: {e}", p.id),
+        // 行内 api_key 是 refresh token：换成 access token（过期前续期、轮换落库）。
+        let mut row = p;
+        row.api_key = crate::crypto::decrypt_or_plain(&store.cipher, &row.api_key);
+        let region = region_of(&row);
+        let clients = std::sync::Mutex::new(std::collections::HashMap::new());
+        let token = match TokenManager::shared()
+            .access_token(&store, &row, &clients)
+            .await
+        {
+            Ok(t) => t,
+            Err(e) => {
+                tracing::warn!(
+                    "minimax 自动签到({}) 取 access token 失败: {}",
+                    row.id,
+                    e.message()
+                );
+                continue;
+            }
+        };
+        let client =
+            crate::channel::transport::cached_client(&clients, &row.proxy_url, "minimax", 30, 15);
+        match claim_signin(&client, &token, region).await {
+            Ok(v) => tracing::info!(
+                "minimax 自动签到({}) 完成:第 {} 天 +{} 积分",
+                row.id,
+                v["day_no"].as_i64().unwrap_or(0),
+                v["points"].as_i64().unwrap_or(0)
+            ),
+            Err(e) => tracing::warn!("minimax 自动签到({}) 失败: {e}", row.id),
         }
+    }
+}
+
+/// 渠道的账号区域:与适配器的国内判定同口径(备注 / 官网 / 地址含 minimax.cn)。
+pub fn region_of(p: &aikun_channels::Provider) -> Region {
+    if aikun_channels::adapters::minimax_code::is_cn(p) {
+        Region::Cn
+    } else {
+        Region::En
+    }
+}
+
+/// 只凭对话地址判区域(拿不到渠道行的场合):国际端点是 agent.minimax.io,
+/// 其余(含空地址)按国内。
+pub fn region_of_base(base_url: &str) -> Region {
+    if base_url.to_lowercase().contains("minimax.io") {
+        Region::En
+    } else {
+        Region::Cn
     }
 }
 
@@ -416,6 +768,54 @@ const CLIENT_ID: &str = "mcode-public";
 const SCOPE: &str = "agent.default";
 const AUDIENCE: &str = "agent-backend";
 
+fn oauth_origin_cell() -> &'static std::sync::Mutex<String> {
+    static CELL: std::sync::OnceLock<std::sync::Mutex<String>> = std::sync::OnceLock::new();
+    CELL.get_or_init(|| std::sync::Mutex::new(String::new()))
+}
+
+/// 启动时调用（main.rs）：`origin` 非空时把设备码登录与 token 刷新都指到它
+/// （端到端测试的模拟服务），空 = 官方端点（按渠道的国内 / 国际判定选）；
+/// 并把本应用登记进凭证管理器。
+pub fn init(origin: String) {
+    *oauth_origin_cell()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = origin.trim().trim_end_matches('/').to_string();
+    TokenManager::shared().register_app(KIND, oauth_app);
+}
+
+/// OAuth 端点根（不含尾斜杠）。
+fn oauth_origin(region: Region) -> String {
+    let overridden = oauth_origin_cell()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if !overridden.is_empty() {
+        return overridden;
+    }
+    match region {
+        Region::Cn => "https://account.minimax.cn".to_string(),
+        Region::En => "https://account.minimax.io".to_string(),
+    }
+}
+
+const KIND: &str = aikun_channels::adapters::minimax_code::KIND;
+
+/// MiniMax Code 的 OAuth 应用：token 端点随渠道区域变；换发与设备码授权一样带
+/// `scope` 与 `audience`（官方 oauth-client.ts 的 refreshToken）。走渠道代理。
+pub fn oauth_app(provider: &aikun_channels::Provider) -> OAuthApp {
+    OAuthApp {
+        kind: KIND,
+        token_url: format!("{}/oauth2/token", oauth_origin(region_of(provider))),
+        client_id: CLIENT_ID,
+        headers: Vec::new(),
+        force_direct: false,
+        extra_form: vec![
+            ("scope", SCOPE.to_string()),
+            ("audience", AUDIENCE.to_string()),
+        ],
+    }
+}
+
 #[derive(Clone)]
 pub struct DeviceFlow {
     pub device_code: String,
@@ -426,11 +826,7 @@ pub struct DeviceFlow {
 }
 
 pub async fn start_device_flow(client: &reqwest::Client, cn: bool) -> Result<DeviceFlow, String> {
-    let origin = if cn {
-        "https://account.minimax.cn"
-    } else {
-        "https://account.minimax.io"
-    };
+    let origin = oauth_origin(if cn { Region::Cn } else { Region::En });
     let verifier = random_b64url(32);
     let challenge = sha256_b64url(verifier.as_bytes());
     let resp = client
@@ -480,11 +876,7 @@ pub async fn poll_device_token(
     cn: bool,
     flow: &DeviceFlow,
 ) -> Result<Option<Value>, String> {
-    let origin = if cn {
-        "https://account.minimax.cn"
-    } else {
-        "https://account.minimax.io"
-    };
+    let origin = oauth_origin(if cn { Region::Cn } else { Region::En });
     let mut form = vec![
         (
             "grant_type",
@@ -557,4 +949,135 @@ fn b64url(data: &[u8]) -> String {
         i += 3;
     }
     out.replace('+', "-").replace('/', "_")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// 向量由官方算法在 Node 里算出(encodeURIComponent + 两段 md5 字面量,
+    /// 见 public-gateway.ts / matrix-account-client.ts)。
+    #[test]
+    fn signature_matches_official_client() {
+        let pq = "/minimax-cloud/api/v1/signin/status?device_platform=web&biz_id=3&app_id=3001&version_code=22201&is_desktop=1&desktop_version=0.6.9&unix=1796194800123&timezone_offset=28800&sys_language=zh&lang=zh&device_id=0&os_name=darwin&browser_name=mcode&user_id=u-123&client=mcode";
+        assert_eq!(
+            sign_headers(pq, None, 1_796_194_800_123),
+            (
+                "17d91d736314fd79453a0c55994518bc".to_string(),
+                1_796_194_800,
+                "597d035f9459e4b3de5c3a348f6f05ef".to_string()
+            )
+        );
+        // POST 的 `{}`:yy 相同,x-signature 把请求体算进去
+        assert_eq!(
+            sign_headers(pq, Some("{}"), 1_796_194_800_123).2,
+            "959e1a80bd530fa752e8443f04b99ea3"
+        );
+    }
+
+    /// 查询串的顺序与内容:timezone_offset(秒)缺了上游回 invalid timezone_id;
+    /// 签到家族带桌面端标识,身份接口是 mcode;没有 realUserID 时 user_id 送 0。
+    #[test]
+    fn gateway_query_shape_and_order() {
+        let q = gateway_query(Region::Cn, 1_796_194_800_123, "u-1", true);
+        let keys: Vec<&str> = q
+            .split('&')
+            .map(|kv| kv.split('=').next().unwrap())
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                "device_platform",
+                "biz_id",
+                "app_id",
+                "version_code",
+                "is_desktop",
+                "desktop_version",
+                "unix",
+                "timezone_offset",
+                "sys_language",
+                "lang",
+                "device_id",
+                "os_name",
+                "browser_name",
+                "user_id",
+                "client",
+            ]
+        );
+        assert!(q.starts_with(
+            "device_platform=web&biz_id=3&app_id=3001&version_code=22201&is_desktop=1&desktop_version=0.6.9&unix=1796194800123&timezone_offset=28800&sys_language=zh&lang=zh&device_id=0&os_name="
+        ));
+        assert!(q.ends_with("&browser_name=mcode&user_id=u-1&client=mcode"));
+
+        let q2 = gateway_query(Region::Cn, 1, "", false);
+        assert!(
+            q2.starts_with("device_platform=mcode&biz_id=3&app_id=3001&version_code=22201&unix=1&")
+        );
+        assert!(!q2.contains("is_desktop") && !q2.contains("desktop_version"));
+        assert!(q2.ends_with("&user_id=0&client=mcode"));
+        assert!(gateway_query(Region::En, 1, "", false).contains("&sys_language=en&lang=en&"));
+    }
+
+    #[test]
+    fn parse_identity_variants() {
+        let v = json!({"statusInfo": {"code": 0}, "data": {"userInfo": {"realUserID": "r1", "email": "a@b.c", "name": "N"}}});
+        assert_eq!(
+            parse_identity(&v).unwrap(),
+            AccountIdentity {
+                real_user_id: "r1".to_string(),
+                email: Some("a@b.c".to_string()),
+                name: Some("N".to_string()),
+            }
+        );
+        // snake_case、顶层、只有 base_resp 的成功响应也认
+        let v = json!({"base_resp": {"status_code": 0}, "user_info": {"real_user_id": "r2"}});
+        assert_eq!(parse_identity(&v).unwrap().real_user_id, "r2");
+        // 登录过期给出可操作的提示;其他业务码带码;缺 realUserID 报错
+        let v = json!({"statusInfo": {"code": 1000048, "message": "login required"}});
+        assert_eq!(
+            parse_identity(&v),
+            Err("登录已过期,请重新在线登录".to_string())
+        );
+        assert!(
+            parse_identity(&json!({"statusInfo": {"code": 42, "message": "boom"}}))
+                .unwrap_err()
+                .contains("code 42")
+        );
+        assert!(parse_identity(&json!({"data": {"userInfo": {"name": "x"}}})).is_err());
+    }
+
+    #[test]
+    fn status_msg_only_on_failure() {
+        assert_eq!(
+            status_msg(&json!({"base_resp": {"status_code": 0, "status_msg": "ok"}})),
+            ""
+        );
+        assert_eq!(
+            status_msg(
+                &json!({"base_resp": {"status_code": 1406010011, "status_msg": "invalid timezone_id"}})
+            ),
+            " 1406010011: invalid timezone_id"
+        );
+        assert_eq!(status_msg(&json!({})), "");
+    }
+
+    #[test]
+    fn region_hosts_and_offset() {
+        assert_eq!(Region::Cn.gateway(), "https://agent.minimaxi.com");
+        assert_eq!(Region::En.gateway(), "https://agent.minimax.io");
+        assert_eq!(Region::Cn.open_platform(), "https://www.minimaxi.com");
+        assert_eq!(Region::En.open_platform(), "https://platform.minimax.io");
+        assert_eq!(Region::Cn.timezone_offset(), 28800);
+        // 国际端点按国际,其余(含空地址)按国内
+        assert_eq!(
+            region_of_base("https://agent.minimax.io/mavis/api/v1/llm/v1"),
+            Region::En
+        );
+        assert_eq!(
+            region_of_base("https://agent.minimax.cn/mavis/api/v1/llm/v1"),
+            Region::Cn
+        );
+        assert_eq!(region_of_base(""), Region::Cn);
+    }
 }

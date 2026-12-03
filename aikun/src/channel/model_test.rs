@@ -460,7 +460,32 @@ async fn model_test_worker(
             Err(_) => return,
         };
         let Some((idx, model)) = task else { return };
-        let provider = &providers[idx];
+        let row = &providers[idx];
+        // OAuth 托管渠道(Grok Build / Kimi Code):行内 api_key 是 refresh token,
+        // 先换 access token 再发探针。换发失败记为 unhealthy 并写明原因——
+        // 模型实测的失败照旧不触发自动禁用(转发路径 / 健康探测负责)。
+        let oauth = crate::channel::oauth::TokenManager::shared();
+        let authed = if oauth.is_managed(row) {
+            match oauth.provider_with_token(&store, row, &clients).await {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    tested.fetch_add(1, Ordering::Relaxed);
+                    failed.fetch_add(1, Ordering::Relaxed);
+                    let reason = match &e {
+                        crate::channel::oauth::CredentialError::Permanent(m) => m.clone(),
+                        crate::channel::oauth::CredentialError::Transient(m) => {
+                            format!("凭证换发暂时失败:{m}")
+                        }
+                    };
+                    warn!("Model test [{}/{}]: FAILED ({})", row.name, model, reason);
+                    record_model_health(&store, &row.id, &model, false, 0.0, Some(&reason)).await;
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
+        let provider = authed.as_ref().unwrap_or(row);
         let protocol = crate::models::channel_protocol(provider);
         let probe = probe_model(
             &clients,

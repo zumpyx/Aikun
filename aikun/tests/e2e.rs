@@ -1832,9 +1832,11 @@ async fn dashboard_stats_aggregations_new_paths() {
 
 /// 渠道熔断(9.5,阶段 3 尾巴):连续计入健康的失败达到阈值后,冷却期内
 /// 选路跳过该渠道;冷却到期恢复可选(半开试探)。确定性构造:
-/// - 坏渠道 A 权重碾压(weight 1000 vs 1),无熔断时请求必先打 A;
+/// - 坏渠道 A 权重碾压(weight 1000 vs 10),无熔断时请求几乎必先打 A——但选路
+///   是加权随机,评分还要乘健康度与误差率(A 退化后单次仍有约 1%~2% 落到 B),
+///   所以各步骤不数请求数,只用没钉过的新身份重试到 A 的预期命中次数;
 /// - 亲和按 (api_key, model) 钉住——用不同 key / 不同模型打破钉,
-///   保证第 2、4 步仍走加权选路;
+///   保证后续步骤仍走加权选路;
 /// - auto_disable_threshold 默认 5 > 熔断阈值 2,A 只熔断不禁用。
 #[tokio::test]
 async fn circuit_breaker_skips_channel_within_cooldown_then_recovers() {
@@ -1845,18 +1847,20 @@ async fn circuit_breaker_skips_channel_within_cooldown_then_recovers() {
         ("AIKUN_BREAKER_COOLDOWN_SECS", "1"),
     ])
     .await;
-    // 三个独立用户(各自的 API key;create_user_with_key 用户名可自定义,
-    // seed_user_funded 固定用户名会撞唯一约束)。建号后各自充值 1 元。
-    let mk = |name: &'static str| async {
-        let u = app
-            .create_user_with_key(name, "user", KeyLimits::default())
-            .await;
-        assert_eq!(app.adjust_balance(&u.id, 1.0).await, 1.0);
-        u
+    // 用户按需建(抽签落到 B 时要补发请求,而每把 key 对同一模型只在首次请求时
+    // 走加权选路——成功后亲和钉在 B)。各自独立 API key;create_user_with_key
+    // 用户名可自定义,seed_user_funded 固定用户名会撞唯一约束。建号后充值 1 元。
+    let mk = |seq: usize| {
+        let app = &app;
+        async move {
+            let u = app
+                .create_user_with_key(&format!("cb-user-{seq}"), "user", KeyLimits::default())
+                .await;
+            assert_eq!(app.adjust_balance(&u.id, 1.0).await, 1.0);
+            u
+        }
     };
-    let u1 = mk("cb-user-1").await;
-    let u2 = mk("cb-user-2").await;
-    let u3 = mk("cb-user-3").await;
+    let mut seq = 0usize;
     app.seed_provider(&ProviderSeed {
         name: "bad",
         base_url: &bad.base,
@@ -1876,10 +1880,30 @@ async fn circuit_breaker_skips_channel_within_cooldown_then_recovers() {
     for _ in 0..8 {
         bad.push_json(500, json!({"error": {"message": "boom"}}));
     }
+    let a_hits = || {
+        bad.requests()
+            .iter()
+            .filter(|r| r.path == "/v1/chat/completions")
+            .count()
+    };
 
-    // r1/r2(u1/u2,gpt-4):加权必先打 A(500)→ failover B(200)。
-    // 两次 A 失败 → 熔断 open(cooldown 1s)。
-    for u in [&u1, &u2] {
+    // r1(u1,gpt-4):加权先打 A(500)→ failover B(200)。
+    let u1 = mk(seq).await;
+    seq += 1;
+    let resp = app
+        .client()
+        .post(format!("{}/v1/chat/completions", app.base))
+        .json(&json!({"model": "gpt-4", "messages": [{"role": "user", "content": "hi"}]}))
+        .bearer_auth(&u1.api_key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    // r2 及补发:发到 A 挨满两次失败 → 熔断 open(cooldown 1s)。此时两渠道
+    // 健康度、误差率相同,单次加权约 1% 直接落到 B——只数 A 挨的失败,不数请求。
+    while a_hits() < 2 {
+        let u = mk(seq).await;
+        seq += 1;
         let resp = app
             .client()
             .post(format!("{}/v1/chat/completions", app.base))
@@ -1889,17 +1913,12 @@ async fn circuit_breaker_skips_channel_within_cooldown_then_recovers() {
             .await
             .unwrap();
         assert_eq!(resp.status(), 200);
+        assert!(seq < 20, "发了 {seq} 个请求仍没让坏渠道挨满两次失败");
     }
-    let a_hits = || {
-        bad.requests()
-            .iter()
-            .filter(|r| r.path == "/v1/chat/completions")
-            .count()
-    };
     assert_eq!(a_hits(), 2, "两次失败已计入熔断");
 
     // r3(u1,gpt-4o):亲和钉在 (u1key, gpt-4) 不覆盖此模型 → 加权选路;
-    // 熔断窗口内 A 被跳过(无熔断时 weight 1000 必打 A)→ 直接 B。
+    // 熔断窗口内 A 被跳过(无熔断时 weight 1000 几乎必打 A)→ 直接 B。
     let resp = app
         .client()
         .post(format!("{}/v1/chat/completions", app.base))
@@ -1914,15 +1933,22 @@ async fn circuit_breaker_skips_channel_within_cooldown_then_recovers() {
     // 冷却到期(半开):A 恢复可选 → 加权再次命中 → 500 → failover B。
     // 1s 冷却在 CI 负载下可能还没到期，多等一会儿再断言。
     tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
-    let resp = app
-        .client()
-        .post(format!("{}/v1/chat/completions", app.base))
-        .json(&json!({"model": "gpt-4", "messages": [{"role": "user", "content": "hi"}]}))
-        .bearer_auth(&u3.api_key)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 200);
+    // A 退化后评分约为 B 的 50 倍,单次加权仍有约 2% 落到 B:用没钉过的新身份
+    // 逐个探,直到 A 被试探到(落到 B 的请求对 A 没有影响,不必等冷却)。
+    while a_hits() == 2 {
+        let u = mk(seq).await;
+        seq += 1;
+        let resp = app
+            .client()
+            .post(format!("{}/v1/chat/completions", app.base))
+            .json(&json!({"model": "gpt-4", "messages": [{"role": "user", "content": "hi"}]}))
+            .bearer_auth(&u.api_key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        assert!(seq < 40, "半开试探发了 {seq} 个请求仍没落到坏渠道");
+    }
     assert_eq!(a_hits(), 3, "冷却到期后半开试探一次(失败后再冷却)");
 }
 
@@ -3226,6 +3252,30 @@ async fn zcode_account_info_fetch_and_backfill() {
             .unwrap()
             .starts_with("zcode-")
     );
+    // 等 login-poll 在后台 spawn 的「账号信息 + 自动领取」结束(proxy_task 快照
+    // 落库)再改 base:后台任务按渠道当时的 base 发请求,先 PATCH base→mock 的话
+    // 它随后的领取序列(billing/balance、preview、touch)会落到 mock 上,把脚本
+    // 队列里留给 account-info 的响应吃掉(与 zcode_plan_subscription_and_reset
+    // 同款处理)。此时渠道 base 还是 zcode.z.ai,后台请求打不到 mock。
+    for _ in 0..300 {
+        let r = app
+            .client()
+            .get(format!("{}/api/providers/zcode/tasks", app.base))
+            .bearer_auth(&admin)
+            .send()
+            .await
+            .unwrap();
+        let t: Value = r.json().await.unwrap();
+        if t["tasks"]
+            .as_array()
+            .map(|a| a.iter().any(|x| x["provider_id"] == pid.as_str()))
+            .unwrap_or(false)
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+
     // 渠道 base 指向 mock(account-info/领取一样跟渠道 base 走)
     let r = app
         .client()

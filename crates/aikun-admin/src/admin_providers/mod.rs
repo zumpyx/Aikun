@@ -297,6 +297,10 @@ pub struct HealthProbe {
     pub timeout_secs: u64,
     pub proxy_url: String,
     pub channel_kind: String,
+    /// 被探测的渠道 id:OAuth 凭证托管类型(Grok Build / Kimi Code)据此在
+    /// 实现侧换 access token——行里的 api_key 是 refresh token,直接当 Bearer
+    /// 发必然 401。没有渠道上下文的调用为 None。
+    pub provider_id: Option<String>,
 }
 
 /// 一次上游模型列表拉取的输入(api_key 为明文)。
@@ -306,6 +310,13 @@ pub struct FetchModelsProbe {
     pub protocol: String,
     pub proxy_url: String,
     pub channel_kind: String,
+    /// 编辑态的渠道 id;新建态(渠道尚未落库)为 None。
+    pub provider_id: Option<String>,
+    /// `api_key` 就是库里那条渠道的当前值(请求没填 key,或填的与库存解密值
+    /// 逐字相同)。**只有为真**,实现侧才允许按 OAuth 托管渠道换发并把轮换
+    /// 后的 refresh token 落库:编辑态里用户新填的 key 若被拿去换发,轮换出的
+    /// 新值要么被丢弃、要么写进行里随后又被表单里的旧 key 覆盖,渠道就此报废。
+    pub key_from_store: bool,
 }
 
 /// 模型列表拉取失败(impl 侧映射 502 的几种形态)。
@@ -1651,6 +1662,24 @@ impl AdminProvidersService {
                 ));
             }
         };
+        // OAuth 凭证托管类型(Grok Build / Kimi Code)不许复制:副本与原渠道
+        // 共用同一份**每次刷新都轮换**的 refresh token,谁先刷新谁生效,另一条
+        // 随即 invalid_grant 被自动禁用。枚举无 409 变体(spec 缺口,见文件头):
+        // fail-closed 映射到 404,文案写明原因。
+        if aikun_channels::registry()
+            .resolve(config.channel_kind.trim())
+            .oauth_managed()
+        {
+            tracing::error!(
+                "duplicate provider {id}: kind {} is oauth-managed",
+                config.channel_kind
+            );
+            return AdminDuplicateProviderResponse::NotFound(problem(
+                404,
+                "duplicate_not_supported",
+                "OAuth 凭证托管的渠道不支持复制:两份渠道会共用同一个轮换 refresh token 并互相踢下线;请为另一个账号重新在线登录",
+            ));
+        }
         config.name = format!("{} (副本)", config.name);
         let new_id = self.store.new_provider_id();
         match self.store.insert_provider(&new_id, &config).await {
@@ -1702,6 +1731,7 @@ impl AdminProvidersService {
                 timeout_secs: row.timeout_secs.clamp(1, 600) as u64,
                 proxy_url: row.proxy_url.clone(),
                 channel_kind: row.channel_kind.clone(),
+                provider_id: Some(row.id.clone()),
             })
             .await;
         // Step 3: 写回。写失败只留痕不改变响应——探测本身已成功,枚举无
@@ -1868,26 +1898,37 @@ impl AdminProvidersService {
 
         // 编辑表单里 api_key / 代理都是"留空不修改":任一为空且有
         // provider_id 时回退库存值,否则带认证的代理在编辑态下必失败。
-        if (api_key.is_empty() || proxy_url.is_empty()) && body.provider_id.is_some() {
-            let pid = body.provider_id.as_deref().unwrap_or_default();
-            match self.store.find_provider_credentials(pid).await {
-                Ok(Some((stored_key, stored_proxy))) => {
-                    if api_key.is_empty() {
-                        api_key = self.store.decrypt_key(&stored_key);
+        let needs_fallback = api_key.is_empty() || proxy_url.is_empty();
+        let pid = body.provider_id.as_deref().unwrap_or_default().to_string();
+        // api_key 是否就是库里的当前值(OAuth 托管类型能否换发落库的依据,见
+        // FetchModelsProbe::key_from_store):没填 key 时回退得到的是;填了则
+        // 与库存解密值逐字相同才算。
+        let mut key_from_store = false;
+        if body.provider_id.is_some() {
+            let stored = self.store.find_provider_credentials(&pid).await;
+            if needs_fallback {
+                match stored {
+                    Ok(Some((stored_key, stored_proxy))) => {
+                        if api_key.is_empty() {
+                            api_key = self.store.decrypt_key(&stored_key);
+                            key_from_store = true;
+                        }
+                        if proxy_url.is_empty() {
+                            proxy_url = stored_proxy;
+                        }
                     }
-                    if proxy_url.is_empty() {
-                        proxy_url = stored_proxy;
+                    // 旧行为:查不到(含查询失败)统一 404。
+                    _ => {
+                        tracing::error!("fetch-models: provider {pid} not found or store error");
+                        return AdminFetchUpstreamModelsResponse::NotFound(problem(
+                            404,
+                            "not_found",
+                            "资源不存在",
+                        ));
                     }
                 }
-                // 旧行为:查不到(含查询失败)统一 404。
-                _ => {
-                    tracing::error!("fetch-models: provider {pid} not found or store error");
-                    return AdminFetchUpstreamModelsResponse::NotFound(problem(
-                        404,
-                        "not_found",
-                        "资源不存在",
-                    ));
-                }
+            } else if let Ok(Some((stored_key, _))) = stored {
+                key_from_store = self.store.decrypt_key(&stored_key) == api_key;
             }
         }
 
@@ -1907,6 +1948,8 @@ impl AdminProvidersService {
                 .unwrap_or_default()
                 .trim()
                 .to_string(),
+            provider_id: body.provider_id.clone(),
+            key_from_store,
         };
         match self.probes.fetch_upstream_models(probe).await {
             Ok(models) => AdminFetchUpstreamModelsResponse::Ok(FetchedModels { models }),

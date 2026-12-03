@@ -46,6 +46,19 @@ pub struct AppConfig {
     /// ZCode OAuth 在线登录端点(渠道拆分批次):默认官方
     /// https://zcode.z.ai/api/v1;e2e 用 mock 覆盖。
     pub zcode_oauth_base: String,
+    /// Grok Build 的 OAuth issuer(设备码登录与 token 刷新都挂在它下面):
+    /// 默认官方 https://auth.x.ai;端到端测试用它指向模拟服务。
+    pub grok_oauth_issuer: String,
+    /// Kimi Code 国内站的 OAuth host(设备码登录与 token 刷新):默认官方
+    /// https://auth.kimi.com;冒烟与端到端测试用它封住外网。
+    pub kimi_oauth_host: String,
+    /// MiniMax Code 的 OAuth 端点根(设备码登录与 token 刷新):默认空 = 官方
+    /// (国内 account.minimax.cn / 国际 account.minimax.io);端到端测试指向模拟服务。
+    pub minimax_oauth_origin: String,
+    /// 订阅渠道(Grok Build / Kimi Code)在线登录成功后首拉昵称 / 模型目录所打的
+    /// API 根:默认空 = 各渠道官方根;端到端测试指向模拟服务封住外网(渠道行
+    /// 的地址不受影响,仍是官方根)。
+    pub login_initial_fetch_base: String,
     pub request_timeout_secs: u64,
     /// TCP/TLS 连接超时(9.2 三类超时之一;原 15s 硬编码改为可配)。
     pub connect_timeout_secs: u64,
@@ -111,6 +124,10 @@ impl Default for AppConfig {
             minimax_checkin_minute: 0,
             minimax_checkin_jitter_secs: 300,
             zcode_oauth_base: "https://zcode.z.ai/api/v1".to_string(),
+            grok_oauth_issuer: "https://auth.x.ai".to_string(),
+            kimi_oauth_host: "https://auth.kimi.com".to_string(),
+            minimax_oauth_origin: String::new(),
+            login_initial_fetch_base: String::new(),
             request_timeout_secs: 120,
             connect_timeout_secs: 15,
             ttfb_timeout_secs: 60,
@@ -212,6 +229,26 @@ const SETTINGS: &[(&str, &str, &str)] = &[
         "zcode-oauth-base",
         "AIKUN_ZCODE_OAUTH_BASE",
         "ZCode OAuth 在线登录端点(默认 https://zcode.z.ai/api/v1;测试可指 mock)",
+    ),
+    (
+        "grok-oauth-issuer",
+        "AIKUN_GROK_OAUTH_ISSUER",
+        "Grok Build OAuth issuer(默认 https://auth.x.ai;设备码登录与 token 刷新端点;测试可指 mock)",
+    ),
+    (
+        "kimi-oauth-host",
+        "AIKUN_KIMI_OAUTH_HOST",
+        "Kimi Code 国内站 OAuth host(默认 https://auth.kimi.com;测试可指 mock 封住外网)",
+    ),
+    (
+        "minimax-oauth-origin",
+        "AIKUN_MINIMAX_OAUTH_ORIGIN",
+        "MiniMax Code OAuth 端点根(默认空 = 官方,按国内 / 国际选;设备码登录与 token 刷新;测试可指 mock)",
+    ),
+    (
+        "login-initial-fetch-base",
+        "AIKUN_LOGIN_INITIAL_FETCH_BASE",
+        "订阅渠道在线登录成功后首拉昵称 / 模型目录的 API 根(默认空 = 官方根;测试可指 mock 封住外网)",
     ),
     (
         "request-timeout-secs",
@@ -429,6 +466,28 @@ impl AppConfig {
                 panic!("zcode-oauth-base 不能为空");
             }
             config.zcode_oauth_base = v.to_string();
+        }
+        if let Some(val) = get("grok-oauth-issuer", "AIKUN_GROK_OAUTH_ISSUER") {
+            let v = val.trim().trim_end_matches('/');
+            if v.is_empty() {
+                panic!("grok-oauth-issuer 不能为空");
+            }
+            config.grok_oauth_issuer = v.to_string();
+        }
+        if let Some(val) = get("kimi-oauth-host", "AIKUN_KIMI_OAUTH_HOST") {
+            let v = val.trim().trim_end_matches('/');
+            if v.is_empty() {
+                panic!("kimi-oauth-host 不能为空");
+            }
+            config.kimi_oauth_host = v.to_string();
+        }
+        // 空白 = 官方端点(按渠道的国内 / 国际判定选)。
+        if let Some(val) = get("minimax-oauth-origin", "AIKUN_MINIMAX_OAUTH_ORIGIN") {
+            config.minimax_oauth_origin = val.trim().trim_end_matches('/').to_string();
+        }
+        // 空白 = 未覆盖(各渠道官方根)。
+        if let Some(val) = get("login-initial-fetch-base", "AIKUN_LOGIN_INITIAL_FETCH_BASE") {
+            config.login_initial_fetch_base = val.trim().trim_end_matches('/').to_string();
         }
         if let Some(val) = get("request-timeout-secs", "AIKUN_REQUEST_TIMEOUT_SECS") {
             config.request_timeout_secs =

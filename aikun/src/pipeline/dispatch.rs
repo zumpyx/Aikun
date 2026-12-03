@@ -98,8 +98,14 @@ pub(crate) async fn attempt_loop(state: AppState, ctx: RequestCtx) -> axum::resp
         }
 
         // 字节级透传只能走声明 openai 协议的渠道(protocols 为空的旧行按
-        // provider_type 兜底)。
-        if ctx.is_passthrough() && !speaks_openai(&provider) {
+        // provider_type 兜底)。OAuth 托管的订阅渠道(Grok Build / Kimi Code)
+        // 即便声明了 openai 也不作透传候选:它们本就不提供 embeddings /
+        // images / moderations / rerank,放行只会把请求打到一个必然失败的
+        // 上游,再按「上游 401」把渠道禁掉。
+        if ctx.is_passthrough()
+            && (!speaks_openai(&provider)
+                || crate::channel::oauth::TokenManager::shared().is_managed(&provider))
+        {
             continue;
         }
 

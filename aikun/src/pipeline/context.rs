@@ -46,8 +46,13 @@ pub(crate) struct RequestCtx {
     pub user_id: String,
     pub api_key_id: Option<String>,
     pub client_protocol: Protocol,
-    /// 客户端请求的模型名(映射前的原名)。
+    /// 模型名(规范化后):请求名在网关已知模型里只有一种写法时就是那种
+    /// 写法(忽略大小写),否则为客户端请求的原名。选路、白名单、计费、
+    /// 渠道亲和、日志都用它——大小写变体不会被当成不同模型。
     pub model: String,
+    /// 客户端请求的模型名原样(映射前):只用于把响应里的 model 回写成
+    /// 用户请求时的写法。
+    pub requested_model: String,
     /// 转换模式(标准 / 字节级透传)。
     pub conversion: Conversion,
     /// 原始客户端请求体(未转换;每次 attempt 从它派生上游体)。
@@ -109,6 +114,7 @@ mod tests {
             api_key_id: Some("k1".into()),
             client_protocol: Protocol::OpenAi,
             model: "m".into(),
+            requested_model: "m".into(),
             conversion,
             body: ctx_body(),
             is_stream: false,

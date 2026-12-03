@@ -31,6 +31,16 @@ export function ProxyField({ initial = '', onChange, hint }: {
     // eslint 配置不存在于本项目;此处刻意不带 onChange
   }, [sel, text])
 
+  // 内置定义带来的默认代理(Grok Build 的 7897)不在代理池里时补一个可选项。
+  // <select> 没有与 value 匹配的 option 时浏览器只会显示第一项(看着像「直连」),
+  // state 里却仍是初值、提交的还是代理——不能出现这种下拉无选中项的状态。
+  // 池里有同地址条目时不重复列出;池还在加载时先按「不在池里」处理,加载完
+  // 自动让位给池条目(两者 value 相同,选中项不变)。
+  const poolItems = pool.data?.items ?? []
+  const orphan = initial && initial !== PROXY_KEEP && initial !== CUSTOM && !poolItems.some((p) => p.url === initial)
+    ? initial
+    : ''
+
   return (
     <div className="space-y-1.5">
       <label className="text-xs font-medium text-muted-foreground">出网代理(可选)</label>
@@ -41,7 +51,8 @@ export function ProxyField({ initial = '', onChange, hint }: {
       >
         {initial === PROXY_KEEP && <option value={PROXY_KEEP}>保持不变</option>}
         <option value="">直连(不走代理)</option>
-        {(pool.data?.items ?? []).map((p) => (
+        {orphan && <option value={orphan}>默认 · {mask(orphan)}</option>}
+        {poolItems.map((p) => (
           <option key={p.id} value={p.url}>{p.name} · {mask(p.url)}</option>
         ))}
         <option value={CUSTOM}>手动填写…</option>

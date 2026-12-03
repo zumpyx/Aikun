@@ -1,11 +1,15 @@
 //! 单次尝试(阶段 2 拆分出的第二个可单测单元):对一条已选定的渠道执行
-//! 协议转换 → 发送 → 响应分流(非流式 / 流式移交 / 失败)。
+//! (OAuth 托管渠道先换 access token →)协议转换 → 发送 → 响应分流(非流式 /
+//! 流式移交 / 失败)。
 //!
 //! 失败出口统一为 [`GatewayError`](已记账、已计渠道健康),是否换渠道
 //! 由候选迭代(`dispatch::attempt_loop`)依据 [`crate::pipeline::classify`]
-//! 的硬边界判定——本单元不做任何重试决策。
+//! 的硬边界判定——本单元不做任何重试决策。唯一的例外是凭证托管渠道的
+//! 上游 401:丢弃缓存的 access token 强制换发一次并重发(access token 可能
+//! 被上游提前吊销而本地缓存未到期);仍 401 再走原失败分支。
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use axum::{
     Json,
@@ -14,9 +18,14 @@ use axum::{
 };
 use tracing::{debug, warn};
 
+use serde_json::Value;
+
 use crate::AppState;
 use crate::billing::ledger::{RequestLogParams, request_log_sync_billable, spawn_request_log};
-use crate::channel::selector::{spawn_pin_channel, spawn_record_failure, spawn_record_result};
+use crate::channel::oauth::{CredentialError, RELOGIN_HINT, TokenManager};
+use crate::channel::selector::{
+    spawn_pin_channel, spawn_record_failure, spawn_record_failure_with_reason, spawn_record_result,
+};
 use crate::channel::transport::{provider_secrets, send_raw, send_request};
 use crate::models::Provider;
 use crate::pipeline::GatewayError;
@@ -52,7 +61,34 @@ pub(crate) async fn single_attempt(
     attempts: &mut AttemptState,
 ) -> AttemptOutcome {
     let threshold = state.config.auto_disable_threshold;
-    let secrets = provider_secrets(provider);
+    let started = Instant::now();
+
+    // ---- OAuth 托管渠道:发送前换 access token ----
+    // 渠道行 api_key 存的是 refresh token;换成内存缓存的 access token 副本,
+    // 之后的脱敏 / 发送 / 失败处理一律用副本(下文的 `provider`),凭证
+    // 管理器只认行内形态(`row`)。放在协议选择之前,标准与透传两个分支
+    // 都覆盖到。
+    let oauth = TokenManager::shared();
+    let authed = if oauth.is_managed(provider) {
+        match oauth
+            .provider_with_token(&state.store, provider, &state.clients)
+            .await
+        {
+            Ok(p) => Some(p),
+            Err(e) => return credential_failure(state, ctx, provider, attempts, &e, started),
+        }
+    } else {
+        None
+    };
+    let row = provider;
+    let row_key = row.api_key.clone();
+    let provider = authed.as_ref().unwrap_or(row);
+    // 脱敏材料:副本的 access token、代理 userinfo,以及行内的 refresh token
+    // (换发后副本里已没有它,但上游错误体 / 日志仍可能回显)。
+    let mut secrets = provider_secrets(provider);
+    if authed.is_some() && !row_key.is_empty() && !secrets.contains(&row_key) {
+        secrets.push(row_key);
+    }
 
     // ---- 协议选择与上游体构造 ----
     // 透传模式:无转换,恒按 OpenAI(字节级转发无法跨协议);标准模式按
@@ -86,70 +122,53 @@ pub(crate) async fn single_attempt(
     );
 
     // ---- 发送 ----
-    let send = match &ctx.conversion {
-        crate::pipeline::context::Conversion::Passthrough { path } => {
-            send_raw(
-                &state.clients,
-                provider,
-                path,
-                &upstream_body,
-                state.config.request_timeout_secs,
-                state.config.connect_timeout_secs,
-                state.config.ttfb_timeout_secs,
-            )
-            .await
-        }
-        crate::pipeline::context::Conversion::Standard => {
-            let bm_token = bm_token_of(&state.store, provider).await;
-            send_request(
-                &state.clients,
-                provider,
-                provider_protocol,
-                upstream_body,
-                ctx.is_stream,
-                state.config.request_timeout_secs,
-                state.config.connect_timeout_secs,
-                state.config.ttfb_timeout_secs,
-                true, // 真实转发允许 off-peak 取号(每日限额的正当消费者)
-                bm_token.as_deref(),
-            )
-            .await
-        }
-    };
+    // 托管渠道的上游 401 要重发一次,而 send_* 会把上游体 move 掉:先克隆。
+    let body_for_retry = authed.as_ref().map(|_| upstream_body.clone());
+    let send = send_upstream(state, ctx, provider, provider_protocol, upstream_body).await;
     let (resp, latency) = match send {
         Ok(v) => v,
-        Err((err_body, status, latency)) => {
-            let _ = err_body; // 合成 502 体由 GatewayError::transport 复刻
-            warn!(
-                request_id = %ctx.request_id,
-                "Transport error from provider {}: status={} — failing over",
-                provider.name, status
-            );
-            spawn_record_failure(
-                state.store.clone(),
-                provider.id.clone(),
-                latency,
-                0,
-                threshold,
-                attempts.failure_counted.insert(provider.id.clone()),
-            );
-            spawn_request_log(
-                state,
-                RequestLogParams::failure(
-                    &ctx.request_id,
-                    ctx.user_id.clone(),
-                    ctx.api_key_id.clone(),
-                    Some(provider.id.clone()),
-                    &ctx.model,
-                    &ctx.request_type(),
-                    latency as i32,
-                    status as i32,
-                    Some("upstream transport error".to_string()),
-                ),
-            );
-            return AttemptOutcome::Failed(GatewayError::transport());
+        Err((_err_body, status, latency)) => {
+            return transport_failure(state, ctx, provider, attempts, status, latency);
         }
     };
+    let mut resp = resp;
+    let mut latency = latency;
+
+    // ---- OAuth 托管渠道的上游 401:丢弃缓存强制换发一次,重发一次 ----
+    // access token 可能被上游提前吊销(本地缓存尚未到期)。被拦下的首次 401
+    // 不进失败分支、不计健康;换发本身失败才走凭证失败出口。传入刚被拒的
+    // access token:同一个 token 的并发 401 只换发一次,后来者直接拿新 token。
+    let mut retried: Option<Provider> = None;
+    if authed.is_some() && resp.status().as_u16() == 401 {
+        warn!(
+            request_id = %ctx.request_id,
+            "Upstream 401 from OAuth-managed provider {}: refreshing access token and retrying once",
+            provider.name
+        );
+        match oauth
+            .force_refresh(&state.store, row, &state.clients, &provider.api_key)
+            .await
+        {
+            Ok(token) => {
+                let mut again = row.clone();
+                again.api_key = token;
+                secrets.push(again.api_key.clone());
+                let body = body_for_retry.expect("托管渠道已为重发克隆上游体");
+                match send_upstream(state, ctx, &again, provider_protocol, body).await {
+                    Ok((r, l)) => {
+                        resp = r;
+                        latency = l;
+                        retried = Some(again);
+                    }
+                    Err((_err_body, status, l)) => {
+                        return transport_failure(state, ctx, &again, attempts, status, l);
+                    }
+                }
+            }
+            Err(e) => return credential_failure(state, ctx, provider, attempts, &e, started),
+        }
+    }
+    let provider = retried.as_ref().unwrap_or(provider);
 
     let status = resp.status().as_u16();
 
@@ -233,17 +252,111 @@ pub(crate) async fn single_attempt(
         ctx.is_passthrough(),
         &secrets,
     );
+    // 托管渠道的 401/403:换发成功后上游仍拒,说明账号侧已不认这份登录,
+    // 禁用原因与日志写明重新在线登录(客户端响应照旧掩码为 502)。
+    let relogin = authed.is_some() && (status == 401 || status == 403);
+    let log_message = if relogin {
+        Some(format!(
+            "oauth credentials rejected by upstream: {RELOGIN_HINT}"
+        ))
+    } else {
+        error.log_message()
+    };
     warn!(
         request_id = %ctx.request_id,
         "Upstream error: model={} provider={} status={} msg={}",
-        ctx.model, provider.name, status, error.log_message().unwrap_or_default()
+        ctx.model,
+        provider.name,
+        status,
+        log_message.clone().unwrap_or_default()
     );
-    spawn_record_failure(
+    spawn_record_failure_with_reason(
         state.store.clone(),
         provider.id.clone(),
         latency,
         status,
         threshold,
+        attempts.failure_counted.insert(provider.id.clone()),
+        relogin.then_some(RELOGIN_HINT),
+    );
+    spawn_request_log(
+        state,
+        RequestLogParams::failure(
+            &ctx.request_id,
+            ctx.user_id.clone(),
+            ctx.api_key_id.clone(),
+            Some(provider.id.clone()),
+            &ctx.model,
+            &ctx.request_type(),
+            latency as i32,
+            status as i32,
+            log_message,
+        ),
+    );
+    AttemptOutcome::Failed(error)
+}
+
+/// 按转换模式把 `upstream_body` 发给 `provider`(透传走字节级透传,标准走
+/// 适配器发送)。首次发送与 OAuth 托管渠道 401 后的重发共用这一处。
+async fn send_upstream(
+    state: &AppState,
+    ctx: &RequestCtx,
+    provider: &Provider,
+    provider_protocol: Protocol,
+    upstream_body: Value,
+) -> Result<(reqwest::Response, f64), (Value, u16, f64)> {
+    match &ctx.conversion {
+        crate::pipeline::context::Conversion::Passthrough { path } => {
+            send_raw(
+                &state.clients,
+                provider,
+                path,
+                &upstream_body,
+                state.config.request_timeout_secs,
+                state.config.connect_timeout_secs,
+                state.config.ttfb_timeout_secs,
+            )
+            .await
+        }
+        crate::pipeline::context::Conversion::Standard => {
+            let bm_token = bm_token_of(&state.store, provider).await;
+            send_request(
+                &state.clients,
+                provider,
+                provider_protocol,
+                upstream_body,
+                ctx.is_stream,
+                state.config.request_timeout_secs,
+                state.config.connect_timeout_secs,
+                state.config.ttfb_timeout_secs,
+                true, // 真实转发允许 off-peak 取号(每日限额的正当消费者)
+                bm_token.as_deref(),
+            )
+            .await
+        }
+    }
+}
+
+/// 传输失败出口:渠道健康记一次失败 + 失败日志 + 合成 502(可换渠道)。
+fn transport_failure(
+    state: &AppState,
+    ctx: &RequestCtx,
+    provider: &Provider,
+    attempts: &mut AttemptState,
+    status: u16,
+    latency: f64,
+) -> AttemptOutcome {
+    warn!(
+        request_id = %ctx.request_id,
+        "Transport error from provider {}: status={} — failing over",
+        provider.name, status
+    );
+    spawn_record_failure(
+        state.store.clone(),
+        provider.id.clone(),
+        latency,
+        0,
+        state.config.auto_disable_threshold,
         attempts.failure_counted.insert(provider.id.clone()),
     );
     spawn_request_log(
@@ -257,10 +370,92 @@ pub(crate) async fn single_attempt(
             &ctx.request_type(),
             latency as i32,
             status as i32,
-            error.log_message(),
+            Some("upstream transport error".to_string()),
         ),
     );
-    AttemptOutcome::Failed(error)
+    AttemptOutcome::Failed(GatewayError::transport())
+}
+
+/// OAuth 托管渠道换发失败的出口(`started` 是本次尝试的起点,延迟按实际
+/// 等待计):
+/// * [`CredentialError::Permanent`]:按上游 401 处理——走既有「401 立即自动
+///   禁用」,禁用原因与失败日志写明需要重新在线登录;客户端响应照旧是
+///   掩码后的通用 502(绝不向终端用户泄露渠道凭证失败)。
+/// * [`CredentialError::Transient`]:按传输失败(502,可换渠道)。token 端点
+///   抖动不该把渠道当场禁用;连续失败达阈值时照常自动禁用。
+fn credential_failure(
+    state: &AppState,
+    ctx: &RequestCtx,
+    provider: &Provider,
+    attempts: &mut AttemptState,
+    err: &CredentialError,
+    started: Instant,
+) -> AttemptOutcome {
+    let latency = started.elapsed().as_millis() as f64;
+    let counted = attempts.failure_counted.insert(provider.id.clone());
+    let log = |status: i32, message: String| {
+        spawn_request_log(
+            state,
+            RequestLogParams::failure(
+                &ctx.request_id,
+                ctx.user_id.clone(),
+                ctx.api_key_id.clone(),
+                Some(provider.id.clone()),
+                &ctx.model,
+                &ctx.request_type(),
+                latency as i32,
+                status,
+                Some(message),
+            ),
+        );
+    };
+    match err {
+        CredentialError::Permanent(msg) => {
+            let message = format!("oauth credentials rejected, re-login required ({msg})");
+            warn!(
+                request_id = %ctx.request_id,
+                "OAuth credentials rejected for provider {} ({}): {} — auto-disabling",
+                provider.name, provider.channel_kind, msg
+            );
+            spawn_record_failure_with_reason(
+                state.store.clone(),
+                provider.id.clone(),
+                latency,
+                401,
+                state.config.auto_disable_threshold,
+                counted,
+                Some(RELOGIN_HINT),
+            );
+            log(401, message);
+            // 自建的 401 错误体不含任何上游原文,secrets 留空;分类与掩码沿用 Upstream。
+            AttemptOutcome::Failed(GatewayError::upstream(
+                serde_json::json!({
+                    "error": {"message": RELOGIN_HINT, "type": "authentication_error"}
+                }),
+                401,
+                ctx.client_protocol,
+                ctx.is_passthrough(),
+                &[],
+            ))
+        }
+        CredentialError::Transient(msg) => {
+            warn!(
+                request_id = %ctx.request_id,
+                "OAuth token exchange failed for provider {} ({}): {} — failing over",
+                provider.name, provider.channel_kind, msg
+            );
+            spawn_record_failure(
+                state.store.clone(),
+                provider.id.clone(),
+                latency,
+                0,
+                state.config.auto_disable_threshold,
+                counted,
+            );
+            log(502, format!("oauth token exchange failed: {msg}"));
+            AttemptOutcome::Failed(GatewayError::transport())
+        }
+    }
 }
 
 /// 非流式 200 的成功/坏体分流(标准与透传共用;透传跳过协议归一化与
@@ -321,6 +516,15 @@ async fn non_stream_success(
         provider.id.clone(),
     );
     let (p, c, t, k) = extract_usage_any(&resp_body);
+    // 上游 200 却没报 usage:按 0 token / 0 元记账,是计费旁路——留一条告警
+    // 便于发现,不替用户估算。
+    if t == 0 {
+        warn!(
+            request_id = %ctx.request_id,
+            "Upstream 200 from provider {} carried no usage — billed as 0 tokens",
+            provider.name
+        );
+    }
     // ZCode 闲时免费(23:00-09:00 Flash 上游零消耗):按请求模型名判定,
     // 渠道模型映射不参与(映射到别名则不享受,保守方向)。
     let free_upstream = provider.channel_kind.trim() == aikun_channels::adapters::zcode::KIND
@@ -360,11 +564,13 @@ async fn non_stream_success(
         // 字节级透传:响应体原样回传(usage 照常提取计费)。
         resp_body
     } else {
+        // 响应里的 model 回写成用户请求时的写法(ctx.model 是规范化 /
+        // 渠道列表里的拼写,用户未必这么写)。
         convert_response(
             &resp_body,
             provider_protocol,
             ctx.client_protocol,
-            &ctx.model,
+            &ctx.requested_model,
         )
     };
     if let Some(key) = &ctx.cache_key {
@@ -435,3 +641,7 @@ async fn bm_token_of(store: &crate::store::AppStore, provider: &Provider) -> Opt
     let plain = crate::crypto::decrypt_or_plain(&store.cipher, &row.business_token);
     (!plain.trim().is_empty()).then_some(plain)
 }
+
+#[cfg(test)]
+#[path = "attempt_tests.rs"]
+mod tests;

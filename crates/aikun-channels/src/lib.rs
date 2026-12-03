@@ -27,6 +27,7 @@ use aikun_protocol::{Protocol, SseEvent};
 pub mod adapters;
 pub mod provider;
 pub mod url;
+pub mod uuid;
 
 pub use adapters::{adapter_for, registry};
 pub use provider::*;
@@ -62,6 +63,23 @@ pub trait ChannelAdapter: Send + Sync + 'static {
         false
     }
 
+    /// 是否为「OAuth 凭证托管」渠道:渠道行 `api_key` 存的是 refresh token,
+    /// access token 由二进制侧的凭证管理器在发送前换好。管理面据此拦下会把
+    /// 轮换 refresh token 复制成两份的操作(复制渠道),并决定拉模型走哪条
+    /// 路径。默认 false;运行时是否真的托管以凭证管理器的登记为准。
+    fn oauth_managed(&self) -> bool {
+        false
+    }
+
+    /// 是否「一律直连」的渠道:出网不走渠道代理,也不读环境变量代理
+    /// (HTTP_PROXY / HTTPS_PROXY / ALL_PROXY——reqwest 默认会继承它们,`proxy_url`
+    /// 留空并不等于直连)。Kimi Code 用:用户要求它一律直连,即便渠道行里填了代理
+    /// 也忽略。发送、健康探测、实测、拉模型各处据此选客户端(二进制侧
+    /// transport::cached_client_for)。默认 false。
+    fn force_direct(&self) -> bool {
+        false
+    }
+
     /// 给定上游协议的端点路径(相对 Base URL)。
     fn endpoint_path(&self, protocol: Protocol) -> &'static str {
         default_endpoint_path(protocol)
@@ -92,6 +110,19 @@ pub trait ChannelAdapter: Send + Sync + 'static {
     /// 每次请求调用一次,可生成 per-request 值)。默认空。
     fn extra_headers(&self, _protocol: Protocol) -> Vec<(&'static str, String)> {
         Vec::new()
+    }
+
+    /// 带完整上下文的附加上游请求头:需要渠道行(设备 / 会话标识)或请求体
+    /// (模型名、首条 user 消息)时覆写。默认退回 [`Self::extra_headers`]。
+    /// 发送层在有渠道行与请求体时调用它(`provider` / `body` 在健康探测、
+    /// 拉模型等没有上下文的调用点为 `None`,覆写方必须容忍 None)。
+    fn extra_headers_for(
+        &self,
+        _provider: Option<&Provider>,
+        protocol: Protocol,
+        _body: Option<&Value>,
+    ) -> Vec<(&'static str, String)> {
+        self.extra_headers(protocol)
     }
 
     /// 发送前修补上游请求体(已完成协议转换与模型映射)。

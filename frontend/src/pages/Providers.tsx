@@ -1,6 +1,6 @@
 // 渠道管理(单页,按类型分区块):内置应用(ZCode 国内 / MiniMax Code 国内 /
-// DeepSeek)各自一个配置点,其余渠道走通用表单(原「反代应用」页已并入——
-// 账号信息、额度领取、签到、批量启停删、导入导出都在这里)。
+// Kimi Code 国内 / Grok Build / DeepSeek)各自一个配置点,其余渠道走通用表单
+// (原「反代应用」页已并入——账号信息、额度领取、签到、批量启停删、导入导出都在这里)。
 import { useEffect, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { api, errMsg, type Page } from '@/lib/api'
@@ -17,7 +17,7 @@ import { ChannelDetailDialog } from './providers/ChannelDetailDialog'
 import { ImportDialog } from './providers/ImportDialog'
 import { MiniMaxSchedule } from './providers/MiniMaxSchedule'
 import {
-  DEEPSEEK, MINIMAX_CN, ZCODE_CN,
+  DEEPSEEK, GROK_BUILD, KIMI_CN, MINIMAX_CN, ZCODE_CN,
   builtinDefFor, sectionOf, type BuiltinDef, type SectionId,
 } from './providers/registry'
 import type { ProviderDetail } from './providers/types'
@@ -62,7 +62,9 @@ export default function Providers() {
     void qc.invalidateQueries({ queryKey: ['providers'] })
   }
 
-  const groups: Record<SectionId, ProviderDetail[]> = { 'zcode-cn': [], 'minimax-code-cn': [], deepseek: [], other: [], custom: [] }
+  const groups: Record<SectionId, ProviderDetail[]> = {
+    'zcode-cn': [], 'minimax-code-cn': [], 'kimi-code-cn': [], 'grok-build': [], deepseek: [], other: [], custom: [],
+  }
   for (const p of rows) groups[sectionOf(p)].push(p)
 
   // ---- 多选批量 ----
@@ -290,7 +292,30 @@ export default function Providers() {
         </>}
       >
         <div className="px-4 pt-3"><MiniMaxSchedule /></div>
-        <ChannelTable rows={groups['minimax-code-cn']} selected={selected} onToggle={toggleOne} onToggleAll={toggleAll} actions={accountActions} emptyText={loading ? '加载中...' : '暂无账号——「添加账号」批量粘贴 access token,或用「在线登录」一键接入'} />
+        <ChannelTable rows={groups['minimax-code-cn']} selected={selected} onToggle={toggleOne} onToggleAll={toggleAll} actions={accountActions} emptyText={loading ? '加载中...' : '暂无账号——用「在线登录」一键接入(推荐),或「添加账号」粘贴 OAuth refresh token'} />
+      </Section>
+
+      <Section
+        title={KIMI_CN.label} desc={KIMI_CN.desc} rows={groups['kimi-code-cn']} unit="账号"
+        toolbar={<>
+          <Button variant="outline" onClick={() => setDialog({ kind: 'login', def: KIMI_CN })}>在线登录</Button>
+          <Button onClick={() => setDialog({ kind: 'account', def: KIMI_CN })}>添加账号</Button>
+          <Button variant="outline" onClick={() => void setGroupPriority(KIMI_CN.label, groups['kimi-code-cn'])}>统一优先级</Button>
+        </>}
+      >
+        <ChannelTable rows={groups['kimi-code-cn']} selected={selected} onToggle={toggleOne} onToggleAll={toggleAll} actions={accountActions} emptyText={loading ? '加载中...' : '暂无账号——「添加账号」批量粘贴 OAuth refresh token,或用「在线登录」一键接入'} />
+      </Section>
+
+      <Section
+        title={GROK_BUILD.label} desc={GROK_BUILD.desc} rows={groups['grok-build']} unit="账号"
+        toolbar={<>
+          <Button variant="outline" onClick={() => setDialog({ kind: 'login', def: GROK_BUILD })}>在线登录</Button>
+          <Button onClick={() => setDialog({ kind: 'account', def: GROK_BUILD })}>添加账号</Button>
+          <Button variant="outline" onClick={() => void setGroupPriority(GROK_BUILD.label, groups['grok-build'])}>统一优先级</Button>
+        </>}
+        footnote="默认走出网代理 http://127.0.0.1:7897:「在线登录」与「添加账号」都已预填,可改成别的代理,留空 = 直连;登录与之后的全部上游请求都走它(grok.com 从大陆直连不通)。需 SuperGrok 或 X Premium+ 订阅。"
+      >
+        <ChannelTable rows={groups['grok-build']} selected={selected} onToggle={toggleOne} onToggleAll={toggleAll} actions={accountActions} emptyText={loading ? '加载中...' : '暂无账号——「添加账号」批量粘贴 OAuth refresh token,或用「在线登录」一键接入'} />
       </Section>
 
       <Section
@@ -302,7 +327,7 @@ export default function Providers() {
 
       {groups.other.length > 0 && (
         <Section
-          title="其他内置渠道" desc="暂未开放添加入口的类型(国际区 ZCode、Coding Plan API Key、WorkBuddy、Qoder 等);已有渠道照常可用,勾选后可批量启停或删除。"
+          title="其他内置渠道" desc="暂未开放添加入口的类型(国际区 ZCode / MiniMax / Kimi Code、Coding Plan API Key、WorkBuddy、Qoder 等);已有渠道照常可用,勾选后可批量启停或删除。"
           rows={groups.other} unit="渠道"
         >
           <ChannelTable rows={groups.other} selected={selected} onToggle={toggleOne} onToggleAll={toggleAll} actions={accountActions} showType />

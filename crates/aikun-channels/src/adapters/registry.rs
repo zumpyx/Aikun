@@ -45,6 +45,8 @@ impl ChannelRegistry {
         reg.register(Arc::new(super::qoder::QoderAdapter));
         reg.register(Arc::new(super::zcode::ZcodeAdapter));
         reg.register(Arc::new(super::minimax_code::MiniMaxCodeAdapter));
+        reg.register(Arc::new(super::grok_build::GrokBuildAdapter));
+        reg.register(Arc::new(super::kimi_code::KimiCodeAdapter));
         reg.register(Arc::new(super::zai_plan::ZaiPlanAdapter));
         reg.register(Arc::new(super::bigmodel_plan::BigModelPlanAdapter));
         reg
@@ -152,6 +154,8 @@ mod tests {
             reg.proxy_kinds(),
             vec![
                 "bigmodel-plan",
+                "grok-build",
+                "kimi-code",
                 "minimax-code",
                 "qoder",
                 "workbuddy",

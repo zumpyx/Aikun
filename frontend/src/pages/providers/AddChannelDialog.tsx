@@ -1,4 +1,6 @@
 // 「添加渠道」的第一步:选类型。内置应用各自有专属表单,其余走通用表单。
+// 卡片按 BUILTINS 渲染:新增内置定义(如 Kimi Code / Grok Build)自动出现,
+// batchKeys 的走「添加账号」弹窗,其余走单条表单。
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent } from '@/components/ui/dialog'
 import { BUILTINS, COMING_SOON, type BuiltinDef } from './registry'
@@ -9,8 +11,9 @@ export type AddPick =
 
 const CARD = 'rounded-lg border p-3 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-50'
 
+/// 卡片摘要:凭证叫法由内置定义给(客户端 JWT / access token / OAuth refresh token)。
 function builtinSummary(def: BuiltinDef): string {
-  if (def.onlineLogin && def.batchKeys) return `${def.onlineLogin === 'zcode' ? '在线登录或粘贴客户端 JWT' : '在线登录或粘贴 access token'},每个凭证一个账号`
+  if (def.onlineLogin && def.batchKeys) return `在线登录或粘贴${def.credentialLabel ?? '凭证'},每个凭证一个账号`
   return '填 API Key,模型列表与余额自动获取'
 }
 

@@ -9,13 +9,30 @@ use crate::AppState;
 
 /// 模型白名单判定:精确匹配,或以 `*` 结尾的前缀匹配(如 "claude-*")。
 /// `None` 表示不限制。chat 请求与 /v1/models 过滤共用同一口径。
+/// 忽略大小写:条目与请求名大小写不同(管理员手填 `minimax-*`,渠道
+/// 清单是 `MiniMax-M3`)也按匹配算——模型名本身不区分大小写,白名单
+/// 不该成为唯一区分的地方。
 pub(crate) fn model_allowed(allowed: &Option<Vec<String>>, model: &str) -> bool {
     match allowed {
         None => true,
         Some(list) => list.iter().any(|m| match m.strip_suffix('*') {
-            Some(prefix) => model.starts_with(prefix),
-            None => m == model,
+            Some(prefix) => starts_with_ignore_case(model, prefix),
+            None => eq_ignore_case(m, model),
         }),
+    }
+}
+
+/// 两个名字忽略大小写是否相同。模型 id 实际都是 ASCII,`eq_ignore_ascii_case`
+/// 零分配;含非 ASCII 时退回 Unicode 小写比较,与拓扑快照的规范化同口径。
+fn eq_ignore_case(a: &str, b: &str) -> bool {
+    a == b || a.to_lowercase() == b.to_lowercase()
+}
+
+/// `model` 是否以 `prefix` 开头(忽略大小写)。
+fn starts_with_ignore_case(model: &str, prefix: &str) -> bool {
+    match model.get(..prefix.len()) {
+        Some(head) => eq_ignore_case(head, prefix),
+        None => false,
     }
 }
 
@@ -120,5 +137,36 @@ pub(crate) async fn has_positive_balance(state: &AppState, user_id: &str) -> boo
             warn!("Balance precheck failed for user {user_id}, allowing request (fail-open)");
             true
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn list(items: &[&str]) -> Option<Vec<String>> {
+        Some(items.iter().map(|s| s.to_string()).collect())
+    }
+
+    #[test]
+    fn model_whitelist_ignores_case() {
+        // None = 不限制
+        assert!(model_allowed(&None, "anything"));
+        // 精确条目:请求名大小写不同也放行
+        let allowed = list(&["MiniMax-M3", "glm-5.3"]);
+        assert!(model_allowed(&allowed, "MiniMax-M3"));
+        assert!(model_allowed(&allowed, "minimax-m3"));
+        assert!(model_allowed(&allowed, "GLM-5.3"));
+        assert!(!model_allowed(&allowed, "MiniMax-M2"));
+        // 前缀条目:条目与请求名大小写可以各不相同
+        let allowed = list(&["minimax-*"]);
+        assert!(model_allowed(&allowed, "MiniMax-M3"));
+        assert!(model_allowed(&allowed, "MINIMAX-M3"));
+        assert!(!model_allowed(&allowed, "gpt-4o"));
+        // 前缀只在开头算,不做子串 / 后缀匹配
+        let allowed = list(&["*-m3"]);
+        assert!(!model_allowed(&allowed, "MiniMax-M3"));
+        // 空表 = 全部拒绝
+        assert!(!model_allowed(&list(&[]), "MiniMax-M3"));
     }
 }

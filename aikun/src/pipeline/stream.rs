@@ -155,8 +155,11 @@ pub(super) fn stream_response(
     let store = state.store.clone();
     let threshold = state.config.auto_disable_threshold;
     let start = Instant::now();
-    let mut converter = StreamConverter::new(client_protocol, provider_protocol, &ctx.model)
-        .strip_usage_chunk(!client_wants_usage);
+    // 流里每个 chunk 的 model 回写成用户请求时的写法(ctx.model 是规范化 /
+    // 渠道列表里的拼写)。
+    let mut converter =
+        StreamConverter::new(client_protocol, provider_protocol, &ctx.requested_model)
+            .strip_usage_chunk(!client_wants_usage);
     let idle_timeout = idle_timeout(&state, provider_idle_secs);
 
     let sse_stream = async_stream::stream! {
@@ -252,10 +255,11 @@ pub(super) fn stream_response(
                 }
                 Err(e) => {
                     // 9.8:reqwest 错误 Display 含完整 URL(查询串可能带
-                    // key),剥离后进日志与错误帧。
-                    let e = e.without_url();
-                    warn!("Upstream stream error from {}: {}", provider_id, e);
-                    stream_error = Some(format!("upstream stream error: {}", e));
+                    // key),剥离后进日志;带上错误链根因,一并写进失败日志的
+                    // error_message。
+                    let described = crate::channel::transport::describe_error(e);
+                    warn!("Upstream stream error from {}: {}", provider_id, described);
+                    stream_error = Some(format!("upstream stream error: {described}"));
                     break;
                 }
             }
@@ -324,7 +328,17 @@ pub(super) fn stream_response(
         }
     };
 
-    Sse::new(sse_stream).into_response()
+    // 反代(nginx 等)默认攒批上游响应,SSE 会被攒到缓冲区满才下发,流式退化成
+    // 伪流式——显式关掉。上游长时间沉默(长思考)时下游原本零字节,反代与客户端
+    // 会按空闲超时先断:SSE 注释帧保活(协议标准,客户端忽略)。
+    let mut resp = Sse::new(sse_stream)
+        .keep_alive(axum::response::sse::KeepAlive::default())
+        .into_response();
+    resp.headers_mut().insert(
+        axum::http::header::HeaderName::from_static("x-accel-buffering"),
+        axum::http::HeaderValue::from_static("no"),
+    );
+    resp
 }
 
 /// 记账收尾单元:按 [`StreamOutcome`] 落渠道健康与 request_logs,并标记
@@ -411,6 +425,15 @@ async fn finalize_stream(
         ctx.span.record("status", 502u16);
         guard.finish();
         return;
+    }
+    // 上游没报 usage 的流(OpenAI 兼容上游可能忽略 include_usage):按 0 token /
+    // 0 元记账,是计费旁路——留一条告警便于发现,不替用户估算。
+    if t == 0 {
+        warn!(
+            request_id = %ctx.request_id,
+            "Stream from provider {} completed without usage — billed as 0 tokens",
+            provider_id
+        );
     }
     spawn_record_result(state.store.clone(), provider_id.to_string(), latency, true);
     // 计费级:与非流式一致,流结束时同步等待日志与扣费落库,

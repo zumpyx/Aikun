@@ -89,6 +89,23 @@ pub fn sanitize_log_url(url: &str) -> String {
     no_creds.split('?').next().unwrap_or("").to_string()
 }
 
+/// reqwest 错误进日志 / request_logs 前的可读描述:顶层文案 + 错误链上的根因,
+/// URL 不进文案(查询串可能带凭证)。reqwest 的 Display 只有一句
+/// 「error sending request」,分不清是连接被拒、DNS 失败还是超时——根因在
+/// `source()` 链的后面几层。消耗错误值(reqwest 的 without_url 按值取)。
+pub fn describe_error(e: reqwest::Error) -> String {
+    use std::error::Error as _;
+    let e = e.without_url();
+    let mut out = e.to_string();
+    let mut cur = e.source();
+    while let Some(s) = cur {
+        out.push_str(": ");
+        out.push_str(&s.to_string());
+        cur = s.source();
+    }
+    out
+}
+
 /// 9.8 凭证脱敏:把文本中出现的密钥明文替换为 `***`。短于 4 个字符的
 /// "密钥"不替换(会把普通文本打烂,且无脱敏价值)。用于上游错误消息
 /// 进入日志 / request_logs / 客户端错误体前的最后一道出口过滤——
@@ -134,13 +151,17 @@ pub fn provider_secrets(provider: &Provider) -> Vec<String> {
 /// Build an HTTP client honoring the given proxy settings.
 /// `timeout_secs` of 0 means no overall timeout (used for streaming requests,
 /// where the total duration is unbounded). `connect_timeout_secs` is the
-/// 9.2 connect timeout (was a hardcoded 15s). Build failures are logged
+/// 9.2 connect timeout (was a hardcoded 15s). `force_direct` ignores both
+/// `proxy_url` and the environment proxies (HTTP_PROXY / HTTPS_PROXY /
+/// ALL_PROXY — reqwest inherits them by default, so an empty `proxy_url`
+/// alone is not a direct connection). Build failures are logged
 /// loudly and fall back to a default direct client.
 fn build_client(
     proxy_url: &str,
     context: &str,
     timeout_secs: u64,
     connect_timeout_secs: u64,
+    force_direct: bool,
 ) -> Client {
     let mut builder = Client::builder()
         .connect_timeout(std::time::Duration::from_secs(connect_timeout_secs.max(1)))
@@ -149,7 +170,9 @@ fn build_client(
     if timeout_secs > 0 {
         builder = builder.timeout(std::time::Duration::from_secs(timeout_secs));
     }
-    if !proxy_url.is_empty() {
+    if force_direct {
+        builder = builder.no_proxy();
+    } else if !proxy_url.is_empty() {
         match reqwest::Proxy::all(proxy_url) {
             Ok(proxy) => {
                 builder = builder.proxy(proxy);
@@ -177,6 +200,29 @@ fn build_client(
     }
 }
 
+/// 按 `key` 取缓存的客户端,首次使用时构建并缓存(`context` 只进日志)。缓存锁
+/// 中毒时退化为不缓存的即时构建。
+fn cached_with(
+    clients: &Mutex<HashMap<String, Client>>,
+    key: String,
+    context: &str,
+    build: impl FnOnce() -> Client,
+) -> Client {
+    match clients.lock() {
+        Ok(mut cache) => {
+            // 防缓存无限增长：条目过多时整体清空重建
+            if cache.len() >= 64 && !cache.contains_key(&key) {
+                cache.clear();
+            }
+            cache.entry(key).or_insert_with(build).clone()
+        }
+        Err(_) => {
+            warn!("Client cache lock poisoned — building uncached client for {context}");
+            build()
+        }
+    }
+}
+
 /// Get a cached HTTP client for the (proxy_url, timeout_secs, connect) key,
 /// building and caching one on first use. `context` is only used in logs.
 pub fn cached_client(
@@ -192,23 +238,58 @@ pub fn cached_client(
         timeout_secs,
         connect_timeout_secs
     );
-    match clients.lock() {
-        Ok(mut cache) => {
-            // 防缓存无限增长：条目过多时整体清空重建
-            if cache.len() >= 64 && !cache.contains_key(&key) {
-                cache.clear();
-            }
-            cache
-                .entry(key)
-                .or_insert_with(|| {
-                    build_client(proxy_url, context, timeout_secs, connect_timeout_secs)
-                })
-                .clone()
-        }
-        Err(_) => {
-            warn!("Client cache lock poisoned — building uncached client");
-            build_client(proxy_url, context, timeout_secs, connect_timeout_secs)
-        }
+    cached_with(clients, key, context, || {
+        build_client(
+            proxy_url,
+            context,
+            timeout_secs,
+            connect_timeout_secs,
+            false,
+        )
+    })
+}
+
+/// 强制直连客户端的缓存键前缀。与 [`cached_client`] 的键(`{proxy_url}|{timeout}|
+/// {connect}`)不会相撞:代理地址不可能以 `no-proxy|` 开头(没有这种 scheme)。
+const DIRECT_KEY_PREFIX: &str = "no-proxy|";
+
+/// [`cached_client`] 的强制直连形态:忽略渠道代理与环境变量代理,按
+/// (timeout, connect) 缓存。Kimi Code 这类「一律直连」的渠道在健康探测、拉模型、
+/// 账号信息、登录等手里没有渠道行的调用点用它;有渠道行时走
+/// [`cached_client_for`]。
+pub fn cached_client_direct(
+    clients: &Mutex<HashMap<String, Client>>,
+    context: &str,
+    timeout_secs: u64,
+    connect_timeout_secs: u64,
+) -> Client {
+    let key = format!("{DIRECT_KEY_PREFIX}{timeout_secs}|{connect_timeout_secs}");
+    cached_with(clients, key, context, || {
+        build_client("", context, timeout_secs, connect_timeout_secs, true)
+    })
+}
+
+/// 按渠道类型选客户端:适配器声明「一律直连」(`ChannelAdapter::force_direct`,Kimi
+/// Code)→ [`cached_client_direct`],即便渠道行里填了代理也忽略;其余 →
+/// [`cached_client`] 走渠道代理。发送、拉模型等手里有渠道行的调用点都经它取客户端,
+/// 免得各处自己判断类型时漏掉一处。
+pub fn cached_client_for(
+    clients: &Mutex<HashMap<String, Client>>,
+    provider: &Provider,
+    context: &str,
+    timeout_secs: u64,
+    connect_timeout_secs: u64,
+) -> Client {
+    if aikun_channels::adapter_for(provider).force_direct() {
+        cached_client_direct(clients, context, timeout_secs, connect_timeout_secs)
+    } else {
+        cached_client(
+            clients,
+            &provider.proxy_url,
+            context,
+            timeout_secs,
+            connect_timeout_secs,
+        )
     }
 }
 
@@ -242,16 +323,17 @@ pub async fn send_request(
     } else {
         fallback_timeout_secs
     };
-    let client = cached_client(
+    // URL、鉴权头与请求体修补都交给渠道适配器(见 aikun_channels)。客户端也按适配器
+    // 的直连声明选:Kimi Code 一律直连,渠道行里填了代理也忽略。
+    let adapter = aikun_channels::adapter_for(provider);
+    let client = cached_client_for(
         clients,
-        &provider.proxy_url,
+        provider,
         &provider.name,
         if stream { 0 } else { non_stream_timeout },
         connect_timeout_secs,
     );
 
-    // URL、鉴权头与请求体修补都交给渠道适配器(见 aikun_channels)。
-    let adapter = aikun_channels::adapter_for(provider);
     adapter.prepare_request(provider, protocol, &mut request_body);
     let url = adapter.chat_url(provider, protocol);
 
@@ -382,7 +464,8 @@ pub async fn send_request(
         protocol,
         provider.name,
         sanitize_log_url(&url),
-        if provider.proxy_url.is_empty() {
+        // 强制直连的类型即便填了代理也不走,日志不说谎
+        if provider.proxy_url.is_empty() || adapter.force_direct() {
             String::new()
         } else {
             format!(" via proxy {}", sanitize_proxy_url(&provider.proxy_url))
@@ -397,7 +480,9 @@ pub async fn send_request(
     for (k, v) in adapter.auth_headers(&provider.api_key, protocol) {
         req = req.header(k, v);
     }
-    for (k, v) in adapter.extra_headers(protocol) {
+    // 带渠道行与(映射后的)请求体取附加头:Grok Build 这类适配器要据此发
+    // model-override 与稳定派生的会话 id(prepare_request 已在上方跑过)。
+    for (k, v) in adapter.extra_headers_for(Some(provider), protocol, Some(&request_body)) {
         req = req.header(k, v);
     }
 
@@ -443,8 +528,8 @@ pub async fn send_request(
         Err(e) => {
             let latency = start.elapsed().as_millis() as f64;
             // 完整 reqwest 错误的 URL 可能带查询串凭证(key=…),剥离后
-            // 才进服务端日志(9.8)。
-            warn!("Request to {} failed: {}", provider.name, e.without_url());
+            // 才进服务端日志(9.8);带上错误链根因(连接被拒 / DNS / 超时)。
+            warn!("Request to {} failed: {}", provider.name, describe_error(e));
             // 返回终端用户的文案保持通用，避免泄露渠道拓扑
             Err((
                 json!({
@@ -479,14 +564,14 @@ pub async fn send_raw(
     } else {
         fallback_timeout_secs
     };
-    let client = cached_client(
+    let adapter = aikun_channels::adapter_for(provider);
+    let client = cached_client_for(
         clients,
-        &provider.proxy_url,
+        provider,
         &provider.name,
         timeout,
         connect_timeout_secs,
     );
-    let adapter = aikun_channels::adapter_for(provider);
     let url = build_api_url(
         aikun_channels::base_url_for(provider, aikun_protocol::Protocol::OpenAi),
         &format!("/{path}"),
@@ -507,7 +592,11 @@ pub async fn send_raw(
         for (k, v) in adapter.auth_headers(&provider.api_key, aikun_protocol::Protocol::OpenAi) {
             req = req.header(k, v);
         }
-        for (k, v) in adapter.extra_headers(aikun_protocol::Protocol::OpenAi) {
+        for (k, v) in adapter.extra_headers_for(
+            Some(provider),
+            aikun_protocol::Protocol::OpenAi,
+            Some(request_body),
+        ) {
             req = req.header(k, v);
         }
     }
@@ -544,6 +633,39 @@ pub fn extract_model(request_body: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 错误描述带错误链根因、不带 URL:对无人监听的端口发请求,文案里能看出是
+    /// 连接被拒,而不是只有一句「error sending request」。
+    #[test]
+    fn describe_error_includes_root_cause_without_url() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let client = reqwest::Client::builder()
+                .no_proxy()
+                .timeout(std::time::Duration::from_secs(3))
+                .build()
+                .unwrap();
+            let err = client
+                .get("http://127.0.0.1:9/v1/chat/completions?api_key=SECRET")
+                .send()
+                .await
+                .unwrap_err();
+            let described = describe_error(err);
+            assert!(
+                !described.contains("127.0.0.1:9"),
+                "URL 不进文案:{described}"
+            );
+            assert!(!described.contains("SECRET"), "查询串不进文案:{described}");
+            assert!(
+                described.to_lowercase().contains("refused")
+                    || described.to_lowercase().contains("connect"),
+                "应带连接层根因:{described}"
+            );
+        });
+    }
 
     #[test]
     fn api_url_appends_v1_when_missing() {
@@ -700,6 +822,49 @@ mod tests {
             ..transport_test_provider()
         };
         assert_eq!(provider_secrets(&p2), vec!["sk-abc".to_string()]);
+    }
+
+    /// 强制直连形态:缓存键与普通形态区分开(同一 timeout / connect 下不混用);
+    /// `cached_client_for` 按渠道类型选——kimi-code 即便填了代理也拿直连客户端,
+    /// generic 照常按代理建。
+    #[test]
+    fn direct_client_has_distinct_cache_key_and_ignores_proxy() {
+        let clients: Mutex<HashMap<String, Client>> = Mutex::new(HashMap::new());
+        cached_client_direct(&clients, "t", 30, 15);
+        cached_client(&clients, "", "t", 30, 15);
+        cached_client(&clients, "http://127.0.0.1:9", "t", 30, 15);
+        let mut keys: Vec<String> = clients.lock().unwrap().keys().cloned().collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            vec![
+                "http://127.0.0.1:9|30|15".to_string(),
+                "no-proxy|30|15".to_string(),
+                "|30|15".to_string(),
+            ]
+        );
+        // 同键复用:不新增条目
+        cached_client_direct(&clients, "another-context", 30, 15);
+        assert_eq!(clients.lock().unwrap().len(), 3);
+        // 按渠道类型选:Kimi Code 忽略代理(直连条目已存在),generic 按代理建
+        let mut p = transport_test_provider();
+        p.channel_kind = "kimi-code".into();
+        p.proxy_url = "http://127.0.0.1:9".into();
+        cached_client_for(&clients, &p, "t", 30, 15);
+        assert_eq!(
+            clients.lock().unwrap().len(),
+            3,
+            "直连条目已存在,代理被忽略"
+        );
+        p.channel_kind = "generic".into();
+        p.proxy_url = "http://127.0.0.1:10".into();
+        cached_client_for(&clients, &p, "t", 30, 15);
+        assert!(
+            clients
+                .lock()
+                .unwrap()
+                .contains_key("http://127.0.0.1:10|30|15")
+        );
     }
 
     fn transport_test_provider() -> crate::models::Provider {

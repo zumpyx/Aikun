@@ -1,5 +1,6 @@
 // 渠道详情弹窗(所有类型共用):条目信息 + 账号信息(ZCode:缓存优先,可拉新;
-// MiniMax:模型 / 额度 / 签到)+ 逐模型测试。
+// MiniMax:模型 / 额度 / 签到;Grok Build / Kimi Code:身份 / 档位 / 套餐与额度)
+// + 逐模型测试。
 import { useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { api, errMsg } from '@/lib/api'
@@ -9,6 +10,10 @@ import { Dialog, DialogContent } from '@/components/ui/dialog'
 import { healthLabel } from '@/lib/utils'
 import { sonnerToast } from '@/lib/toast'
 import { isDomestic } from './registry'
+import { MiniMaxAccountPanel } from './MiniMaxAccount'
+import { GrokAccountPanel } from './GrokAccount'
+import { KimiAccountPanel } from './KimiAccount'
+import type { AccountPanelError } from './AccountPanelShared'
 import type { ProviderDetail } from './types'
 
 // ---- 账号信息(订阅 / 5h·周额度 / 重置次数) ----
@@ -96,8 +101,14 @@ export function ChannelDetailDialog({ target, onClose, onDone, onClaim, claiming
   const kind = (target.channel_kind ?? '').trim()
   const isZcode = kind === 'zcode'
   const isMiniMax = kind === 'minimax-code'
+  // OAuth 托管的订阅渠道:账号信息接口的前缀(grok / kimi)
+  const isGrok = kind === 'grok-build'
+  const isKimi = kind === 'kimi-code'
   const [mmInfo, setMmInfo] = useState<Record<string, unknown> | null>(null)
   const [mmBusy, setMmBusy] = useState(false)
+  const [oauthInfo, setOauthInfo] = useState<Record<string, unknown> | null>(null)
+  const [oauthError, setOauthError] = useState<AccountPanelError | null>(null)
+  const [oauthBusy, setOauthBusy] = useState(false)
   const [resetBusy, setResetBusy] = useState<string | null>(null)
   const [fetching, setFetching] = useState(false)
   const [pullingModels, setPullingModels] = useState(false)
@@ -109,26 +120,54 @@ export function ChannelDetailDialog({ target, onClose, onDone, onClaim, claiming
     onDone()
   }
 
-  const refreshMiniMax = async () => {
+  // silent:签到后紧接着的静默刷新(结果已经由签到本身的 toast 报告)。拉之前可能
+  // 先换一次 access token(refresh token 续期),再串行打三个上游接口:给 60s。
+  const refreshMiniMax = async (silent = false) => {
     setMmBusy(true)
     try {
-      const r = await api<Record<string, unknown>>('POST', `/api/providers/${target.id}/minimax/account-info`)
+      const r = await api<Record<string, unknown>>('POST', `/api/providers/${target.id}/minimax/account-info`, undefined, 60000)
       if (r.ok) {
         setMmInfo(r.data)
-        sonnerToast.success('已拉取模型、额度与签到状态')
+        if (!silent) sonnerToast.success('已拉取账号信息、额度与签到状态')
         invalidate()
-      } else sonnerToast.error(errMsg(r))
+      } else sonnerToast.error(`获取失败:${errMsg(r)}`)
     } finally { setMmBusy(false) }
   }
   const claimCheckin = async () => {
     setMmBusy(true)
     try {
-      const r = await api<Record<string, unknown>>('POST', `/api/providers/${target.id}/minimax/checkin`)
+      // 上游 data:claim_result 1 = 本次领到、2 = 今天已领过
+      const r = await api<{ claim_result?: number; day_no?: number; points?: number }>(
+        'POST', `/api/providers/${target.id}/minimax/checkin`, undefined, 60000)
       if (r.ok) {
-        sonnerToast.success('签到已提交')
-        void refreshMiniMax()
-      } else sonnerToast.error(errMsg(r))
+        const d = r.data
+        if (d.claim_result === 2) sonnerToast.info('今天已经签到过了')
+        else sonnerToast.success(`签到成功:第 ${d.day_no ?? '-'} 天,领取 ${d.points ?? '-'} 积分`)
+        await refreshMiniMax(true)
+      } else sonnerToast.error(`签到失败:${errMsg(r)}`)
     } finally { setMmBusy(false) }
+  }
+
+  // Grok Build / Kimi Code 账号信息:要串行打 2~3 个上游接口(Grok 还经代理),可能再加
+  // 一次换发——默认 30s 不够,给 60s。凭证作废时后端回 non-401 的 problem(code=
+  // credentials_revoked)或 200 + revoked:true(api() 会把 401 当管理员会话过期),
+  // 失败详情留给面板按 code / revoked 提示重新在线登录。
+  const refreshOAuthAccount = async () => {
+    const prefix = isGrok ? 'grok' : 'kimi'
+    setOauthBusy(true)
+    try {
+      const r = await api<Record<string, unknown>>('POST', `/api/providers/${target.id}/${prefix}/account-info`, undefined, 60000)
+      if (r.ok) {
+        setOauthInfo(r.data)
+        setOauthError(null)
+        if (r.data.revoked === true) sonnerToast.warning('登录已失效,请重新在线登录')
+        else sonnerToast.success('已拉取账号信息')
+        invalidate()
+      } else {
+        setOauthError({ code: r.data.code, message: errMsg(r) })
+        sonnerToast.error(`获取失败:${errMsg(r)}`)
+      }
+    } finally { setOauthBusy(false) }
   }
 
   const domestic = isZcode && isDomestic(target)
@@ -270,6 +309,13 @@ export function ChannelDetailDialog({ target, onClose, onDone, onClaim, claiming
               <span className="text-muted-foreground">优先级 / 权重</span><span>{target.priority} / {target.weight}</span>
               <span className="text-muted-foreground">状态</span>
               <span>{!target.is_active ? '已禁用' : `${healthLabel(target.health_status)}${target.latency_ms > 0 ? ` · ${Math.round(target.latency_ms)}ms` : ''}`}</span>
+              {/* 自动禁用的原因(凭证失效的订阅渠道会在这里写明需要重新在线登录) */}
+              {!target.is_active && target.disabled_reason && (
+                <>
+                  <span className="text-muted-foreground">禁用原因</span>
+                  <span className="break-all text-amber-600">{target.disabled_reason}</span>
+                </>
+              )}
               <span className="text-muted-foreground">端点</span>
               <span className="font-mono break-all text-[11px]">{endpoint}</span>
             </div>
@@ -314,48 +360,29 @@ export function ChannelDetailDialog({ target, onClose, onDone, onClaim, claiming
           )}
 
           {isMiniMax && (
-            <section className="space-y-2">
-              <div className="flex items-center justify-between">
-                <h4 className="font-medium">账号 / 活动</h4>
-                <div className="flex gap-2">
-                  <Button size="sm" variant="outline" disabled={mmBusy} onClick={() => void claimCheckin()}>每日签到</Button>
-                  <Button size="sm" variant="outline" disabled={mmBusy} onClick={() => void refreshMiniMax()}>
-                    {mmBusy ? '获取中…' : '获取模型与额度'}
-                  </Button>
-                </div>
-              </div>
-              {mmInfo ? (
-                <div className="space-y-2 text-xs">
-                  {Array.isArray(mmInfo.models) && mmInfo.models.length > 0 && (
-                    <div className="rounded-md border p-2">
-                      <div className="mb-1 text-muted-foreground">模型</div>
-                      <div className="flex flex-wrap gap-1">
-                        {(mmInfo.models as string[]).map((m) => <Badge key={m}>{m}</Badge>)}
-                      </div>
-                    </div>
-                  )}
-                  {mmInfo.quota != null && (
-                    <div className="rounded-md border p-2">
-                      <div className="mb-1 text-muted-foreground">额度</div>
-                      <pre className="overflow-auto text-[11px]">{JSON.stringify(mmInfo.quota, null, 2)}</pre>
-                    </div>
-                  )}
-                  {mmInfo.signin != null && (
-                    <div className="rounded-md border p-2">
-                      <div className="mb-1 text-muted-foreground">签到</div>
-                      <pre className="overflow-auto text-[11px]">{JSON.stringify(mmInfo.signin, null, 2)}</pre>
-                    </div>
-                  )}
-                  {!mmInfo.models && !mmInfo.quota && !mmInfo.signin && (
-                    <pre className="max-h-48 overflow-auto rounded-md border bg-muted/40 p-2 text-[11px]">{JSON.stringify(mmInfo, null, 2)}</pre>
-                  )}
-                </div>
-              ) : (
-                <p className="text-xs text-muted-foreground">
-                  点「获取模型与额度」从官方拉模型列表、套餐额度和签到状态。每日签到领取积分（当天 400，连续第 4/7 天 1000）。
-                </p>
-              )}
-            </section>
+            <MiniMaxAccountPanel
+              info={mmInfo}
+              busy={mmBusy}
+              onCheckin={() => void claimCheckin()}
+              onRefresh={() => void refreshMiniMax()}
+            />
+          )}
+
+          {isGrok && (
+            <GrokAccountPanel
+              info={oauthInfo}
+              error={oauthError}
+              busy={oauthBusy}
+              onRefresh={() => void refreshOAuthAccount()}
+            />
+          )}
+          {isKimi && (
+            <KimiAccountPanel
+              info={oauthInfo}
+              error={oauthError}
+              busy={oauthBusy}
+              onRefresh={() => void refreshOAuthAccount()}
+            />
           )}
 
           {/* 逐模型测试(zcode 另标注闲时 / 订阅) */}

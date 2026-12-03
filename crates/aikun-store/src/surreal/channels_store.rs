@@ -227,6 +227,26 @@ pub trait ChannelStore: Send + Sync {
     /// 瞬时精度,不影响健康判定与自动禁用的阈值语义)。
     async fn provider_metrics(&self, id: &str) -> Result<Option<ProviderMetrics>, StoreError>;
 
+    /// 请求路径的健康回写:**单条 UPDATE 在库内算 EMA 与连败计数**,返回回写后的
+    /// 连败计数与健康态(自动禁用的阈值判定用它,不必再读一次)。取代「provider_metrics
+    /// 读 → Rust 算 → record_channel_result 写」的读-算-写:并发失败曾互相覆盖计数,
+    /// 连败到了阈值却没禁用;一次失败也只落一次库。口径与旧公式逐值一致:
+    /// * `latency_ms`:首次直接取本次,否则 `*0.9 + 本次*0.1`;
+    /// * `error_rate`:上游失败 `*0.95 + 0.05`,其余 `*0.95`;
+    /// * `consecutive_failures`:成功清零;上游失败且 `counts` 时 +1;其余不动;
+    /// * `health_status`:成功 → 启用中的渠道记 healthy(已禁用的不动,在途的成功
+    ///   不能把刚禁用的渠道写回健康);上游失败 → degraded,已是 unhealthy 的保持
+    ///   unhealthy(失败不会让渠道显得更健康);客户端错误 → 不动(坏请求不说明
+    ///   渠道好坏,更不能把探测判死的渠道写回 healthy)。
+    ///
+    /// 不 bump updated_at(令牌口径同其它 EMA 写)。渠道不存在返回 None。
+    async fn record_attempt(
+        &self,
+        id: &str,
+        latency_ms: f64,
+        result: AttemptResult,
+    ) -> Result<Option<AttemptRecorded>, StoreError>;
+
     /// 管理面复制/编辑态回读:**密文与 key_hash 原样**(不在此加解密)。
     async fn read_provider_stored(
         &self,
@@ -325,6 +345,25 @@ pub struct ProviderMetrics {
     pub latency_ms: f64,
     pub error_rate: f64,
     pub consecutive_failures: i32,
+}
+
+/// 一次上游尝试对渠道健康的影响([`ChannelStore::record_attempt`] 的入参)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttemptResult {
+    /// 请求成功。
+    Success,
+    /// 上游侧失败(传输错误 / 408 / 429 / 5xx)。`counts` 为真时连败计数 +1
+    /// (同一请求内重试的后续尝试不重复累加;429 永不计)。
+    UpstreamFailure { counts: bool },
+    /// 客户端请求的错(400 / 404 / 422 等):与渠道健康无关。
+    ClientError,
+}
+
+/// [`ChannelStore::record_attempt`] 的出参:库内回写后的现值。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttemptRecorded {
+    pub consecutive_failures: i32,
+    pub health_status: String,
 }
 
 /// 管理面建行/复制的配置列(**密文原样**;与 aikun-admin 的
@@ -1274,6 +1313,54 @@ impl ChannelStore for SurrealChannels {
             .check()
             .map_err(qerr)?;
         Ok(())
+    }
+
+    async fn record_attempt(
+        &self,
+        id: &str,
+        latency_ms: f64,
+        result: AttemptResult,
+    ) -> Result<Option<AttemptRecorded>, StoreError> {
+        let kind = match result {
+            AttemptResult::Success => "success",
+            AttemptResult::UpstreamFailure { .. } => "upstream_failure",
+            AttemptResult::ClientError => "client_error",
+        };
+        let counts = matches!(result, AttemptResult::UpstreamFailure { counts: true });
+        // 条件分支用库内 IF … THEN … ELSE IF … END 表达式(SurrealQL 无 CASE;
+        // 分支用 ELSE IF 链,不能嵌套两个 END);读-改-写会丢并发更新。
+        let mut res = self
+            .handle
+            .db()
+            .query(
+                "UPDATE type::record('provider', $id) SET \
+                    latency_ms = IF latency_ms == 0 THEN $latency \
+                        ELSE latency_ms * 0.9 + $latency * 0.1 END, \
+                    error_rate = IF $kind == 'upstream_failure' THEN \
+                        error_rate * 0.95 + 0.05 ELSE error_rate * 0.95 END, \
+                    consecutive_failures = IF $kind == 'success' THEN 0 \
+                        ELSE IF $kind == 'upstream_failure' AND $counts THEN \
+                            consecutive_failures + 1 ELSE consecutive_failures END, \
+                    health_status = IF $kind == 'client_error' THEN health_status \
+                        ELSE IF $kind == 'upstream_failure' THEN \
+                            IF health_status == 'unhealthy' THEN health_status ELSE 'degraded' END \
+                        ELSE IF is_active == true THEN 'healthy' ELSE health_status END, \
+                    last_health_check = time::now() \
+                    RETURN AFTER",
+            )
+            .bind(("id", id))
+            .bind(("latency", latency_ms))
+            .bind(("kind", kind))
+            .bind(("counts", counts))
+            .await
+            .map_err(qerr)?
+            .check()
+            .map_err(qerr)?;
+        let rows: Vec<serde_json::Value> = res.take(0).map_err(qerr)?;
+        Ok(rows.first().map(|r| AttemptRecorded {
+            consecutive_failures: j_i32(r, "consecutive_failures"),
+            health_status: j_str(r, "health_status"),
+        }))
     }
 
     async fn provider_metrics(&self, id: &str) -> Result<Option<ProviderMetrics>, StoreError> {
@@ -2346,6 +2433,168 @@ mod tests {
                 .create_providers_batch(vec![new_provider("x", ""), new_provider("y", "")])
                 .await;
             assert!(results.iter().all(|r| r.is_ok()));
+        });
+    }
+
+    /// 请求路径的原子回写:EMA 与旧公式逐值一致;健康态只被「证据」推动——
+    /// 上游失败不会把 unhealthy 变好、客户端错误什么都不改、在途的成功不能把
+    /// 已禁用的渠道写回健康。
+    #[test]
+    fn record_attempt_follows_health_rules() {
+        big_stack(async {
+            let store = fixture().await;
+            let p = store
+                .create_provider(new_provider("p1", "sk-1"))
+                .await
+                .unwrap();
+
+            // 首次:延迟直接取本次;成功 → healthy、连败清零
+            let r = store
+                .record_attempt(&p.id, 100.0, AttemptResult::Success)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                r,
+                AttemptRecorded {
+                    consecutive_failures: 0,
+                    health_status: "healthy".into()
+                }
+            );
+            // 第二次延迟走 EMA:100*0.9 + 200*0.1 = 110;上游失败:错误率 0.05,连败 +1
+            store
+                .record_attempt(
+                    &p.id,
+                    200.0,
+                    AttemptResult::UpstreamFailure { counts: true },
+                )
+                .await
+                .unwrap();
+            let row = store.get_provider(&p.id).await.unwrap().unwrap();
+            assert_eq!(row.latency_ms, 110.0);
+            assert_eq!(row.error_rate, 0.05);
+            assert_eq!(row.consecutive_failures, 1);
+            assert_eq!(row.health_status, "degraded");
+            assert!(row.is_active);
+            assert!(row.last_health_check.is_some(), "观测时间随写刷新");
+            // 429 / 重试的后续尝试:错误率照推高,连败不累加
+            store
+                .record_attempt(
+                    &p.id,
+                    110.0,
+                    AttemptResult::UpstreamFailure { counts: false },
+                )
+                .await
+                .unwrap();
+            let row = store.get_provider(&p.id).await.unwrap().unwrap();
+            assert_eq!(row.consecutive_failures, 1);
+            assert_eq!(row.error_rate, 0.05 * 0.95 + 0.05);
+            assert!(!row.updated_at.is_empty());
+            let before = row.updated_at.clone();
+
+            // 探测判死(unhealthy 但仍启用)之后:上游失败保持 unhealthy
+            store.record_health_ping(&p.id, "unhealthy").await.unwrap();
+            store
+                .record_attempt(&p.id, 5.0, AttemptResult::UpstreamFailure { counts: true })
+                .await
+                .unwrap();
+            let row = store.get_provider(&p.id).await.unwrap().unwrap();
+            assert_eq!(row.health_status, "unhealthy", "失败不会让渠道显得更健康");
+            assert_eq!(row.consecutive_failures, 2);
+            // 客户端错误:只动延迟与错误率,健康态与连败都不动
+            store
+                .record_attempt(&p.id, 7.0, AttemptResult::ClientError)
+                .await
+                .unwrap();
+            let row = store.get_provider(&p.id).await.unwrap().unwrap();
+            assert_eq!(
+                row.health_status, "unhealthy",
+                "坏请求不得把探测判死的渠道写回 healthy"
+            );
+            assert_eq!(row.consecutive_failures, 2);
+            // 延迟照常走 EMA:110 →(失败 5.0)99.5 →(本次 7.0)99.5*0.9 + 0.7
+            assert!((row.latency_ms - (99.5 * 0.9 + 0.7)).abs() < 1e-9);
+            // 真实成功(启用中):恢复 healthy、连败清零
+            store
+                .record_attempt(&p.id, 8.0, AttemptResult::Success)
+                .await
+                .unwrap();
+            let row = store.get_provider(&p.id).await.unwrap().unwrap();
+            assert_eq!(row.health_status, "healthy");
+            assert_eq!(row.consecutive_failures, 0);
+            assert_eq!(row.updated_at, before, "EMA 写不 bump updated_at(令牌口径)");
+
+            // 已禁用的渠道:在途请求的成功不得把它写回健康
+            store
+                .record_channel_result(&p.id, 0.0, 0.0, "unhealthy", 3, Some("连续失败 3 次"))
+                .await
+                .unwrap();
+            store
+                .record_attempt(&p.id, 9.0, AttemptResult::Success)
+                .await
+                .unwrap();
+            let row = store.get_provider(&p.id).await.unwrap().unwrap();
+            assert!(!row.is_active);
+            assert_eq!(
+                row.health_status, "unhealthy",
+                "禁用的渠道不得被在途的成功写成健康"
+            );
+            assert_eq!(row.disabled_reason, "连续失败 3 次");
+
+            // 不存在的渠道:None
+            assert!(
+                store
+                    .record_attempt("no-such", 1.0, AttemptResult::Success)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        });
+    }
+
+    /// 并发失败不丢计数:阈值 6、6 个并发失败各 +1,至少有一个调用看到计数值
+    /// 达到阈值(读-算-写时它们读到同一个旧值,写回互相覆盖,常常一个都看不到)。
+    #[test]
+    fn record_attempt_counts_concurrent_failures() {
+        big_stack(async {
+            let store = fixture().await;
+            let p = store
+                .create_provider(new_provider("p1", "sk-1"))
+                .await
+                .unwrap();
+            let store = std::sync::Arc::new(store);
+            let mut tasks = Vec::new();
+            for _ in 0..6 {
+                let store = store.clone();
+                let id = p.id.clone();
+                tasks.push(tokio::spawn(async move {
+                    store
+                        .record_attempt(&id, 10.0, AttemptResult::UpstreamFailure { counts: true })
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .consecutive_failures
+                }));
+            }
+            let mut seen = Vec::new();
+            for t in tasks {
+                seen.push(t.await.unwrap());
+            }
+            seen.sort_unstable();
+            assert_eq!(
+                seen,
+                vec![1, 2, 3, 4, 5, 6],
+                "6 个并发失败各记一次,回传各自写后的计数:{seen:?}"
+            );
+            assert_eq!(
+                store
+                    .get_provider(&p.id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .consecutive_failures,
+                6
+            );
         });
     }
 

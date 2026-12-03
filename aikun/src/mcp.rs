@@ -204,7 +204,7 @@ pub(crate) async fn call_mcp(
                     request_id = %request_id,
                     "MCP transport error from provider {}: {} — trying next",
                     provider.name,
-                    e.without_url()
+                    crate::channel::transport::describe_error(e)
                 );
                 continue;
             }

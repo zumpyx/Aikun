@@ -1,5 +1,6 @@
-// ZCode / MiniMax 的添加账号弹窗:凭证逐行粘贴,每个凭证建一个渠道(账号)。
-// 协议 / 地址 / 备注取内置定义;推荐入口是「在线登录」(见 OnlineLoginDialog)。
+// ZCode / MiniMax / Kimi Code / Grok Build 的添加账号弹窗:凭证逐行粘贴,每个凭证建
+// 一个渠道(账号)。协议 / 地址 / 备注取内置定义;推荐入口是「在线登录」(见
+// OnlineLoginDialog)。
 import { useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { api, errMsg } from '@/lib/api'
@@ -9,7 +10,7 @@ import { Input, Textarea } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { sonnerToast } from '@/lib/toast'
 import { ProxyField } from './ProxyField'
-import type { BuiltinDef } from './registry'
+import { isOAuthManaged, type BuiltinDef } from './registry'
 
 const keyList = (v: string) => v.split('\n').map((s) => s.trim()).filter(Boolean)
 
@@ -20,21 +21,32 @@ export function AccountBatchDialog({ def, onOpenChange, onOnlineLogin }: {
   onOnlineLogin: () => void
 }) {
   const qc = useQueryClient()
+  // OAuth 托管类型(Grok Build / Kimi Code):粘贴的是 refresh token,不能在表单里
+  // 换发(见 registry.isOAuthManaged),所以这里不拉模型,用内置默认目录建渠道。
+  const oauthManaged = isOAuthManaged(def.kind)
   const [keys, setKeys] = useState('')
-  const [proxyUrl, setProxyUrl] = useState('')
+  // 新建时的代理初值:Grok Build 默认 7897,其余直连(ProxyField 挂载后会再同步一次)
+  const [proxyUrl, setProxyUrl] = useState(def.defaultProxy ?? '')
   const [models, setModels] = useState('')
   const [modelsStatus, setModelsStatus] = useState(
     def.kind === 'zcode'
       ? '可留空。建号后会自动获取账号信息并写入模型'
-      : def.defaultModels
-        ? `可留空,默认 ${def.defaultModels.join(' / ')}`
-        : '可留空',
+      : oauthManaged
+        ? `可留空,默认 ${def.defaultModels?.join(' / ') ?? '-'};建好后在「详情」里点「获取模型」同步上游目录`
+        : def.defaultModels
+          ? `可留空,默认 ${def.defaultModels.join(' / ')}`
+          : '可留空',
   )
   const [priority, setPriority] = useState('0')
   const [weight, setWeight] = useState('1.0')
   const [busy, setBusy] = useState(false)
 
   const pullModels = async () => {
+    if (oauthManaged) {
+      // 拿粘贴的 refresh token 去 /models 换发一次就会把它轮换掉,新值又没处落库
+      setModelsStatus('订阅渠道请先创建,再到「详情」里点「获取模型」')
+      return
+    }
     const key = keyList(keys)[0]
     if (!key) return setModelsStatus('请先粘贴凭证')
     setModelsStatus('正在从上游获取模型…')
@@ -104,12 +116,24 @@ export function AccountBatchDialog({ def, onOpenChange, onOnlineLogin }: {
             <Label>{def.keyPlaceholder}</Label>
             <Textarea rows={4} className="font-mono text-xs" value={keys} onChange={(e) => setKeys(e.target.value)} placeholder={'凭证1\n凭证2\n凭证3'} />
           </div>
-          <ProxyField onChange={(v) => setProxyUrl(v ?? '')} />
+          <ProxyField
+            initial={def.defaultProxy ?? ''}
+            onChange={(v) => setProxyUrl(v ?? '')}
+            hint={def.proxyIgnored ? '该类型一律直连,选了代理也会被网关忽略' : undefined}
+          />
           <div className="space-y-1.5">
             <Label>模型(逗号分隔)</Label>
             <div className="flex gap-2">
-              <Input className="flex-1" value={models} onChange={(e) => setModels(e.target.value)} placeholder="留空则建号后自动获取" />
-              <Button type="button" variant="outline" size="sm" onClick={() => void pullModels()}>获取模型</Button>
+              <Input
+                className="flex-1"
+                value={models}
+                onChange={(e) => setModels(e.target.value)}
+                placeholder={oauthManaged ? `留空则使用默认模型(${def.defaultModels?.join(' / ') ?? '-'})` : '留空则建号后自动获取'}
+              />
+              {/* OAuth 托管类型不在建号前拉模型(见 pullModels);建好后在「详情」里拉 */}
+              {!oauthManaged && (
+                <Button type="button" variant="outline" size="sm" onClick={() => void pullModels()}>获取模型</Button>
+              )}
             </div>
             <p className="text-xs text-muted-foreground">{modelsStatus}</p>
           </div>

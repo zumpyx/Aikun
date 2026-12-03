@@ -326,14 +326,13 @@ impl AdminBillingService {
         Ok(())
     }
 
-    /// 价格条目是否会被某个渠道模型命中(与 find_price 的匹配口径一致):
-    /// 末尾 * 按前缀覆盖判断,单独的 * 恒命中,否则精确按名匹配。
+    /// 价格条目是否会被某个渠道模型命中(与 find_price 的匹配口径一致,
+    /// 含忽略大小写):末尾 * 按前缀覆盖判断,单独的 * 恒命中,否则精确
+    /// 按名匹配。
     fn price_in_use(entry_model: &str, models: &HashSet<String>) -> bool {
-        if let Some(prefix) = entry_model.strip_suffix('*') {
-            models.iter().any(|m| m.starts_with(prefix))
-        } else {
-            models.contains(entry_model)
-        }
+        models
+            .iter()
+            .any(|m| aikun_store::pricing::rule_covers_model(entry_model, m))
     }
 
     /// 规范化过期时间(迁自旧 normalize_expires_at):只收

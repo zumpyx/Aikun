@@ -1,7 +1,7 @@
 // 自定义渠道(通用表单)与 DeepSeek 的添加 / 编辑弹窗。传入内置定义时协议、
 // 地址由适配器决定,表单不展示;编辑态一律以库存值构造请求体,只发变更字段。
-// ZCode / MiniMax 的凭证是逐行粘贴批量建号,见 AccountBatchDialog;它们的编辑
-// 也走这里。
+// ZCode / MiniMax / Kimi / Grok 的凭证是逐行粘贴批量建号,见 AccountBatchDialog;
+// 它们的编辑也走这里。
 import { useEffect, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { api, errMsg } from '@/lib/api'
@@ -11,7 +11,7 @@ import { Input, Textarea } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { sonnerToast } from '@/lib/toast'
 import { PROXY_KEEP, ProxyField } from './ProxyField'
-import { QUICK_FILLS, type BuiltinDef, type QuickFill } from './registry'
+import { QUICK_FILLS, isOAuthManaged, type BuiltinDef, type QuickFill } from './registry'
 import type { ProviderDetail } from './types'
 
 interface FormState {
@@ -45,6 +45,10 @@ const modelList = (v: string) => v.split(',').map((s) => s.trim()).filter(Boolea
 
 function initialForm(def: BuiltinDef | null, editing: ProviderDetail | null): FormState {
   const protocols = editing?.protocols?.length ? editing.protocols : def ? [...def.protocols] : ['openai']
+  // OAuth 托管类型(Grok Build / Kimi Code):粘贴的 refresh token 不能在表单里换发
+  // (见 registry.isOAuthManaged),没有「填 Key 后自动拉模型」这一步——新建时直接
+  // 把内置默认目录摆进输入框,建好后在「详情」里带 provider_id 拉。
+  const oauthDefaults = !editing && def && isOAuthManaged(def.kind) ? def.defaultModels ?? [] : []
   return {
     name: editing?.name ?? def?.name ?? '',
     note: editing?.note ?? '',
@@ -59,15 +63,20 @@ function initialForm(def: BuiltinDef | null, editing: ProviderDetail | null): Fo
     urlAnthropic: editing?.anthropic_base_url ?? def?.anthropic_base_url ?? '',
     balanceUrl: editing?.balance_url ?? def?.balance_url ?? '',
     key: '',
-    models: (editing?.models ?? []).join(', '),
+    models: editing ? (editing.models ?? []).join(', ') : oauthDefaults.join(', '),
     priority: String(editing?.priority ?? 0),
     weight: String(editing?.weight ?? 1.0),
     retries: String(editing?.max_retries ?? 3),
     timeout: String(editing?.timeout_secs ?? 120),
-    proxy: editing ? PROXY_KEEP : '',
+    // 新建:内置定义带了默认代理就用它(Grok Build 默认 7897),否则直连;编辑态不改动
+    proxy: editing ? PROXY_KEEP : (def?.defaultProxy ?? ''),
     mapping: editing?.model_mapping && Object.keys(editing.model_mapping).length > 0 ? JSON.stringify(editing.model_mapping) : '',
     modelsAuto: '',
-    modelsStatus: def && !editing ? '填入 API Key 后会自动从官方拉取最新模型' : '',
+    modelsStatus: def && !editing
+      ? oauthDefaults.length > 0
+        ? `默认 ${oauthDefaults.join(' / ')};创建后在「详情」里点「获取模型」同步上游目录`
+        : '填入 API Key 后会自动从官方拉取最新模型'
+      : '',
     balanceStatus: '',
   }
 }
@@ -88,6 +97,7 @@ function validate(form: FormState, batch: boolean, editing: ProviderDetail | nul
 function buildBody(form: FormState, batch: boolean, def: BuiltinDef | null, editing: ProviderDetail | null): Record<string, unknown> {
   // 新建内置渠道:协议 / 地址 / 余额地址取内置定义;编辑态一律用库存值。
   const d = def && !editing ? def : null
+  const typedModels = modelList(form.models)
   const body: Record<string, unknown> = {
     name: form.name.trim(),
     // 备注带区域标记([国内])的内置渠道不开放改备注:原样带回,不进 diff。
@@ -99,7 +109,8 @@ function buildBody(form: FormState, batch: boolean, def: BuiltinDef | null, edit
     openai_base_url: d ? d.openai_base_url : form.urlOpenai.trim(),
     anthropic_base_url: d ? d.anthropic_base_url : form.urlAnthropic.trim(),
     balance_url: d ? (d.balance_url ?? '') : form.balanceUrl.trim(),
-    models: modelList(form.models),
+    // OAuth 托管类型新建时没有自动拉模型兜底:留空就用内置默认目录
+    models: typedModels.length > 0 ? typedModels : d && isOAuthManaged(d.kind) ? (d.defaultModels ?? []) : typedModels,
     priority: toInt(form.priority, 0),
     weight: toNum(form.weight, 1.0),
     max_retries: toInt(form.retries, 3),
@@ -247,6 +258,8 @@ function ChannelFormFields({ form, setForm, batch, def, editing, noteLocked }: {
   editing: ProviderDetail | null
   noteLocked: boolean
 }) {
+  // OAuth 托管类型按表单里的 kind 判定(新建取内置定义、编辑取库存值)
+  const oauthManaged = isOAuthManaged(form.kind)
   const urlFor = (proto: string) => (proto === 'anthropic' ? form.urlAnthropic.trim() || form.urlOpenai.trim() : form.urlOpenai.trim() || form.urlAnthropic.trim())
   const applyQuickFill = (q: QuickFill) => setForm((f) => {
     // 只在名称 / 官网还是空或是别的常用地址的值时才覆盖
@@ -266,6 +279,19 @@ function ChannelFormFields({ form, setForm, batch, def, editing, noteLocked }: {
   const pullModels = async () => {
     const proto = form.protocols.includes(form.defaultProtocol) ? form.defaultProtocol : 'openai'
     const apiKey = batch ? keyList(form.key)[0] ?? '' : form.key.trim()
+    // OAuth 托管类型(Grok Build / Kimi Code)的凭证是 refresh token:拿它换 access token
+    // 会把它轮换掉。新建态(粘贴的那份)与编辑态新填凭证时都不在这里拉——前者提示
+    // 先创建,后者提示先保存;编辑态没填新凭证时带 provider_id 走库存值,由网关换发
+    // 并把轮换后的新值写回渠道,这条路径是安全的。
+    if (oauthManaged && (apiKey.length > 0 || !editing?.id)) {
+      setForm((f) => ({
+        ...f,
+        modelsStatus: editing?.id
+          ? '已填入新的 refresh token:请先保存,再到「详情」里点「获取模型」'
+          : '订阅渠道请先创建,再到「详情」里点「获取模型」',
+      }))
+      return
+    }
     if (apiKey.length < 8 && !editing?.id) {
       setForm((f) => ({ ...f, modelsStatus: def ? '填入 API Key 后会自动从官方拉取最新模型' : '' }))
       return
@@ -295,7 +321,8 @@ function ChannelFormFields({ form, setForm, batch, def, editing, noteLocked }: {
   // 从那里调 pullModels 会被"Key 太短"的前置判断拦掉,自动拉取从不触发。
   // 只跟 key 变化触发;pullModels 用的是 key 变化那次渲染的表单值。
   useEffect(() => {
-    if (!form.key.trim()) return
+    // OAuth 托管类型不自动拉:填 Key 就是填了一份 refresh token,一拉就把它轮换掉了
+    if (oauthManaged || !form.key.trim()) return
     const t = window.setTimeout(() => {
       const manual = form.models.trim() && form.models.trim() !== form.modelsAuto
       if (!manual) void pullModels()
@@ -414,13 +441,23 @@ function ChannelFormFields({ form, setForm, batch, def, editing, noteLocked }: {
       ) : (
         <div className="space-y-1.5">
           <Label>API Key{editing ? '（留空不修改）' : ''}</Label>
-          <Input type="password" value={form.key} onChange={(e) => setForm((f) => ({ ...f, key: e.target.value }))} placeholder={def?.keyPlaceholder ?? 'sk-...'} />
+          <Input
+            type="password"
+            value={form.key}
+            onChange={(e) => setForm((f) => ({ ...f, key: e.target.value }))}
+            placeholder={oauthManaged && editing ? '留空不修改;更换凭证请粘贴新的 refresh token' : def?.keyPlaceholder ?? 'sk-...'}
+          />
         </div>
       )}
       <div className="space-y-1.5">
         <Label>模型（逗号分隔）</Label>
         <div className="flex gap-2">
-          <Input className="flex-1" value={form.models} onChange={(e) => setForm((f) => ({ ...f, models: e.target.value }))} placeholder="留空则在填写 Key 后自动获取" />
+          <Input
+            className="flex-1"
+            value={form.models}
+            onChange={(e) => setForm((f) => ({ ...f, models: e.target.value }))}
+            placeholder={oauthManaged ? '留空则使用默认模型' : '留空则在填写 Key 后自动获取'}
+          />
           <Button type="button" variant="outline" className="shrink-0" onClick={() => void pullModels()}>获取模型列表</Button>
         </div>
         {form.modelsStatus && <p className="text-xs text-muted-foreground">{form.modelsStatus}</p>}
@@ -438,9 +475,12 @@ function ChannelFormFields({ form, setForm, batch, def, editing, noteLocked }: {
         <div className="space-y-1.5"><Label>超时(秒)</Label><Input type="number" value={form.timeout} onChange={(e) => setForm((f) => ({ ...f, timeout: e.target.value }))} /></div>
       </div>
       <ProxyField
-        initial={editing ? PROXY_KEEP : ''}
+        initial={editing ? PROXY_KEEP : (def?.defaultProxy ?? '')}
         onChange={(v) => setForm((f) => ({ ...f, proxy: v ?? PROXY_KEEP }))}
-        hint={editing?.proxy_url ? `当前 ${editing.proxy_url}` : undefined}
+        hint={[
+          editing?.proxy_url ? `当前 ${editing.proxy_url}` : '',
+          def?.proxyIgnored ? '该类型一律直连,选了代理也会被网关忽略' : '',
+        ].filter(Boolean).join(' · ') || undefined}
       />
       <div className="space-y-1.5"><Label>模型重定向（可选，JSON 对象）</Label><Textarea value={form.mapping} onChange={(e) => setForm((f) => ({ ...f, mapping: e.target.value }))} placeholder='{"gpt-4": "gpt-4-turbo"}' /></div>
     </div>

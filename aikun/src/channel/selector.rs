@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use rand::Rng;
 
-use aikun_store::surreal::channels_store::{ChannelStore, ProviderMetrics};
+use aikun_store::surreal::channels_store::{AttemptRecorded, AttemptResult, ChannelStore};
 
 use crate::channel::breaker;
 use crate::channel::registry::{self, ChannelEntry};
@@ -203,54 +203,38 @@ pub async fn list_available_models(store: &AppStore) -> Vec<String> {
     registry::shared().current(store).await.available_models()
 }
 
-// ---- EMA 事实写(读-算-写;公式与旧 SQL 逐句对齐) ----
+// ---- EMA 事实写(库内单条原子 UPDATE;公式与旧 SQL 逐句对齐) ----
 //
-// SurrealQL 无 CASE 表达式,EMA 的条件分支读侧取现值后在 Rust 计算
-// (provider_metrics → record_channel_result 两往返)。并发丢一次更新
-// 只影响平滑指标的瞬时精度;consecutive_failures 的计数与阈值判定
-// 同读同写,自动禁用语义不变。快照镜像公式照旧(实时性)。
+// EMA 与连败计数由存储层在同一条 UPDATE 里算(`ChannelStore::record_attempt`,
+// RETURN AFTER 回传写后的计数):此前的「读现值 → Rust 算 → 整行写回」在并发
+// 失败时互相覆盖,连败到了阈值却没禁用;一次失败也落两次库。健康态只被证据
+// 推动:客户端 4xx 不改健康态(坏请求不说明渠道好坏,曾把探测判死的渠道写回
+// healthy),上游失败不会把 unhealthy 变好,在途的成功不能把已禁用的渠道写回
+// 健康。快照镜像公式照旧(实时性)。
 
-/// 成功请求的 EMA 公式(旧 `record_request_result` 的 UPDATE 同构):
-/// `latency = latency==0 ? l : latency*0.9 + l*0.1`;
-/// `error_rate = success ? *0.95 : *0.95+0.05`;成功清零连败计数。
-async fn ema_step(
+/// 一次请求结果的库内回写 + 快照镜像;返回库内写后的连败计数与健康态
+/// (渠道不存在 / 存储失败为 None)。
+async fn record_outcome(
     channels: &dyn ChannelStore,
     provider_id: &str,
     latency_ms: f64,
-    success: bool,
-    counts_consecutive: bool,
-) {
-    let Some(m) = channels.provider_metrics(provider_id).await.ok().flatten() else {
-        return;
-    };
-    let new_latency = if m.latency_ms == 0.0 {
-        latency_ms
-    } else {
-        m.latency_ms * 0.9 + latency_ms * 0.1
-    };
-    // 成功方向衰减;上游失败推高(由调用方换算成 success=false 语义)。
-    let new_error = if success {
-        m.error_rate * 0.95
-    } else {
-        m.error_rate * 0.95 + 0.05
-    };
-    let new_failures = if success {
-        0
-    } else if counts_consecutive {
-        m.consecutive_failures + 1
-    } else {
-        m.consecutive_failures
-    };
-    let _ = channels
-        .record_channel_result(
-            provider_id,
-            new_latency,
-            new_error,
-            if success { "healthy" } else { "degraded" },
-            new_failures,
-            None,
-        )
-        .await;
+    result: AttemptResult,
+) -> Option<AttemptRecorded> {
+    let recorded = channels
+        .record_attempt(provider_id, latency_ms, result)
+        .await
+        .ok()
+        .flatten();
+    // EMA 事实镜像到拓扑快照(同公式)。
+    let snap = registry::shared().cached();
+    match result {
+        AttemptResult::Success => snap.mirror_request_result(provider_id, latency_ms, true),
+        AttemptResult::UpstreamFailure { .. } => {
+            snap.mirror_request_result(provider_id, latency_ms, false)
+        }
+        AttemptResult::ClientError => snap.mirror_failure(provider_id, latency_ms, false),
+    }
+    recorded
 }
 
 /// Record a successful request: update latency/error-rate EMAs and reset the
@@ -262,17 +246,17 @@ pub async fn record_request_result(
     latency_ms: f64,
     success: bool,
 ) {
-    ema_step(
+    record_outcome(
         store.channels.as_ref(),
         provider_id,
         latency_ms,
-        success,
-        true,
+        if success {
+            AttemptResult::Success
+        } else {
+            AttemptResult::UpstreamFailure { counts: true }
+        },
     )
     .await;
-    registry::shared()
-        .cached()
-        .mirror_request_result(provider_id, latency_ms, success);
     // 熔断清零(9.5):成功即恢复(含冷却中被回退选中并成功的半开路径)。
     breaker::record_success(provider_id);
 }
@@ -303,46 +287,43 @@ pub(crate) fn counts_toward_disable(status: u16, count_consecutive: bool) -> boo
 /// `count_consecutive`:同一请求内因重试反复打到同一渠道时,后续尝试传
 /// false——latency/error_rate 照记,consecutive_failures 不重复累加,
 /// 防止失败计数被重试放大导致误禁用。
-pub async fn record_failure(
+///
+/// `reason_override`:自动禁用时替换 `disabled_reason` 的文案(凭证托管渠道
+/// 的凭证作废要写明「重新在线登录」);None 用默认文案。只替换文案,本不会
+/// 禁用的情形不会因为传了文案就被禁用。
+pub async fn record_failure_with_reason(
     store: &AppStore,
     provider_id: &str,
     latency_ms: f64,
     status: u16,
     threshold: u32,
     count_consecutive: bool,
+    reason_override: Option<&str>,
 ) {
     let upstream_failure = is_upstream_failure(status);
     let counts_as_failure = counts_toward_disable(status, count_consecutive);
-    // 客户端 4xx 按成功方向衰减 error_rate(不推高)。
-    ema_step(
-        store.channels.as_ref(),
-        provider_id,
-        latency_ms,
-        !upstream_failure,
-        counts_as_failure,
-    )
-    .await;
-    // EMA 事实镜像到拓扑快照(同公式)。
-    registry::shared()
-        .cached()
-        .mirror_failure(provider_id, latency_ms, upstream_failure);
+    // 一次库内回写:客户端 4xx 只动延迟与错误率(健康态、连败都不动);上游失败
+    // 推高错误率,计失败的再 +1 连败。回传的计数就是写后的现值,阈值判定不必
+    // 再读一次库。
+    let result = if !upstream_failure {
+        AttemptResult::ClientError
+    } else {
+        AttemptResult::UpstreamFailure {
+            counts: counts_as_failure,
+        }
+    };
+    let recorded = record_outcome(store.channels.as_ref(), provider_id, latency_ms, result).await;
     // 熔断计数(9.5):与 consecutive_failures 同口径(429/客户端 4xx 不进;
     // 同请求重试的后续尝试 count_consecutive=false 不重复累加)。
     if counts_as_failure {
         breaker::record_failure(provider_id);
     }
 
-    let reason = if status == 401 || status == 403 {
+    let default_reason = if status == 401 || status == 403 {
         Some(format!("上游返回 {} 认证失败,自动禁用", status))
     } else if counts_as_failure {
-        match store
-            .channels
-            .provider_metrics(provider_id)
-            .await
-            .ok()
-            .flatten()
-        {
-            Some(ProviderMetrics {
+        match recorded {
+            Some(AttemptRecorded {
                 consecutive_failures,
                 ..
             }) if consecutive_failures >= threshold as i32 => {
@@ -352,6 +333,11 @@ pub async fn record_failure(
         }
     } else {
         None
+    };
+    // 覆盖文案只在本会禁用时生效(保持「不该禁用的不禁用」)。
+    let reason = match reason_override.filter(|r| !r.trim().is_empty()) {
+        Some(r) => default_reason.map(|_| r.to_string()),
+        None => default_reason,
     };
 
     if let Some(reason) = reason {
@@ -409,7 +395,7 @@ pub fn spawn_record_result(
     });
 }
 
-/// record_failure 的 fire-and-forget 包装。
+/// [`record_failure_with_reason`] 的 fire-and-forget 包装(默认禁用文案)。
 pub fn spawn_record_failure(
     store: Arc<AppStore>,
     provider_id: String,
@@ -418,14 +404,39 @@ pub fn spawn_record_failure(
     threshold: u32,
     count_consecutive: bool,
 ) {
+    spawn_record_failure_with_reason(
+        store,
+        provider_id,
+        latency_ms,
+        status,
+        threshold,
+        count_consecutive,
+        None,
+    );
+}
+
+/// 同 [`spawn_record_failure`],但自动禁用时用 `reason` 覆盖默认文案
+/// (凭证托管渠道的凭证作废要写明「重新在线登录」,默认的「上游返回 401
+/// 认证失败」会让人以为是 key 填错了)。只替换文案,不禁用本不禁用的渠道。
+pub fn spawn_record_failure_with_reason(
+    store: Arc<AppStore>,
+    provider_id: String,
+    latency_ms: f64,
+    status: u16,
+    threshold: u32,
+    count_consecutive: bool,
+    reason: Option<&str>,
+) {
+    let reason = reason.map(str::to_string);
     tokio::spawn(async move {
-        record_failure(
+        record_failure_with_reason(
             &store,
             &provider_id,
             latency_ms,
             status,
             threshold,
             count_consecutive,
+            reason.as_deref(),
         )
         .await;
     });
@@ -483,6 +494,113 @@ mod tests {
             created_at: String::new(),
             updated_at: String::new(),
         }
+    }
+
+    // ---- 失败记账落库(真实 mem:// 库;行为见 record_outcome 的模块注释) ----
+
+    async fn fresh_channel(store: &crate::store::AppStore) -> Provider {
+        crate::channel::test_support::seed_provider(store, "generic", "k", "http://127.0.0.1:1", "")
+            .await
+    }
+
+    /// 客户端 4xx(400 / 404 / 422)只是延迟与错误率的更新:健康态与连败都不动。
+    /// 探测判死(unhealthy 但仍启用)的渠道不会被一条坏请求写回 healthy——此前
+    /// 「按成功方向衰减」顺带写了 health_status = healthy,判死的渠道被复活。
+    #[test]
+    fn client_4xx_does_not_resurrect_unhealthy_channel() {
+        crate::channel::test_support::run_big_stack(async {
+            let store = crate::channel::test_support::mem_store().await;
+            let p = fresh_channel(&store).await;
+            store
+                .channels
+                .record_health_ping(&p.id, "unhealthy")
+                .await
+                .unwrap();
+
+            for status in [400u16, 404, 422] {
+                record_failure_with_reason(&store, &p.id, 5.0, status, 3, true, None).await;
+                let row = store.channels.get_provider(&p.id).await.unwrap().unwrap();
+                assert_eq!(row.health_status, "unhealthy", "status={status}");
+                assert_eq!(row.consecutive_failures, 0, "status={status}");
+                assert!(row.is_active, "status={status}");
+                assert!(row.disabled_reason.is_empty(), "status={status}");
+            }
+            // 新建渠道是 unknown:坏请求不构成「健康」的证据,保持 unknown
+            let fresh = fresh_channel(&store).await;
+            record_failure_with_reason(&store, &fresh.id, 42.0, 400, 3, true, None).await;
+            let row = store
+                .channels
+                .get_provider(&fresh.id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.health_status, "unknown", "坏请求不把新渠道写成 healthy");
+            assert_eq!(row.latency_ms, 42.0, "延迟照记");
+            assert_eq!(row.consecutive_failures, 0);
+
+            // 真实成功过(healthy)的渠道吃到坏请求:仍是 healthy
+            record_request_result(&store, &fresh.id, 20.0, true).await;
+            record_failure_with_reason(&store, &fresh.id, 30.0, 404, 3, true, None).await;
+            let row = store
+                .channels
+                .get_provider(&fresh.id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.health_status, "healthy");
+            assert_eq!(row.consecutive_failures, 0);
+        });
+    }
+
+    /// 连败到阈值才禁用;429 与同请求重试的后续尝试不累加;禁用原因写明次数。
+    #[test]
+    fn consecutive_failures_disable_at_threshold_only_when_counted() {
+        crate::channel::test_support::run_big_stack(async {
+            let store = crate::channel::test_support::mem_store().await;
+            let p = fresh_channel(&store).await;
+            record_failure_with_reason(&store, &p.id, 1.0, 500, 3, true, None).await;
+            // 429 不计;重试的后续尝试(count=false)不计
+            record_failure_with_reason(&store, &p.id, 1.0, 429, 3, true, None).await;
+            record_failure_with_reason(&store, &p.id, 1.0, 500, 3, false, None).await;
+            let row = store.channels.get_provider(&p.id).await.unwrap().unwrap();
+            assert!(row.is_active, "只记了 1 次:{row:?}");
+            assert_eq!(row.consecutive_failures, 1);
+            assert_eq!(row.health_status, "degraded");
+
+            record_failure_with_reason(&store, &p.id, 1.0, 500, 3, true, None).await;
+            let row = store.channels.get_provider(&p.id).await.unwrap().unwrap();
+            assert!(row.is_active, "2 次,未到阈值:{row:?}");
+            record_failure_with_reason(&store, &p.id, 1.0, 502, 3, true, None).await;
+            let row = store.channels.get_provider(&p.id).await.unwrap().unwrap();
+            assert!(!row.is_active, "3 次到阈值:{row:?}");
+            assert_eq!(row.health_status, "unhealthy");
+            assert!(row.disabled_reason.contains("连续失败 3 次"), "{row:?}");
+        });
+    }
+
+    /// 并发失败不丢计数:阈值 6、6 个并发失败后渠道一定被禁用(读-算-写时它们
+    /// 读到同一个旧值再整行写回,常常一个都到不了阈值)。
+    #[test]
+    fn concurrent_failures_reach_threshold_and_disable() {
+        crate::channel::test_support::run_big_stack(async {
+            let store = std::sync::Arc::new(crate::channel::test_support::mem_store().await);
+            let p = fresh_channel(&store).await;
+            let mut tasks = Vec::new();
+            for _ in 0..6 {
+                let store = store.clone();
+                let id = p.id.clone();
+                tasks.push(tokio::spawn(async move {
+                    record_failure_with_reason(&store, &id, 10.0, 500, 6, true, None).await;
+                }));
+            }
+            for t in tasks {
+                t.await.unwrap();
+            }
+            let row = store.channels.get_provider(&p.id).await.unwrap().unwrap();
+            assert!(!row.is_active, "6 个并发失败后应禁用:{row:?}");
+            assert_eq!(row.health_status, "unhealthy");
+            assert!(row.disabled_reason.contains("连续失败"), "{row:?}");
+        });
     }
 
     #[test]

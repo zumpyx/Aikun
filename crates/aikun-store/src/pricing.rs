@@ -62,26 +62,85 @@ pub fn default_price_rules() -> Vec<PriceRule> {
 /// 在内存价格表里查模型价格,返回 (prompt, completion, cached)
 /// (每 1M tokens)。cached 为 None 时缓存 token 按 prompt 价计。
 /// 口径与 SQLite 侧 `billing::find_price` 一致(有逐值对照测试)。
+///
+/// 忽略大小写:每一档先按原样比,比不上再忽略大小写比一次——价格表条目
+/// 与渠道清单写法不同(管理员配 `minimax-*`,渠道清单是 `MiniMax-M3`)时
+/// 不会掉到 `*` 兜底价上。档位:精确 → 最长通配前缀 → 裸 `*` 兜底。
 pub fn find_in_rules(rules: &[PriceRule], model: &str) -> Option<(f64, f64, Option<f64>)> {
+    let price_of = |r: &PriceRule| (r.prompt_price, r.completion_price, r.cached_price);
     // 精确命中优先
     if let Some(r) = rules.iter().find(|r| r.model == model) {
-        return Some((r.prompt_price, r.completion_price, r.cached_price));
+        return Some(price_of(r));
     }
-    // 通配:取最长前缀(最具体)的 * 条目;空前缀(条目为 *)是兜底价,
-    // 匹配一切但优先级最低(长度 0)。
+    if let Some(r) = rules.iter().find(|r| eq_ignore_case(&r.model, model)) {
+        return Some(price_of(r));
+    }
+    // 通配:取最长前缀(最具体)的 * 条目。空前缀(条目为 *)是兜底价,
+    // 匹配一切但优先级最低(长度 0)——排在所有具名前缀(含忽略大小写
+    // 匹配)之后,否则它会抢先于大小写不同的具名条目。
+    for ignore_case in [false, true] {
+        if let Some((len, r)) = longest_wildcard(rules, model, ignore_case)
+            && len > 0
+        {
+            return Some(price_of(r));
+        }
+    }
+    longest_wildcard(rules, model, false).map(|(_, r)| price_of(r))
+}
+
+/// 价格条目(精确名,或末尾带 `*` 的通配)是否命中某个模型名,忽略大小写。
+/// [`find_in_rules`] 与管理面「在售价目」过滤共用这一口径。
+pub fn rule_covers_model(rule_model: &str, model: &str) -> bool {
+    match wildcard_prefix(rule_model) {
+        Some(prefix) => prefix.is_empty() || starts_with_ignore_case(model, prefix),
+        None => eq_ignore_case(rule_model, model),
+    }
+}
+
+/// 通配条目去掉末尾全部 `*` 后的前缀;非通配条目返回 None。
+fn wildcard_prefix(rule_model: &str) -> Option<&str> {
+    rule_model
+        .ends_with('*')
+        .then(|| rule_model.trim_end_matches('*'))
+}
+
+/// 最长(最具体)通配前缀命中的条目,连同前缀长度;裸 `*` 长度记 0。
+/// 同样长度的前缀原样命中优先于忽略大小写命中。
+fn longest_wildcard<'a>(
+    rules: &'a [PriceRule],
+    model: &str,
+    ignore_case: bool,
+) -> Option<(usize, &'a PriceRule)> {
     rules
         .iter()
         .filter_map(|r| {
-            let prefix = r.model.trim_end_matches('*');
-            (prefix.is_empty() || model.starts_with(prefix)).then_some((prefix.len(), r))
+            let prefix = wildcard_prefix(&r.model)?;
+            let exact_case = prefix.is_empty() || model.starts_with(prefix);
+            let hit = exact_case || (ignore_case && starts_with_ignore_case(model, prefix));
+            hit.then_some(((prefix.len(), exact_case), r))
         })
-        .max_by_key(|(len, _)| *len)
-        .map(|(_, r)| (r.prompt_price, r.completion_price, r.cached_price))
+        .max_by_key(|(key, _)| *key)
+        .map(|((len, _), r)| (len, r))
+}
+
+/// 两个名字忽略大小写是否相同。模型 id 实际都是 ASCII,`eq_ignore_ascii_case`
+/// 零分配;含非 ASCII 时退回 Unicode 小写比较。
+fn eq_ignore_case(a: &str, b: &str) -> bool {
+    a == b || a.to_lowercase() == b.to_lowercase()
+}
+
+/// `model` 是否以 `prefix` 开头(忽略大小写)。
+fn starts_with_ignore_case(model: &str, prefix: &str) -> bool {
+    match model.get(..prefix.len()) {
+        Some(head) => eq_ignore_case(head, prefix),
+        None => false,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
     fn rules() -> Vec<PriceRule> {
         [
@@ -133,6 +192,76 @@ mod tests {
             ),
             None
         );
+    }
+
+    /// 忽略大小写:价格表与渠道清单写法不同时仍按具名条目计价,不掉到
+    /// `*` 兜底;档位仍是精确 → 最长通配 → 兜底。
+    #[test]
+    fn in_memory_matching_ignores_case() {
+        let mut rs = rules();
+        rs.push(PriceRule {
+            model: "MiniMax-M3".into(),
+            prompt_price: 4.0,
+            completion_price: 16.0,
+            cached_price: None,
+        });
+        rs.push(PriceRule {
+            model: "Claude-*".into(),
+            prompt_price: 20.0,
+            completion_price: 100.0,
+            cached_price: None,
+        });
+        // 精确条目大小写不同
+        assert_eq!(find_in_rules(&rs, "minimax-m3"), Some((4.0, 16.0, None)));
+        assert_eq!(find_in_rules(&rs, "MINIMAX-M3"), Some((4.0, 16.0, None)));
+        // 通配条目大小写不同:取具名前缀,而不是裸 * 兜底 3/7
+        assert_eq!(
+            find_in_rules(&rs, "claude-opus-4"),
+            Some((15.0, 75.0, None)),
+            "原样命中的通配优先于列表后面忽略大小写才命中的通配"
+        );
+        assert_eq!(
+            find_in_rules(&rs, "Claude-opus-4"),
+            Some((20.0, 100.0, None)),
+            "忽略大小写的具名通配应优先于大小写敏感的裸 * 兜底"
+        );
+        // 最长前缀在忽略大小写时同样成立
+        assert_eq!(find_in_rules(&rs, "GPT-4O-mini"), Some((3.0, 6.0, None)));
+        // 只有兜底 * 时大小写不影响
+        assert_eq!(
+            find_in_rules(&rules(), "GPT-3.5-TURBO"),
+            Some((1.0, 2.0, Some(0.5)))
+        );
+        // 没有任何条目能命中
+        assert_eq!(
+            find_in_rules(
+                &[PriceRule {
+                    model: "gpt-4".into(),
+                    prompt_price: 1.0,
+                    completion_price: 2.0,
+                    cached_price: None,
+                }],
+                "other"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn rule_covers_model_matches_find_price_semantics() {
+        let models: HashSet<String> = ["MiniMax-M3", "gpt-4o-mini", "claude-3"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let any = |entry: &str| models.iter().any(|m| rule_covers_model(entry, m));
+        // 精确 / 通配 / 兜底,大小写不同也算命中
+        assert!(any("minimax-m3"));
+        assert!(any("MiniMax-*"));
+        assert!(any("*"));
+        assert!(any("gpt-4o-*"));
+        // 不命中
+        assert!(!any("gpt-4"));
+        assert!(!any("gemini-*"));
     }
 
     /// 默认快照的折算口径:gpt-4o 刊例价 $2.5/$10 × 7.2 = 18/72 元,

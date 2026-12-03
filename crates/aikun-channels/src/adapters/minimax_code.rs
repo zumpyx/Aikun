@@ -4,6 +4,8 @@
 //! * 国内：`https://agent.minimax.cn/mavis/api/v1/llm/v1`
 //! * 国际：`https://agent.minimax.io/mavis/api/v1/llm/v1`
 //! * 协议 Anthropic Messages，鉴权 `Authorization: Bearer`（登录后的 access token）
+//! * 凭证托管：渠道行 `api_key` 存 refresh token，access token 由网关在发送前
+//!   换、过期前续（只存 access token 的渠道过一阵就 401）
 //! * 模型以官方 catalog 为准：MiniMax-M3 / M3.1-Flash / M2.7 / M2.7-highspeed
 
 use aikun_protocol::Protocol;
@@ -26,7 +28,9 @@ pub const DEFAULT_MODELS: &[&str] = &[
     "MiniMax-M2.7-highspeed",
 ];
 
-fn is_cn(provider: &Provider) -> bool {
+/// 国内账号判定:备注带「国内」、官网或地址含 minimax.cn。账号网关 / 额度接口
+/// 的域名按它选(二进制侧 minimax_code::region_of)。
+pub fn is_cn(provider: &Provider) -> bool {
     let note = provider.note.to_lowercase();
     let website = provider.website_url.to_lowercase();
     let base = format!(
@@ -50,8 +54,13 @@ impl ChannelAdapter for MiniMaxCodeAdapter {
         true
     }
 
+    /// 行内 api_key 是 refresh token（在线登录自动写入）；access token 发送前换。
+    fn oauth_managed(&self) -> bool {
+        true
+    }
+
     fn description(&self) -> &'static str {
-        "MiniMax Code 订阅反代。API Key 填 managed-login 的 access token，\
+        "MiniMax Code 订阅反代。推荐在线登录；手填时 API Key 填 OAuth refresh token，\
          只勾选 Anthropic。国内 Base 填 https://agent.minimax.cn/mavis/api/v1/llm/v1"
     }
 
@@ -79,5 +88,27 @@ impl ChannelAdapter for MiniMaxCodeAdapter {
         {
             body["model"] = Value::String("MiniMax-M3.1-Flash".into());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 注册表:类型合法、归入反代应用;凭证托管(行内 api_key 是 refresh token,
+    /// 管理面据此禁复制、不在表单里换发),但不是「一律直连」——走渠道代理。
+    #[test]
+    fn registry_kind_is_oauth_managed() {
+        let reg = crate::registry();
+        assert!(reg.is_valid_kind(KIND));
+        assert_eq!(reg.resolve(KIND).kind(), KIND);
+        assert!(reg.proxy_kinds().contains(&KIND));
+        assert!(reg.resolve(KIND).oauth_managed(), "凭证托管渠道");
+        assert!(
+            !reg.resolve("generic").oauth_managed(),
+            "其余类型默认不托管"
+        );
+        assert!(!reg.resolve(KIND).force_direct(), "走渠道代理");
+        assert!(!DEFAULT_MODELS.is_empty());
     }
 }
