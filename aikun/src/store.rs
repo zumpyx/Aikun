@@ -89,15 +89,12 @@ pub async fn init(config: &AppConfig) -> Result<AppStore, String> {
 }
 
 impl AppStore {
-    /// 优雅关闭:flush WAL(仅快照模式下把内存中的已提交写入全部落盘,
-    /// 见 `Endpoint::sync` 文档)→ 关库。main 在 HTTP 排空后调用;
-    /// 之后任何写都会被 SDK 以 Shutdown 拒绝。
+    /// 关闭数据库连接。main 在 HTTP 排空后调用;之后任何写都会被
+    /// SDK 以 Shutdown 拒绝。远程库的落盘由服务端负责。
     pub async fn shutdown(&self) {
         match self.handle.shutdown().await {
-            Ok(()) => tracing::info!("SurrealDB 已优雅关闭(数据已落盘)"),
-            Err(e) => {
-                tracing::error!("SurrealDB 优雅关闭失败(仅快照模式下最后一段写入可能丢失): {e}")
-            }
+            Ok(()) => tracing::info!("SurrealDB 连接已关闭"),
+            Err(e) => tracing::error!("SurrealDB 关闭失败: {e}"),
         }
     }
 }

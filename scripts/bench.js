@@ -160,14 +160,23 @@ async function benchLevel(base, concurrency, total, apiKey) {
   const appBase = `http://127.0.0.1:${appPort}`;
   const mock = await startMockUpstream();
 
+  const db = process.env.AIKUN_TEST_DATABASE_URL;
+  if (!db || !/^(ws|wss|http|https):\/\//.test(db)) {
+    console.error('请设置 AIKUN_TEST_DATABASE_URL=ws://127.0.0.1:8000?user=root&pass=root');
+    console.error('压测会改用独立命名空间,不要把正在使用的生产库填在这里。');
+    process.exit(1);
+  }
+  const dbUrl = new URL(db);
+  dbUrl.searchParams.set('ns', `bench${process.pid}`);
+  dbUrl.searchParams.set('db', 'aikun');
+
   const child = spawn(AIKUN, [], {
     cwd: dir,
     env: {
       ...process.env,
       AIKUN_HOST: `127.0.0.1:${appPort}`,
       AIKUN_JWT_SECRET: 'bench-secret-bench-secret-bench-secret',
-      // 阶段 S:嵌入式 SurrealKV(临时目录);检查通道密码重置供夹具登录
-      AIKUN_SURREAL_URL: `surrealkv://${dir}/bench.surreal`,
+      AIKUN_SURREAL_URL: dbUrl.toString(),
       AIKUN_RESET_ADMIN_PASSWORD: ADMIN_PASSWORD,
       AIKUN_HEALTH_CHECK_INTERVAL: '3600',
     },

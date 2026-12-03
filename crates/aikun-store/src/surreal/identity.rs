@@ -927,10 +927,10 @@ mod tests {
                     .build()
                     .expect("test runtime");
                 rt.block_on(async {
-                    let ep = crate::surreal::Endpoint::parse("mem://").unwrap();
+                    let ep = crate::surreal::endpoint_for_tests("identity");
                     let handle = crate::surreal::SurrealHandle::connect(&ep)
                         .await
-                        .expect("connect mem://");
+                        .expect("connect");
                     handle.ensure_schema().await.expect("ensure schema");
                     f(SurrealIdentity::new(handle)).await;
                 });

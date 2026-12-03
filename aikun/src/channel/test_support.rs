@@ -50,12 +50,12 @@ static STORE_SEQ: AtomicU64 = AtomicU64::new(1_000_000);
 
 /// 进程内 mem:// 库 + schema(不播种 admin / 价格;id 每次唯一,凭证缓存按它分桶)。
 pub(crate) async fn mem_store() -> Arc<AppStore> {
+    use aikun_store::surreal::SurrealHandle;
     use aikun_store::surreal::billing_store::SurrealBilling;
     use aikun_store::surreal::channels_store::SurrealChannels;
     use aikun_store::surreal::identity::SurrealIdentity;
-    use aikun_store::surreal::{Endpoint, SurrealHandle};
 
-    let handle = SurrealHandle::connect(&Endpoint::parse("mem://").unwrap())
+    let handle = SurrealHandle::connect(&aikun_store::surreal::endpoint_for_tests("app"))
         .await
         .unwrap();
     handle.ensure_schema().await.unwrap();

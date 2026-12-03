@@ -12,7 +12,7 @@ path = "src/main.rs"
 [dependencies]
 # 连接/schema/域实现与 SurrealQL 类型(RecordId / SurrealValue)
 aikun-store = { path = "../aikun-store" }
-surrealdb = { version = "4.0.1", features = ["kv-surrealkv", "kv-mem", "protocol-http"] }
+surrealdb = { version = "4.0.1", features = ["protocol-http"] }
 
 # 旧库读取(只读连接;schema 迁移逻辑不随迁——源库必须已在最终版本)
 rusqlite = { version = "0.34", features = ["bundled"] }

@@ -1,6 +1,6 @@
 # Aikun
 
-**轻量、稳定的 AI 网关**——多渠道聚合、故障转移、双协议接入,单二进制零依赖部署。
+**轻量、稳定的 AI 网关**——多渠道聚合、故障转移、双协议接入。单二进制,数据库用远程 SurrealDB。
 
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL%20v3-blue.svg)](https://www.gnu.org/licenses/agpl-3.0)
 [![Release](https://img.shields.io/github/v/release/Zumpyx/aikun)](https://github.com/Zumpyx/aikun/releases)
@@ -22,7 +22,7 @@
 - **健康观测**:渠道健康检查(默认每 30 秒 ping 一次)+ 模型级测试矩阵(每 30 分钟自动探测,绿/红/灰小方格一目了然),也可手动单点测试或一键全测
 - **渠道适配器**:每种上游是一个渠道适配器(`ChannelAdapter`),URL、鉴权、请求/响应修补都在适配器里;兼容 OpenAI/Anthropic 的上游直接用「通用」类型,特殊上游(如 WorkBuddy、Qoder,目前为占位实现)新增一个文件即可接入,详见 [docs/refactor-plan.md](docs/refactor-plan.md)
 - **响应缓存(可选)**:非流式请求的网关侧响应缓存,默认关闭;进程内内存后端(零外部依赖),按用户隔离、命中照常计费
-- **轻量稳定**:Rust 编写,单二进制内嵌管理前端与数据库(嵌入式 SurrealDB/SurrealKV),无外部服务依赖;musl 静态编译,解压即跑
+- **轻量稳定**:Rust 编写,单二进制内嵌管理前端;数据放在远程 SurrealDB。musl 静态编译,解压即跑
 - **安全默认**:API Key 哈希存储(明文仅在创建时展示一次)、JWT 改密即失效、登录限流、CSP / CORS 白名单、渠道凭证脱敏回显
 
 ## 预设渠道
@@ -77,14 +77,13 @@ docker logs aikun   # 首次启动查看随机 admin 密码
 
 # 方式二:纯 docker
 docker run -d --name aikun --restart unless-stopped \
-  --user 1000:1000 \
   -p 3001:3000 \
   -e AIKUN_JWT_SECRET=$(openssl rand -hex 32) \
-  -v "$(pwd)"/data:/data \
+  -e 'AIKUN_DATABASE_URL=ws://host:8000?ns=aikun&db=aikun&user=...&pass=...' \
   ghcr.io/zumpyx/aikun:latest
 ```
 
-容器内配置通过 `AIKUN_*` 环境变量注入(见下方配置表),嵌入式 SurrealDB 数据目录直接落在 `./data/data/`(bind 挂载;备份=停机后整目录拷贝,详见「数据与升级」),容器默认监听 `0.0.0.0:3000`,宿主机端口改 `docker-compose.yml` 端口映射左侧即可。`--user`/compose 的 `user:` 用于让容器以宿主机用户身份写入 `./data`,uid 非 1000 时请对应修改。本地构建镜像:`docker compose build`(镜像同时内置 `aikun-migrate` 存量迁移工具)。
+容器内配置通过 `AIKUN_*` 环境变量注入(见下方配置表)。数据库是远程 SurrealDB,镜像里不再带数据目录。容器默认监听 `0.0.0.0:3000`,宿主机端口改 `docker-compose.yml` 端口映射左侧即可。本地构建镜像:`docker compose build`(镜像同时内置 `aikun-migrate` 存量迁移工具)。
 
 配置加载口径:**裸机启动自动加载工作目录的 `.env`;Docker 部署经 compose 的 `env_file: .env` 注入容器**(也可直接写在 compose 的 `environment` 里,同名项 `environment` 优先)。
 
@@ -123,8 +122,8 @@ export AIKUN_JWT_SECRET=$(openssl rand -hex 32)
 | `--jwt-secret` | `AIKUN_JWT_SECRET` | (公开默认值,**必须修改**) | JWT 签名密钥 |
 | `--encryption-key` | `AIKUN_ENCRYPTION_KEY` | (空,派生自 JWT secret) | 渠道 key 静态加密密钥 |
 | `--jwt-expires-in` | `AIKUN_JWT_EXPIRES_IN` | `604800` | JWT 有效期(秒) |
-| `--database-url` / `--surreal-url` | `AIKUN_DATABASE_URL` / `AIKUN_SURREAL_URL`(等价,后者优先) | `surrealkv://./data/data` | SurrealDB 端点:嵌入式 `surrealkv://<目录>`(进程内零网络,速度优先)/ 纯内存 `mem://`(最快,重启丢数据)/ 远程 `ws://` `wss://` `http://` `https://`(可带 `?ns=&db=&user=&pass=`) |
-| `--database-url` | `AIKUN_DATABASE_URL` | (过渡期) | 旧 SQLite 库位置:迁移工具 `aikun-migrate` 读取;且 `AIKUN_SURREAL_URL` 未显式设置时,主程序据此推导嵌入式数据目录(旧库同目录)。**显式配置 `AIKUN_SURREAL_URL` 后方可删除本变量**(见「数据与升级」) |
+| `--database-url` / `--surreal-url` | `AIKUN_DATABASE_URL` / `AIKUN_SURREAL_URL`(等价,后者优先) | (必填,不设则拒绝启动) | 只接受 `ws://` `wss://` `http://` `https://`,可带 `?ns=&db=&user=&pass=`。`user`/`pass` 先按 root 登录,认证失败再按命名空间用户、数据库用户试。`mem://` 与 `surrealkv://` 已移除 |
+| `--database-url` | `AIKUN_DATABASE_URL` | (仅迁移工具) | 值为 `sqlite://` 时只作为 `aikun-migrate` 的源库,不能当运行库 |
 | `--health-check-interval` | `AIKUN_HEALTH_CHECK_INTERVAL` | `30` | 健康检查间隔(秒) |
 | `--max-retries` | `AIKUN_MAX_RETRIES` | `3` | 单请求最大渠道尝试次数 |
 | `--auto-disable-threshold` | `AIKUN_AUTO_DISABLE_THRESHOLD` | `5` | 连续失败自动禁用阈值 |
@@ -227,19 +226,18 @@ crates/
 
 ## 性能与容量
 
-单机嵌入式存储完全够用,瓶颈在上游渠道而不在网关。SurrealDB(嵌入式 SurrealKV)后端 bench(2026-11-17,12 核 Apple M6,node v26.13.1,release 二进制,mock 上游零延迟,非流式请求,含完整计费链路):并发 50 时 **≈576 QPS**(P50 78.9ms / P99 202ms);并发 10 / 100 / 200 分别 609 / 569 / 539 QPS(完整数字见 `CHANGELOG.md` [0.6.0] 与 `docs/plan-next-steps.md` 阶段 S)——计费事务随响应落库、不异步丢账的取舍不变。历史 SQLite 基线(≈2,400 QPS @ 50 并发)出自另一台机器(10 核 i9-12900H),非同机对照,不据此判定优劣。复现方法:`cargo build --release` 后 `node scripts/bench.js`;详细测试方法与容量估算见管理端「文档」页。
+瓶颈在上游渠道而不在网关。存储是远程 SurrealDB。下面的数字是移除嵌入式引擎之前、嵌入式 SurrealKV 上的测量(2026-11-17,12 核 Apple M6,node v26.13.1,release 二进制,mock 上游零延迟,非流式请求,含完整计费链路):并发 50 时 **≈576 QPS**(P50 78.9ms / P99 202ms);并发 10 / 100 / 200 分别 609 / 569 / 539 QPS(完整数字见 `CHANGELOG.md` [0.6.0])。计费事务随响应落库、不异步丢账的取舍不变。复现方法:`cargo build --release` 后 `node scripts/bench.js`。
 
 ## 数据与升级
 
-- v0.6 起存储为 **SurrealDB**(默认嵌入式 SurrealKV,数据目录默认 `./data/data/`;容器内 `/data/data`)。schema 在启动时自动初始化(幂等);**升级前建议先备份数据目录**。
-  v0.6–0.7 旧默认位置(`./data/aikun.surreal/`、`./aikun.surreal/`)会被自动沿用(不迁移);要切换新默认(`./data/data/`)就把目录改名过来或显式设置 `AIKUN_SURREAL_URL`
-- 备份:嵌入式部署停机后整目录拷贝,或 `surreal export`(远程部署用 `surreal export` / `surreal import`)
+- 存储为远程 **SurrealDB**(`ws://` 或 `http://`,命名空间与库默认都是 `aikun`)。schema 在启动时自动初始化(幂等)。嵌入式 SurrealKV 已从二进制移除;旧的 `./data` 目录不再被网关打开。
+- 备份与迁移用服务端的 `surreal export` / `surreal import`。
 - 降级保护:库的 schema 版本(元数据表 `store_meta:schema.version`,替代旧 `PRAGMA user_version`)比二进制新时拒绝启动,防止旧代码读错新格式数据
 - **从 0.5.x(SQLite)升级**:停旧服务后执行一次迁移工具(幂等可重跑,完成后打印各表行数对照):
 
   ```bash
   AIKUN_DATABASE_URL=sqlite:///data/aikun.db \
-  AIKUN_SURREAL_URL=surrealkv:///data/aikun.surreal \
+  AIKUN_SURREAL_URL=ws://host:8000?ns=aikun&db=aikun&user=...&pass=... \
   aikun-migrate
   ```
 

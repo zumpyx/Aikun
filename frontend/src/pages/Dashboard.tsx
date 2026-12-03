@@ -70,7 +70,10 @@ function UsageBarChart({ daily }: { daily: DailyPoint[] }) {
         const h = (d.requests / max) * ih
         const x = PL + i * bw
         const y = PT + (ih - h)
-        const tip = `${d.date}\n请求 ${fmtNum(d.requests)} · Token ${fmtNum(d.tokens)}\n成功率 ${(d.success_rate ?? 0).toFixed(1)}% · 平均延迟 ${fmtNum(d.avg_latency_ms)}ms`
+        // 明细已按保留期清进日聚合时,请求数还在,成功率和延迟没有了。
+        const rate = d.success_rate == null ? '—' : `${d.success_rate.toFixed(1)}%`
+        const lat = d.avg_latency_ms == null ? '—' : `${fmtNum(d.avg_latency_ms)}ms`
+        const tip = `${d.date}\n请求 ${fmtNum(d.requests)} · Token ${fmtNum(d.tokens)}\n成功率 ${rate} · 平均延迟 ${lat}`
         return <rect key={d.date} x={(x + 1).toFixed(1)} y={y.toFixed(1)} width={Math.max(1, bw - 3).toFixed(1)} height={Math.max(0, h).toFixed(1)} rx={2.5} fill="url(#usage-bar-grad)"><title>{tip}</title></rect>
       })}
       {[0, Math.floor(daily.length / 2), daily.length - 1].map((i) => {

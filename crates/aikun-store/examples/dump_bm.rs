@@ -1,8 +1,10 @@
-//! 一次性调试工具:打开嵌入式库,解密打印指定渠道的 zcode 业务 token。
-//! 用法:AIKUN_DATABASE_URL=surrealkv://./data cargo run -p aikun-store --example dump_bm -- <provider_id>
-//! (服务须停——嵌入式 SurrealKV 目录独占锁)
+//! 一次性调试工具:连上已配置的库,解密打印指定渠道的 zcode 业务 token。
+//! 用法:AIKUN_DATABASE_URL=ws://host:8000?ns=aikun&db=aikun&user=...&pass=... \
+//!   cargo run -p aikun-store --example dump_bm -- <provider_id>
 fn main() {
-    let url = std::env::var("AIKUN_DATABASE_URL").unwrap_or_else(|_| "surrealkv://./data".into());
+    let url = std::env::var("AIKUN_DATABASE_URL")
+        .or_else(|_| std::env::var("AIKUN_SURREAL_URL"))
+        .expect("设置 AIKUN_DATABASE_URL 或 AIKUN_SURREAL_URL");
     let pid = std::env::args().nth(1).expect("provider id 参数");
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()

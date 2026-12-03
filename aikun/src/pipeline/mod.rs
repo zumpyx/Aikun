@@ -421,7 +421,7 @@ pub(crate) fn apply_model_mapping(provider: &crate::models::Provider, upstream_b
     let models: Vec<String> = serde_json::from_str(&provider.models).unwrap_or_default();
     let mut resolved = models
         .iter()
-        .find(|m| same_model_name(m, &current))
+        .find(|m| aikun_store::pricing::model_names_equal(m, &current))
         .cloned()
         .unwrap_or(current);
     let mapping: std::collections::HashMap<String, String> =
@@ -435,7 +435,7 @@ pub(crate) fn apply_model_mapping(provider: &crate::models::Provider, upstream_b
             .or_else(|| {
                 mapping
                     .iter()
-                    .find(|(k, _)| same_model_name(k, &resolved))
+                    .find(|(k, _)| aikun_store::pricing::model_names_equal(k, &resolved))
                     .map(|(_, v)| v)
             })
             .or_else(|| longest_prefix_key(&mapping, &resolved, false))
@@ -450,11 +450,6 @@ pub(crate) fn apply_model_mapping(provider: &crate::models::Provider, upstream_b
     }
 }
 
-/// 模型名忽略大小写相等(非 ASCII 也成立)。
-fn same_model_name(a: &str, b: &str) -> bool {
-    a.to_lowercase() == b.to_lowercase()
-}
-
 /// 映射表里作为 `current` 前缀的最长非空 key 对应的映射值(无则 None);
 /// `ignore_case` 为真时按小写等价比较前缀。长度相同的 key 再按字典序
 /// 取大,不随 HashMap 迭代顺序漂移。
@@ -463,13 +458,15 @@ fn longest_prefix_key<'a>(
     current: &str,
     ignore_case: bool,
 ) -> Option<&'a String> {
-    let lower = ignore_case.then(|| current.to_lowercase());
     mapping
         .iter()
         .filter(|(k, _)| !k.is_empty())
-        .filter(|(k, _)| match &lower {
-            Some(l) => l.starts_with(&k.to_lowercase()),
-            None => current.starts_with(k.as_str()),
+        .filter(|(k, _)| {
+            if ignore_case {
+                aikun_store::pricing::model_name_starts_with(current, k)
+            } else {
+                current.starts_with(k.as_str())
+            }
         })
         .max_by(|(ka, _), (kb, _)| (ka.len(), ka.as_str()).cmp(&(kb.len(), kb.as_str())))
         .map(|(_, v)| v)

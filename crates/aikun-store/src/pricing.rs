@@ -72,7 +72,7 @@ pub fn find_in_rules(rules: &[PriceRule], model: &str) -> Option<(f64, f64, Opti
     if let Some(r) = rules.iter().find(|r| r.model == model) {
         return Some(price_of(r));
     }
-    if let Some(r) = rules.iter().find(|r| eq_ignore_case(&r.model, model)) {
+    if let Some(r) = rules.iter().find(|r| model_names_equal(&r.model, model)) {
         return Some(price_of(r));
     }
     // 通配:取最长前缀(最具体)的 * 条目。空前缀(条目为 *)是兜底价,
@@ -92,8 +92,8 @@ pub fn find_in_rules(rules: &[PriceRule], model: &str) -> Option<(f64, f64, Opti
 /// [`find_in_rules`] 与管理面「在售价目」过滤共用这一口径。
 pub fn rule_covers_model(rule_model: &str, model: &str) -> bool {
     match wildcard_prefix(rule_model) {
-        Some(prefix) => prefix.is_empty() || starts_with_ignore_case(model, prefix),
-        None => eq_ignore_case(rule_model, model),
+        Some(prefix) => prefix.is_empty() || model_name_starts_with(model, prefix),
+        None => model_names_equal(rule_model, model),
     }
 }
 
@@ -116,25 +116,44 @@ fn longest_wildcard<'a>(
         .filter_map(|r| {
             let prefix = wildcard_prefix(&r.model)?;
             let exact_case = prefix.is_empty() || model.starts_with(prefix);
-            let hit = exact_case || (ignore_case && starts_with_ignore_case(model, prefix));
+            let hit = exact_case || (ignore_case && model_name_starts_with(model, prefix));
             hit.then_some(((prefix.len(), exact_case), r))
         })
         .max_by_key(|(key, _)| *key)
         .map(|((len, _), r)| (len, r))
 }
 
-/// 两个名字忽略大小写是否相同。模型 id 实际都是 ASCII,`eq_ignore_ascii_case`
-/// 零分配;含非 ASCII 时退回 Unicode 小写比较。
-fn eq_ignore_case(a: &str, b: &str) -> bool {
-    a == b || a.to_lowercase() == b.to_lowercase()
+/// 两个模型名忽略大小写是否相同。
+///
+/// 模型 id 实际都是 ASCII:相等或 `eq_ignore_ascii_case` 零分配即可定论。
+/// 只有含非 ASCII 时才做 Unicode 小写比较(İ 这类字符的折叠长度会变)。
+pub fn model_names_equal(a: &str, b: &str) -> bool {
+    if a == b || a.eq_ignore_ascii_case(b) {
+        return true;
+    }
+    if a.is_ascii() && b.is_ascii() {
+        return false;
+    }
+    a.to_lowercase() == b.to_lowercase()
 }
 
-/// `model` 是否以 `prefix` 开头(忽略大小写)。
-fn starts_with_ignore_case(model: &str, prefix: &str) -> bool {
-    match model.get(..prefix.len()) {
-        Some(head) => eq_ignore_case(head, prefix),
-        None => false,
+/// `model` 是否以 `prefix` 开头(忽略大小写)。空前缀匹配一切。
+pub fn model_name_starts_with(model: &str, prefix: &str) -> bool {
+    if prefix.is_empty() {
+        return true;
     }
+    if model.is_ascii() && prefix.is_ascii() {
+        return model.len() >= prefix.len()
+            && model.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes());
+    }
+    let mut rest = model.chars().flat_map(char::to_lowercase);
+    for p in prefix.chars().flat_map(char::to_lowercase) {
+        match rest.next() {
+            Some(m) if m == p => {}
+            _ => return false,
+        }
+    }
+    true
 }
 
 #[cfg(test)]
@@ -245,6 +264,19 @@ mod tests {
             ),
             None
         );
+    }
+
+    /// ASCII 走零分配比较;非 ASCII 按 Unicode 折叠,不按字节长度切片
+    /// (İ 折成两个码位,按字节切会落在字符中间)。
+    #[test]
+    fn model_name_compare_ascii_and_unicode() {
+        assert!(model_names_equal("MiniMax-M3", "minimax-m3"));
+        assert!(!model_names_equal("gpt-4", "gpt-4o"));
+        assert!(model_names_equal("İ", "i\u{0307}"));
+        assert!(model_name_starts_with("MiniMax-M3", "minimax-"));
+        assert!(model_name_starts_with("anything", ""));
+        assert!(model_name_starts_with("İstanbul", "i"));
+        assert!(!model_name_starts_with("gpt-4", "gpt-4o"));
     }
 
     #[test]

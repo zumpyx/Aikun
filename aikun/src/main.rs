@@ -53,11 +53,8 @@ pub struct AppState {
 }
 
 fn main() {
-    // 阶段 S 栈配置(集成批必办,docs/surreal-migration.md §一):嵌入式
-    // SurrealKV 的查询执行在调用任务栈上内联递归,默认 2MiB tokio 线程
-    // 栈执行 SCHEMA_SURQL 级别的多语句查询即溢出(store 单测实测复现),
-    // 官方 engine::local 文档建议 ~10MiB——显式建运行时替换 #[tokio::main]
-    // 宏默认值。
+    // 显式建运行时,替换 #[tokio::main] 的默认栈。远程查询不在本地引擎上
+    // 递归,栈保持 10MiB 以免 schema 初始化在边界情况下不够。
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_stack_size(10 * 1024 * 1024)
@@ -97,7 +94,7 @@ async fn async_main() {
         );
     }
 
-    // SurrealDB 装配:连接(嵌入式 SurrealKV / 远程 URL)→ schema 初始化
+    // SurrealDB 装配:连接远程库(ws/http)→ schema 初始化
     // (幂等)→ 默认价格/admin 播种 → 计数器重建。任一步失败拒绝启动。
     let store = Arc::new(
         store::init(&config)
@@ -414,13 +411,11 @@ async fn async_main() {
     .await
     .expect("Server failed");
 
-    // HTTP 排空后显式关库:flush WAL → close。仅快照模式(sync=<间隔>,
-    // 默认配置)下这是"正常重启零丢失"的保证——已提交但还在内存/WAL
-    // 缓冲的写入在此全部落盘;不调用则依赖 Drop 时机,进程退出路径上
-    // 不可靠。上游关库自带超时语义,这里再兜 15s 防拖死退出。
+    // HTTP 排空后关闭数据库连接。不调用则依赖 Drop,进程退出路径上
+    // 不可靠。再兜 15s,避免关连接拖死退出。
     match tokio::time::timeout(std::time::Duration::from_secs(15), store.shutdown()).await {
         Ok(()) => {}
-        Err(_) => tracing::error!("SurrealDB 优雅关闭超时(15s),仅快照模式下最后一段写入可能丢失"),
+        Err(_) => tracing::error!("SurrealDB 关闭超时(15s)"),
     }
 }
 
@@ -2356,7 +2351,17 @@ impl stats_port::StatsStore for SurrealStatsStore {
             today: s.today,
             week: s.week,
             month: s.month,
-            daily: s.daily,
+            daily: s
+                .daily
+                .into_iter()
+                .map(|d| stats_port::UsageDay {
+                    date: d.date,
+                    requests: d.requests,
+                    tokens: d.tokens,
+                    avg_latency_ms: d.avg_latency_ms,
+                    success_rate_pct: d.success_rate_pct,
+                })
+                .collect(),
             top_models: s.top_models,
         })
     }

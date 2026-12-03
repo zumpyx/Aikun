@@ -8,7 +8,7 @@
 //!
 //! ```text
 //! AIKUN_DATABASE_URL=sqlite:///path/aikun.db \
-//! AIKUN_SURREAL_URL=surrealkv://./data/aikun.surreal \
+//! AIKUN_SURREAL_URL=ws://host:8000?ns=aikun&db=aikun&user=...&pass=... \
 //! aikun-migrate
 //! ```
 //!
@@ -90,7 +90,7 @@ fn parse_args() -> Result<(String, String), String> {
             "--help" | "-h" => {
                 eprintln!("aikun-migrate [--sqlite <url>] [--surreal <url>]");
                 eprintln!(
-                    "env:AIKUN_DATABASE_URL(源,仅 sqlite:// 值)/ AIKUN_SURREAL_URL(目标)> CLI > 默认"
+                    "env:AIKUN_DATABASE_URL(源,仅 sqlite:// 值)/ AIKUN_SURREAL_URL(目标,必填)> CLI"
                 );
                 std::process::exit(0);
             }
@@ -107,7 +107,14 @@ fn parse_args() -> Result<(String, String), String> {
     let surreal = std::env::var("AIKUN_SURREAL_URL")
         .ok()
         .or(surreal)
-        .unwrap_or_else(|| "surrealkv://./data/aikun.surreal".to_string());
+        .or_else(|| {
+            std::env::var("AIKUN_DATABASE_URL")
+                .ok()
+                .filter(|v| !v.starts_with("sqlite://"))
+        })
+        .ok_or_else(|| {
+            "未配置迁移目标。设置 AIKUN_SURREAL_URL 或 --surreal 为远程 SurrealDB(ws:// 或 http://)。嵌入式数据库已移除。".to_string()
+        })?;
     Ok((sqlite, surreal))
 }
 

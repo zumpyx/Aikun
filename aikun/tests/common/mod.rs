@@ -1,8 +1,7 @@
 //! E2E 测试基建:axum mock 上游 + 拉起真实 aikun 二进制 + 管理面 API 检查通道。
 //! 不改生产代码结构:测试通过 CARGO_BIN_EXE 启动完整应用。
 //!
-//! 阶段 S 检查通道(docs/surreal-migration.md §七):嵌入式 SurrealKV 数据
-//! 文件被服务进程独占,测试进程不能直连 seed/断言——全部改经管理面 API:
+//! 检查通道:每个被测进程用自己的 mem://,测试进程不直连库——全部改经管理面 API:
 //! spawn 时注入已知 admin 密码(AIKUN_RESET_ADMIN_PASSWORD,启动即重置)
 //! → 登录 /api/auth/login 拿 JWT → seed(建用户/渠道/价格)与断言(日志/
 //! 余额/渠道状态)全走管理面端点。库内形态检查(密文落库、哈希存储、微元
@@ -229,17 +228,24 @@ pub struct TestApp {
     admin_token: tokio::sync::Mutex<Option<String>>,
 }
 
+/// 把测试基址换成这个进程独占的命名空间,交给被测二进制。
+fn e2e_database_url(port: u16) -> String {
+    let ep = aikun_store::surreal::endpoint_for_tests(&format!("e2e{port}"));
+    let mut url = format!("{}?ns={}&db={}", ep.address, ep.ns, ep.db);
+    if let Some((user, pass)) = ep.auth {
+        url.push_str(&format!("&user={user}&pass={pass}"));
+    }
+    url
+}
+
 fn spawn_child(dir: &std::path::Path, port: u16, extra_env: &[(String, String)]) -> Child {
     Command::new(env!("CARGO_BIN_EXE_aikun"))
         .envs(extra_env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
         .current_dir(dir)
         .env("AIKUN_HOST", format!("127.0.0.1:{}", port))
         .env("AIKUN_JWT_SECRET", "e2e-test-secret-not-for-production")
-        // 阶段 S:被测二进制读嵌入式 SurrealKV(临时目录,随 TempDir 清理)
-        .env(
-            "AIKUN_SURREAL_URL",
-            format!("surrealkv://{}/test.surreal", dir.display()),
-        )
+        // 每个被测进程一个独立命名空间。基址来自 AIKUN_TEST_DATABASE_URL。
+        .env("AIKUN_SURREAL_URL", e2e_database_url(port))
         // 检查通道:已知密码重置 admin,登录 /api/auth/login 拿 JWT
         .env("AIKUN_RESET_ADMIN_PASSWORD", E2E_ADMIN_PASSWORD)
         .env("AIKUN_HEALTH_CHECK_INTERVAL", "3600")
@@ -323,7 +329,7 @@ impl Default for ProviderSeed<'_> {
 
 impl TestApp {
     /// 拉起真实 aikun 二进制:独立临时目录作为 cwd(避免读到仓库的
-    /// .env)与嵌入式 SurrealKV 数据目录、随机端口、超长健康检查间隔
+    /// .env)、进程内 mem://、随机端口、超长健康检查间隔
     /// (不干扰断言);就绪后经管理面 API 清空默认价格保证用例隔离。
     pub async fn spawn() -> Self {
         Self::spawn_with_env(&[]).await

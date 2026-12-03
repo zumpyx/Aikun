@@ -39,6 +39,16 @@ use crate::problem;
 
 // ---------- 过渡期存储端口(装配层实现;SQL 语义写在方法文档里) ----------
 
+/// 用量聚合的一日(近 30 天窗口内有数据的日期)。延迟与成功率只在该日
+/// 仍有请求明细时为 Some(百分数 0..=100);只剩清理后的日聚合时为 None。
+pub struct UsageDay {
+    pub date: String,
+    pub requests: i64,
+    pub tokens: i64,
+    pub avg_latency_ms: Option<f64>,
+    pub success_rate_pct: Option<f64>,
+}
+
 /// 用量聚合原始行(近 30 天窗口)。daily 未补零——缺日补零是表现层
 /// 语义,与查询无关。
 pub struct UsageSnapshot {
@@ -46,9 +56,8 @@ pub struct UsageSnapshot {
     pub today: (i64, i64),
     pub week: (i64, i64),
     pub month: (i64, i64),
-    /// (date "YYYY-MM-DD", requests, tokens, avg_latency_ms, success_rate_pct)
-    /// 按日期升序;success_rate_pct 为 0..=100 百分数(SQL 聚合原文)。
-    pub daily: Vec<(String, i64, i64, f64, f64)>,
+    /// 按日期升序。
+    pub daily: Vec<UsageDay>,
     /// (model, requests, tokens) 按请求数降序 LIMIT 8
     pub top_models: Vec<(String, i64, i64)>,
 }
@@ -112,21 +121,35 @@ impl AdminStatsService {
         // 缺日补零:窗口固定近 30 天(UTC 日期),与旧实现一致。
         let today = chrono::Utc::now().date_naive();
         let fmt = |d: chrono::NaiveDate| d.format("%Y-%m-%d").to_string();
-        let daily_map: std::collections::HashMap<String, (i64, i64, f64, f64)> = snap
-            .daily
-            .iter()
-            .map(|(d, r, t, lat, sr)| (d.clone(), (*r, *t, *lat, *sr)))
-            .collect();
+        let daily_map: std::collections::HashMap<String, &UsageDay> =
+            snap.daily.iter().map(|d| (d.date.clone(), d)).collect();
         let daily = (0..30)
             .map(|i| {
                 let d = fmt(today - chrono::Duration::days(29 - i));
-                let (r, t, lat, sr) = daily_map.get(&d).copied().unwrap_or((0, 0, 0.0, 0.0));
+                let (r, t, lat, sr) = daily_map.get(&d).map_or((0, 0, None, None), |day| {
+                    (
+                        day.requests,
+                        day.tokens,
+                        day.avg_latency_ms,
+                        day.success_rate_pct,
+                    )
+                });
+                // 没有调用的日期仍给出 0,和补零前的响应形状一致。有调用但
+                // 明细已清理时,延迟与成功率留空(聚合表里没有这两列)。
                 UsageStatsDailyItem {
-                    avg_latency_ms: Some(lat.round() as i64),
+                    avg_latency_ms: match lat {
+                        Some(v) => Some(v.round() as i64),
+                        None if r == 0 => Some(0),
+                        None => None,
+                    },
                     date: chrono::NaiveDate::parse_from_str(&d, "%Y-%m-%d").ok(),
                     requests: Some(r),
                     // 两位小数百分数(与 logs/stats 同口径)
-                    success_rate: Some((sr * 100.0).round() / 100.0),
+                    success_rate: match sr {
+                        Some(v) => Some((v * 100.0).round() / 100.0),
+                        None if r == 0 => Some(0.0),
+                        None => None,
+                    },
                     tokens: Some(t),
                 }
             })

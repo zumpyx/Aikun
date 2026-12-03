@@ -307,8 +307,11 @@ pub trait BillingStore: Send + Sync {
     ) -> Result<WalletSeries, StoreError>;
 
     /// 仪表盘用量聚合(admin usage-stats):近 30 天窗口的
-    /// today/week/month 三组计数 + 日序列 + top 模型(日期口径 =
-    /// `time::format(created_at, "%Y-%m-%d")`,与旧 substr 一致)。
+    /// today/week/month 三组计数 + 日序列 + top 模型。
+    ///
+    /// 请求数与 token 是 `request_log` 明细与 `usage_daily` 聚合按日相加
+    /// (清理先聚合再删,两表不重叠)。延迟与成功率只来自尚未清理的明细;
+    /// 某日只剩聚合时这两项为 None。top 模型仍只统计明细。
     async fn usage_snapshot(&self) -> Result<UsageSnapshotRaw, StoreError>;
 
     /// 今日请求数(admin global-stats 的第四项)。
@@ -374,14 +377,25 @@ pub struct WalletSeries {
     pub top_models: Vec<(String, i64, i64)>,
 }
 
+/// 仪表盘一日用量。延迟与成功率只在该日仍有请求明细时为 Some;
+/// 只剩 `usage_daily` 聚合时为 None(聚合表不记这两项)。
+#[derive(Debug, Clone)]
+pub struct UsageDayRaw {
+    pub date: String,
+    pub requests: i64,
+    pub tokens: i64,
+    pub avg_latency_ms: Option<f64>,
+    pub success_rate_pct: Option<f64>,
+}
+
 /// 仪表盘用量聚合原文(近 30 天窗口)。
 #[derive(Debug, Clone, Default)]
 pub struct UsageSnapshotRaw {
     pub today: (i64, i64),
     pub week: (i64, i64),
     pub month: (i64, i64),
-    /// (date, requests, tokens, avg_latency_ms, success_rate_pct) 升序。
-    pub daily: Vec<(String, i64, i64, f64, f64)>,
+    /// 按日期升序。
+    pub daily: Vec<UsageDayRaw>,
     /// (model, requests, tokens) 按请求数降序 LIMIT 8。
     pub top_models: Vec<(String, i64, i64)>,
 }
@@ -1657,40 +1671,82 @@ impl BillingStore for SurrealBilling {
                  \nSELECT model, count() AS c, math::sum(total_tokens) AS t \
                   FROM request_log \
                   WHERE time::format(created_at, \"%Y-%m-%d\") >= $since \
-                  GROUP BY model ORDER BY c DESC LIMIT 8;",
+                  GROUP BY model ORDER BY c DESC LIMIT 8;\
+                 \nSELECT date AS d, math::sum(requests) AS r, math::sum(tokens) AS t \
+                  FROM usage_daily WHERE date >= $since GROUP BY d;",
                 &binds(vec![("since", month_start.into_value())]),
             )
             .await?;
         let daily_rows: Vec<serde_json::Value> = res.take(0).map_err(failed)?;
         let model_rows: Vec<serde_json::Value> = res.take(1).map_err(failed)?;
+        let agg_rows: Vec<serde_json::Value> = res.take(2).map_err(failed)?;
 
-        let mut daily: Vec<(String, i64, i64, f64, f64)> = Vec::with_capacity(daily_rows.len());
-        let (mut today_acc, mut week_acc, mut month_acc) =
-            ((0i64, 0i64), (0i64, 0i64), (0i64, 0i64));
+        // 明细先行(带延迟 / 成功率);聚合只累加请求数与 token。同一日两表
+        // 不重叠:purge 把将删的明细加进 usage_daily 后才删明细。
+        struct DayAcc {
+            requests: i64,
+            tokens: i64,
+            avg_latency_ms: Option<f64>,
+            success_rate_pct: Option<f64>,
+        }
+        let mut by_day: std::collections::BTreeMap<String, DayAcc> =
+            std::collections::BTreeMap::new();
         for r in &daily_rows {
             let d = j_str(r, "d");
-            let (req, tok) = (j_i64(r, "r"), j_i64(r, "t"));
-            month_acc.0 += req;
-            month_acc.1 += tok;
-            if d >= week_start {
-                week_acc.0 += req;
-                week_acc.1 += tok;
+            if d.is_empty() {
+                continue;
             }
-            if d == today_s {
-                today_acc.0 += req;
-                today_acc.1 += tok;
-            }
-            daily.push((
+            let requests = j_i64(r, "r");
+            by_day.insert(
                 d,
-                req,
-                tok,
-                j_f64(r, "lat"),
-                if req > 0 {
-                    j_i64(r, "s") as f64 * 100.0 / req as f64
-                } else {
-                    0.0
+                DayAcc {
+                    requests,
+                    tokens: j_i64(r, "t"),
+                    avg_latency_ms: Some(j_f64(r, "lat")),
+                    success_rate_pct: Some(if requests > 0 {
+                        j_i64(r, "s") as f64 * 100.0 / requests as f64
+                    } else {
+                        0.0
+                    }),
                 },
-            ));
+            );
+        }
+        for r in &agg_rows {
+            let d = j_str(r, "d");
+            if d.is_empty() {
+                continue;
+            }
+            let e = by_day.entry(d).or_insert(DayAcc {
+                requests: 0,
+                tokens: 0,
+                avg_latency_ms: None,
+                success_rate_pct: None,
+            });
+            e.requests += j_i64(r, "r");
+            e.tokens += j_i64(r, "t");
+        }
+
+        let mut daily = Vec::with_capacity(by_day.len());
+        let (mut today_acc, mut week_acc, mut month_acc) =
+            ((0i64, 0i64), (0i64, 0i64), (0i64, 0i64));
+        for (date, day) in by_day {
+            month_acc.0 += day.requests;
+            month_acc.1 += day.tokens;
+            if date >= week_start {
+                week_acc.0 += day.requests;
+                week_acc.1 += day.tokens;
+            }
+            if date == today_s {
+                today_acc.0 += day.requests;
+                today_acc.1 += day.tokens;
+            }
+            daily.push(UsageDayRaw {
+                date,
+                requests: day.requests,
+                tokens: day.tokens,
+                avg_latency_ms: day.avg_latency_ms,
+                success_rate_pct: day.success_rate_pct,
+            });
         }
         Ok(UsageSnapshotRaw {
             today: today_acc,
@@ -1955,11 +2011,10 @@ mod tests {
 
     /// 每个测试独享 ns/db,避免 mem:// 实例共享导致的数据串扰。
     async fn store(db: &str) -> SurrealBilling {
-        let ep = crate::surreal::Endpoint::parse(&format!("mem://?ns=test&db={db}"))
-            .expect("mem endpoint");
+        let ep = crate::surreal::endpoint_for_tests(db);
         let handle = crate::surreal::SurrealHandle::connect(&ep)
             .await
-            .expect("connect mem://");
+            .expect("connect");
         handle.ensure_schema().await.expect("ensure schema");
         SurrealBilling::new(handle)
     }
@@ -2885,19 +2940,71 @@ mod tests {
             assert_eq!(snap.week, (3, 450));
             assert_eq!(snap.month, (3, 450));
             assert_eq!(snap.daily.len(), 1);
-            assert_eq!(snap.daily[0].1, 3);
-            assert!((snap.daily[0].4 - 200.0 / 3.0).abs() < 1e-9);
+            assert_eq!(snap.daily[0].requests, 3);
+            assert!((snap.daily[0].success_rate_pct.unwrap() - 200.0 / 3.0).abs() < 1e-9);
             assert_eq!(snap.top_models.len(), 2);
             assert_eq!(BillingStore::requests_today(&s).await.unwrap(), 3);
 
-            // wallet_series:今日窗口含明细;top_models 按费用降序
+            // 清理后的日聚合要加回仪表盘,且不把成功率写成 0。10 天前只在
+            // usage_daily 里(超出近 7 天,仍在近 30 天)。
+            let ago = (chrono::Utc::now().date_naive() - chrono::Duration::days(10))
+                .format("%Y-%m-%d")
+                .to_string();
             let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+            let user = rid("user", "u1");
+            s.run(
+                "INSERT INTO usage_daily (id, user, date, requests, tokens, cost) \
+                 VALUES ($g, $u, $d, 4, 40, 8);",
+                &binds(vec![
+                    (
+                        "g",
+                        array_rid("usage_daily", user.clone(), &ago).into_value(),
+                    ),
+                    ("u", user.clone().into_value()),
+                    ("d", ago.clone().into_value()),
+                ]),
+            )
+            .await
+            .unwrap();
+            let snap = s.usage_snapshot().await.unwrap();
+            assert_eq!(snap.today, (3, 450), "10 天前不进今日");
+            assert_eq!(snap.week, (3, 450), "10 天前不进近 7 天");
+            assert_eq!(snap.month, (7, 490), "近 30 天含已清理的那一天");
+            let old = snap.daily.iter().find(|d| d.date == ago).unwrap();
+            assert_eq!((old.requests, old.tokens), (4, 40));
+            assert!(
+                old.avg_latency_ms.is_none() && old.success_rate_pct.is_none(),
+                "没有明细就不编造成功率"
+            );
+
+            // wallet_series:今日窗口含明细;top_models 按费用降序
             let w = s.wallet_series("u1", &today).await.unwrap();
             assert_eq!(w.daily.len(), 1);
             assert_eq!(w.daily[0], (today.clone(), 30, 450, 3));
             assert_eq!(w.top_models.len(), 2);
             // 费用降序:other(20)> gpt-test(10)
             assert_eq!(w.top_models[0].0, "other");
+
+            // 同一天明细与聚合相加,成功率仍取明细(不因叠了聚合变成 None)。
+            s.run(
+                "INSERT INTO usage_daily (id, user, date, requests, tokens, cost) \
+                 VALUES ($g, $u, $d, 2, 20, 4);",
+                &binds(vec![
+                    ("g", array_rid("usage_daily", user, &today).into_value()),
+                    ("u", rid("user", "u1").into_value()),
+                    ("d", today.clone().into_value()),
+                ]),
+            )
+            .await
+            .unwrap();
+            let snap = s.usage_snapshot().await.unwrap();
+            assert_eq!(snap.today, (5, 470), "今日明细 3/450 + 聚合 2/20");
+            let today_row = snap.daily.iter().find(|d| d.date == today).unwrap();
+            assert_eq!(today_row.requests, 5);
+            assert!(
+                today_row.success_rate_pct.is_some(),
+                "当天仍有明细,成功率保留"
+            );
 
             // 价格记录 CRUD:插入 → 列表 → 按 id 更新 → 删除
             let rec = s

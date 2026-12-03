@@ -31,8 +31,8 @@ RUN case "$TARGETPLATFORM" in \
     cp "target/$T/release/aikun-migrate" /out/aikun-migrate
 
 # ---- 运行阶段 --------------------------------------------------------------
-# 二进制全静态(嵌入式 SurrealKV + rustls webpki-roots 证书),不依赖任何
-# 系统库;alpine 仅提供 shell 便于 exec 排查。
+# 二进制全静态(rustls webpki-roots 证书),不依赖任何系统库;
+# alpine 仅提供 shell 便于 exec 排查。数据库是远程 SurrealDB。
 FROM alpine:3.21
 RUN adduser -D -u 10001 aikun \
     && mkdir -p /data \
@@ -43,15 +43,11 @@ COPY --from=builder --chown=aikun:aikun /out/aikun /usr/local/bin/aikun
 COPY --from=builder --chown=aikun:aikun /out/aikun-migrate /usr/local/bin/aikun-migrate
 
 USER aikun
-# 工作目录设为 /data:即使外部传入相对路径的 AIKUN_SURREAL_URL,
-# 数据目录也会落在可写的 /data 卷中,而不是容器根目录(无写权限)。
 WORKDIR /data
-# 容器内必须监听 0.0.0.0 才能接受宿主机转发;嵌入式 SurrealKV 数据目录
-# 落在 /data 卷中持久化(阶段 S 默认切换,docs/surreal-migration.md §二)。
-ENV AIKUN_HOST=0.0.0.0:3000 \
-    AIKUN_SURREAL_URL=surrealkv:///data/data
+# 容器内必须监听 0.0.0.0 才能接受宿主机转发。数据库地址由部署时注入
+# (AIKUN_DATABASE_URL / AIKUN_SURREAL_URL),镜像内不带嵌入式库。
+ENV AIKUN_HOST=0.0.0.0:3000
 EXPOSE 3000
-VOLUME ["/data"]
 
 # 纯 docker run 场景也有健康检查(compose 里另有定义,以此为准其一即可);
 # busybox wget 是 alpine 自带,无需额外安装。

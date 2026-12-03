@@ -2099,7 +2099,7 @@ mod tests {
 
     /// mem:// 实例 + schema(FLEXIBLE 已落 SCHEMA_SURQL,无需夹具补丁)。
     async fn fixture() -> SurrealChannels {
-        let ep = crate::surreal::Endpoint::parse("mem://").unwrap();
+        let ep = crate::surreal::endpoint_for_tests("channels");
         let handle = crate::surreal::SurrealHandle::connect(&ep).await.unwrap();
         handle.ensure_schema().await.unwrap();
         SurrealChannels::new(handle, crate::crypto::KeyCipher::from_secret("test-secret"))
@@ -2909,7 +2909,7 @@ mod tests {
                 crate::surreal::SCHEMA_SURQL,
                 "旧 schema 必须真的去掉该列"
             );
-            let ep = crate::surreal::Endpoint::parse("mem://").unwrap();
+            let ep = crate::surreal::endpoint_for_tests("balanceurl");
             let handle = crate::surreal::SurrealHandle::connect(&ep).await.unwrap();
             let store =
                 SurrealChannels::new(handle, crate::crypto::KeyCipher::from_secret("test-secret"));

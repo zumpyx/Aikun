@@ -2,6 +2,7 @@
 /data
 /target
 .env
+.secret
 *.db
 *.db-shm
 *.db-wal

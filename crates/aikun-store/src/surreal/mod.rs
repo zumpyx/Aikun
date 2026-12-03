@@ -7,21 +7,18 @@
 //! ## 职责边界
 //!
 //! * [`Endpoint`]:`AIKUN_SURREAL_URL` / `--surreal-url` 的解析结果
-//!   (嵌入式 SurrealKV 目录、内存库、远程 ws/wss/http/https)。
-//! * [`SurrealHandle`]:Any 引擎连接(地址字符串在运行期决定引擎,
-//!   surrealdb 4.0.1 `engine/any/mod.rs` 的 `IntoEndpoint` 实证:
-//!   `surrealkv://<dir>` → 嵌入式 SurrealKV,`ws*`/`http*` → 远程),
+//!   (只接受远程 `ws` / `wss` / `http` / `https`)。
+//! * [`SurrealHandle`]:Any 引擎连接(地址字符串在运行期决定引擎:
+//!   `ws*` / `http*` → 远程),
 //!   命名空间/库约定(默认 `aikun`/`aikun`,URL 参数 `?ns=&db=` 覆盖),
-//!   远程 root 登录(`?user=&pass=`)。
+//!   远程登录(`?user=&pass=`:root,不行再按命名空间、数据库用户试)。
 //! * [`SCHEMA_SURQL`] + [`ensure_schema`]:schemafull 表集与版本闸门
 //!   (替代 SQLite `PRAGMA user_version`,降级运行拒绝启动)。
 //!
 //! ## 选型钉版(证据链见设计文档 §一)
 //!
-//! `surrealdb = "4.0.1"`(crates.io 2026-11 实查最新稳定线,2026-11-09
-//! 发布),features = 默认面(protocol-ws + rustls)+ `kv-surrealkv` +
-//! `protocol-http`。4.0 起嵌入式在盘引擎为 SurrealKV(`kv-rocksdb`/
-//! `kv-indxdb` 已移除),Rust 原生无 C++ 工具链要求。
+//! `surrealdb = "4.0.1"`,features = 默认面(protocol-ws + rustls)+ `protocol-http`。
+//! 不链接内存库或嵌入式 SurrealKV。
 //!
 //! ## 纪律:SDK 类型不出本模块的公共能力面
 //!
@@ -36,7 +33,8 @@ pub mod identity;
 
 use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
-use surrealdb::opt::auth::Root;
+use surrealdb::opt::auth::{Database, Namespace, Root};
+use surrealdb::types::{ErrorDetails, NotAllowedError};
 
 use crate::StoreError;
 
@@ -62,32 +60,21 @@ pub const SUPPORTED_SCHEMA_VERSION: i64 = 1;
 /// 输入(见 `engine/any` 的 connect),二者由 [`Endpoint::parse`] 保证一致。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Endpoint {
-    /// Any 引擎可消费的连接地址(ns/db/user/pass 已剥离;`sync` 参数
-    /// 仅对嵌入式 SurrealKV 有意义,会拼回地址)。
+    /// Any 引擎可消费的连接地址(ns/db/user/pass 已剥离)。
     pub address: String,
     /// 命名空间(默认 [`DEFAULT_NAMESPACE`])。
     pub ns: String,
     /// 库名(默认 [`DEFAULT_DATABASE`])。
     pub db: String,
-    /// 远程 root 登录凭据(`?user=&pass=`;嵌入式/内存库忽略)。
+    /// 远程登录凭据(`?user=&pass=`)。
     pub auth: Option<(String, String)>,
-    /// 落盘节奏(`?sync=`,仅 SurrealKV):`Some("60s")` 等时长 =
-    /// 仅快照模式(提交不 fsync,后台按间隔 flush;崩溃丢最近一个
-    /// 间隔内的写入,优雅关闭不丢)、`Some("every")` = 每次提交
-    /// fsync(最稳最慢)、`Some("never")` = 交给 OS。None = 引擎默认
-    /// (every)。
-    pub sync: Option<String>,
     /// 引擎类别(日志与校验用)。
     pub kind: EndpointKind,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EndpointKind {
-    /// 嵌入式 SurrealKV(目录;4.0 起在盘引擎唯一选项)。
-    SurrealKv,
-    /// 进程内内存库(测试用)。
-    Mem,
-    /// 远程 WebSocket(默认远程协议)。
+    /// 远程 WebSocket。
     Ws,
     /// 远程 WebSocket over TLS。
     Wss,
@@ -100,16 +87,11 @@ pub enum EndpointKind {
 impl Endpoint {
     /// 解析连接端点。合法形式:
     ///
-    /// * `surrealkv://<目录路径>`(嵌入式;如 `surrealkv://./aikun.surreal`)
-    /// * `mem://` 或 `memory`(进程内内存库,测试用)
-    /// * `ws://host:port` / `wss://host:port` / `http://…` / `https://…`(远程)
-    /// * 以上任一形式可带 `?ns=<ns>&db=<db>[&user=<u>&pass=<p>]`;
-    ///   嵌入式 SurrealKV 另支持 `&sync=<every|never|时长>`(落盘节奏,
-    ///   默认 every;`60s` = 仅快照模式,见 [`Endpoint::sync`])
+    /// * `ws://host:port` / `wss://host:port` / `http://…` / `https://…`
+    /// * 可带 `?ns=<ns>&db=<db>[&user=<u>&pass=<p>]`
     ///
-    /// 非法 scheme、空嵌入式路径、只给 user 不给 pass(或反之)、非法
-    /// sync 值、对非嵌入式端点给 sync 均为 `Err`;调用方(config.rs)
-    /// 以此**拒绝启动**,不静默回退。
+    /// `mem://` 与 `surrealkv://` 已移除。非法 scheme、只给 user 不给 pass
+    /// 均为 `Err`;调用方据此拒绝启动,不静默回退。
     pub fn parse(raw: &str) -> Result<Self, String> {
         let raw = raw.trim();
         let (base, query) = match raw.split_once('?') {
@@ -124,7 +106,6 @@ impl Endpoint {
         let mut db = DEFAULT_DATABASE.to_string();
         let mut user: Option<String> = None;
         let mut pass: Option<String> = None;
-        let mut sync: Option<String> = None;
         for pair in query.split('&').filter(|s| !s.is_empty()) {
             let (k, v) = pair
                 .split_once('=')
@@ -135,16 +116,14 @@ impl Endpoint {
                 "user" => user = Some(v.to_string()),
                 "pass" => pass = Some(v.to_string()),
                 "sync" => {
-                    if !is_valid_sync(v) {
-                        return Err(format!(
-                            "SurrealDB 端点 sync 参数非法:{v:?}(可用:every | never | 时长如 60s/5m/200ms)"
-                        ));
-                    }
-                    sync = Some(v.to_string());
+                    return Err(
+                        "sync 参数随嵌入式 SurrealKV 一并移除。落盘由远程 SurrealDB 负责。"
+                            .to_string(),
+                    );
                 }
                 other => {
                     return Err(format!(
-                        "SurrealDB 端点不支持 query 参数 {other:?}(可用:ns/db/user/pass[/sync])"
+                        "SurrealDB 端点不支持 query 参数 {other:?}(可用:ns/db/user/pass)"
                     ));
                 }
             }
@@ -158,22 +137,18 @@ impl Endpoint {
         };
 
         let lower = base.to_ascii_lowercase();
-        let (kind, address) = if lower == "memory" || lower == "mem://" {
-            (EndpointKind::Mem, "mem://".to_string())
+        let (kind, address) = if lower == "memory"
+            || lower == "mem://"
+            || lower.starts_with("mem://")
+        {
+            return Err(
+                "内存库 mem:// 已移除。数据库只接受 ws://、wss://、http://、https://。".to_string(),
+            );
         } else if lower.starts_with("surrealkv://") {
-            // 路径从原文取(lower 只用于 scheme 判定,目录名可能大小写敏感)
-            let path = &base["surrealkv://".len()..];
-            if path.is_empty() {
-                return Err(
-                    "surrealkv:// 端点缺少目录路径(如 surrealkv://./aikun.surreal)".to_string(),
-                );
-            }
-            // sync 原样拼回地址:任何引擎按 URL 处理时它属于引擎自身参数
-            let address = match &sync {
-                Some(s) => format!("surrealkv://{path}?sync={s}"),
-                None => format!("surrealkv://{path}"),
-            };
-            (EndpointKind::SurrealKv, address)
+            return Err(
+                "嵌入式 surrealkv:// 已移除。数据库只接受 ws://、wss://、http://、https://。"
+                    .to_string(),
+            );
         } else if lower.starts_with("ws://") {
             (EndpointKind::Ws, base.to_string())
         } else if lower.starts_with("wss://") {
@@ -184,52 +159,129 @@ impl Endpoint {
             (EndpointKind::Https, base.to_string())
         } else {
             return Err(format!(
-                "SurrealDB 端点 scheme 非法:{base:?}(可用:surrealkv://<目录> | mem:// | ws:// | wss:// | http:// | https://)"
+                "SurrealDB 端点 scheme 非法:{base:?}(只接受 ws:// | wss:// | http:// | https://)"
             ));
         };
-        // sync 只对嵌入式 SurrealKV 有意义:远程/内存端点带上会被
-        // 对端或引擎按未知参数处理,直接在配置面报清。
-        if sync.is_some() && kind != EndpointKind::SurrealKv {
-            return Err(
-                "SurrealDB 端点 sync 参数仅适用于嵌入式 surrealkv://(远程/内存端点无此概念)"
-                    .to_string(),
-            );
-        }
         Ok(Self {
             address,
             ns,
             db,
             auth,
-            sync,
             kind,
         })
     }
+}
 
-    /// 嵌入式默认端点:工作目录下的 `./data/aikun.surreal` 目录
-    /// (2026-11-18 起数据统一收进 data/;config.rs 对旧默认位置
-    /// `./aikun.surreal` 有升级兼容,以二进制的 config 为准——本方法
-    /// 仅供无 config 上下文的调用方取"某个嵌入式默认")。落盘节奏
-    /// 同 config 默认(仅快照,每分钟)。
-    pub fn embedded_default() -> Self {
-        Self {
-            address: "surrealkv://./data/aikun.surreal?sync=60s".to_string(),
-            ns: DEFAULT_NAMESPACE.to_string(),
-            db: DEFAULT_DATABASE.to_string(),
-            auth: None,
-            sync: Some("60s".to_string()),
-            kind: EndpointKind::SurrealKv,
-        }
+/// 测试夹具。`AIKUN_TEST_DATABASE_URL` 必须是 `ws://` 或 `http://`
+/// (也可带 tls 与 `user`/`pass`)。每次调用换一个独立命名空间,避免并行用例串数据。
+/// 不要把正在使用的生产库填进去。
+pub fn endpoint_for_tests(label: &str) -> Endpoint {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let raw = std::env::var("AIKUN_TEST_DATABASE_URL").unwrap_or_else(|_| {
+        panic!(
+            "测试需要远程 SurrealDB。设置 AIKUN_TEST_DATABASE_URL=ws://127.0.0.1:8000?user=root&pass=root 。每个用例使用独立命名空间。"
+        );
+    });
+    let base =
+        Endpoint::parse(&raw).unwrap_or_else(|e| panic!("AIKUN_TEST_DATABASE_URL 非法: {e}"));
+    let slug: String = label
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(24)
+        .collect();
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    Endpoint {
+        ns: format!("t{}{slug}{n}", std::process::id()),
+        db: "aikun".into(),
+        ..base
     }
 }
 
-/// `sync` 参数白名单:`every` / `never` / 时长(数字 + ms/s/m/h/d 单位,
-/// 与 SurrealDB 的 duration 解析口径一致,如 `60s`、`5m`、`200ms`)。
-fn is_valid_sync(v: &str) -> bool {
-    if v == "every" || v == "never" {
-        return true;
+/// 远程登录。同一条连接上换级:root 认证失败再试命名空间,再试数据库。
+async fn signin_remote(db: &Surreal<Any>, endpoint: &Endpoint) -> Result<(), surrealdb::Error> {
+    let (username, password) = endpoint
+        .auth
+        .clone()
+        .expect("signin_remote 只在带了 user/pass 时调用");
+    let levels: [(&str, SigninLevel); 3] = [
+        ("root", SigninLevel::Root),
+        ("namespace", SigninLevel::Namespace),
+        ("database", SigninLevel::Database),
+    ];
+    let mut last_auth = None;
+    for (name, level) in levels {
+        match level.signin(db, endpoint, &username, &password).await {
+            Ok(()) => {
+                tracing::info!(
+                    user = %username,
+                    ns = %endpoint.ns,
+                    db = %endpoint.db,
+                    level = name,
+                    "SurrealDB 远程登录成功"
+                );
+                return Ok(());
+            }
+            Err(e) if is_auth_failure(&e) => {
+                tracing::debug!("SurrealDB {name} 登录未通过,换下一级");
+                last_auth = Some(e);
+            }
+            Err(e) => return Err(e),
+        }
     }
-    let digits_len = v.chars().take_while(|c| c.is_ascii_digit()).count();
-    digits_len > 0 && matches!(&v[digits_len..], "ms" | "s" | "m" | "h" | "d")
+    Err(last_auth.expect("三级登录都因认证失败返回"))
+}
+
+enum SigninLevel {
+    Root,
+    Namespace,
+    Database,
+}
+
+impl SigninLevel {
+    async fn signin(
+        self,
+        db: &Surreal<Any>,
+        endpoint: &Endpoint,
+        username: &str,
+        password: &str,
+    ) -> Result<(), surrealdb::Error> {
+        match self {
+            SigninLevel::Root => {
+                db.signin(Root {
+                    username: username.to_string(),
+                    password: password.to_string(),
+                })
+                .await?;
+            }
+            SigninLevel::Namespace => {
+                db.signin(Namespace {
+                    namespace: endpoint.ns.clone(),
+                    username: username.to_string(),
+                    password: password.to_string(),
+                })
+                .await?;
+            }
+            SigninLevel::Database => {
+                db.signin(Database {
+                    namespace: endpoint.ns.clone(),
+                    database: endpoint.db.clone(),
+                    username: username.to_string(),
+                    password: password.to_string(),
+                })
+                .await?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// 凭据被拒(用户不存在、密码错、级别不对)。其它错误是连接或协议问题。
+fn is_auth_failure(err: &surrealdb::Error) -> bool {
+    matches!(
+        err.details(),
+        ErrorDetails::NotAllowed(Some(NotAllowedError::Auth(_)))
+    )
 }
 
 // ---------- 连接管理 ----------
@@ -251,16 +303,16 @@ impl std::fmt::Debug for SurrealHandle {
 }
 
 impl SurrealHandle {
-    /// 连接端点并完成:引擎握手 → (远程)root 登录 → 选定 ns/db。
+    /// 连接端点并完成:引擎握手 → (远程)登录 → 选定 ns/db。
     /// 任何一步失败即返回错误;调用方(启动路径)据此拒绝启动。
+    ///
+    /// 远程 `user`/`pass` 先按 root 登录。认证失败再用同一套凭据按
+    /// 命名空间用户试(范围是 URL 里的 `ns`),仍失败再按数据库用户试
+    /// (`ns` + `db`)。网络或协议错误不换级重试。
     pub async fn connect(endpoint: &Endpoint) -> Result<Self, surrealdb::Error> {
         let db: Surreal<Any> = surrealdb::engine::any::connect(&endpoint.address).await?;
-        if let Some((username, password)) = &endpoint.auth {
-            db.signin(Root {
-                username: username.clone(),
-                password: password.clone(),
-            })
-            .await?;
+        if endpoint.auth.is_some() {
+            signin_remote(&db, endpoint).await?;
         }
         db.use_ns(&endpoint.ns).use_db(&endpoint.db).await?;
         Ok(Self {
@@ -279,10 +331,8 @@ impl SurrealHandle {
         &self.endpoint
     }
 
-    /// 显式优雅关闭(SDK `shutdown`:flush WAL → 关库)。仅快照模式
-    /// (`sync=<间隔>`)下这是"正常退出不丢数据"的保证——提交只在
-    /// 内存/WAL 缓冲,关闭前的最终 flush 把它们全部落盘;不调用则
-    /// 依赖 Drop 时机,进程退出路径上不可靠。关闭后的句柄不可再用。
+    /// 显式关闭连接。远程库的落盘由服务端负责;不调用则依赖 Drop,
+    /// 进程退出路径上不可靠。关闭后的句柄不可再用。
     pub async fn shutdown(&self) -> Result<(), surrealdb::Error> {
         self.db.shutdown().await
     }
@@ -569,12 +619,15 @@ mod tests {
 
     #[test]
     fn parse_endpoints() {
-        // 嵌入式(默认形式)
-        let ep = Endpoint::parse("surrealkv://./aikun.surreal").unwrap();
-        assert_eq!(ep.kind, EndpointKind::SurrealKv);
-        assert_eq!(ep.address, "surrealkv://./aikun.surreal");
-        assert_eq!((ep.ns.as_str(), ep.db.as_str()), ("aikun", "aikun"));
-        assert!(ep.auth.is_none());
+        let err = Endpoint::parse("surrealkv://./aikun.surreal").unwrap_err();
+        assert!(err.contains("已移除"), "{err}");
+        assert!(Endpoint::parse("mem://").unwrap_err().contains("已移除"));
+        assert!(Endpoint::parse("memory").unwrap_err().contains("已移除"));
+        assert!(
+            Endpoint::parse("ws://h?sync=60s")
+                .unwrap_err()
+                .contains("sync")
+        );
 
         // 远程 + ns/db/user/pass
         let ep = Endpoint::parse("wss://db.example.com?ns=prod&db=gw&user=root&pass=pw").unwrap();
@@ -583,9 +636,6 @@ mod tests {
         assert_eq!((ep.ns.as_str(), ep.db.as_str()), ("prod", "gw"));
         assert_eq!(ep.auth, Some(("root".to_string(), "pw".to_string())));
 
-        // 内存库别名
-        assert_eq!(Endpoint::parse("memory").unwrap().kind, EndpointKind::Mem);
-        assert_eq!(Endpoint::parse("mem://").unwrap().kind, EndpointKind::Mem);
         assert_eq!(
             Endpoint::parse("http://127.0.0.1:8000").unwrap().kind,
             EndpointKind::Http
@@ -593,7 +643,6 @@ mod tests {
 
         // 非法输入
         assert!(Endpoint::parse("").is_err());
-        assert!(Endpoint::parse("surrealkv://").is_err(), "空目录路径");
         assert!(
             Endpoint::parse("sqlite://aikun.db").is_err(),
             "旧 scheme 拒绝"
@@ -606,113 +655,6 @@ mod tests {
             Endpoint::parse("ws://h?shard=1").is_err(),
             "未知 query 参数拒绝"
         );
-    }
-
-    /// sync 参数:白名单(every/never/时长)透传拼回地址;非法值与
-    /// 非嵌入式端点拒绝。
-    #[test]
-    fn parse_sync_param() {
-        let ep = Endpoint::parse("surrealkv://./data/data?sync=60s").unwrap();
-        assert_eq!(ep.sync.as_deref(), Some("60s"));
-        assert_eq!(ep.address, "surrealkv://./data/data?sync=60s");
-
-        // 与 ns/db 共存(两者不进地址,只有 sync 拼回)
-        let ep = Endpoint::parse("surrealkv://./d?ns=x&db=y&sync=5m").unwrap();
-        assert_eq!((ep.ns.as_str(), ep.db.as_str()), ("x", "y"));
-        assert_eq!(ep.address, "surrealkv://./d?sync=5m");
-
-        assert_eq!(
-            Endpoint::parse("surrealkv://./d?sync=every")
-                .unwrap()
-                .sync
-                .as_deref(),
-            Some("every")
-        );
-        assert_eq!(
-            Endpoint::parse("surrealkv://./d?sync=never")
-                .unwrap()
-                .sync
-                .as_deref(),
-            Some("never")
-        );
-        assert_eq!(
-            Endpoint::parse("surrealkv://./d?sync=200ms")
-                .unwrap()
-                .sync
-                .as_deref(),
-            Some("200ms")
-        );
-
-        assert!(
-            Endpoint::parse("surrealkv://./d?sync=60").is_err(),
-            "缺单位"
-        );
-        assert!(
-            Endpoint::parse("surrealkv://./d?sync=fast").is_err(),
-            "非法值"
-        );
-        assert!(Endpoint::parse("surrealkv://./d?sync=").is_err(), "空值");
-        // 远程/内存端点无此概念
-        assert!(Endpoint::parse("ws://h?sync=60s").is_err());
-        assert!(Endpoint::parse("mem://?sync=60s").is_err());
-        // 未带 sync:None 且地址原样(引擎默认 every)
-        let ep = Endpoint::parse("surrealkv://./d").unwrap();
-        assert!(ep.sync.is_none());
-        assert_eq!(ep.address, "surrealkv://./d");
-    }
-
-    /// 仅快照模式端到端:`?sync=60s` 连接 → 写入(不落盘间隔内)→
-    /// 显式 shutdown(WAL flush)→ 重开同一目录数据仍在。这是
-    /// "优雅关闭零丢失"契约的可执行证明(崩溃窗口语义由引擎保证,
-    /// 不在测试可达范围)。
-    #[test]
-    fn snapshot_mode_shutdown_roundtrip() {
-        std::thread::Builder::new()
-            .stack_size(16 * 1024 * 1024)
-            .spawn(|| {
-                let rt = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .expect("test runtime");
-                rt.block_on(async {
-                    let dir = std::env::temp_dir()
-                        .join(format!("aikun-snap-test-{}", std::process::id()));
-                    let _ = std::fs::remove_dir_all(&dir);
-                    let url = format!("surrealkv://{}?sync=60s", dir.display());
-
-                    let ep = Endpoint::parse(&url).unwrap();
-                    let h = SurrealHandle::connect(&ep)
-                        .await
-                        .expect("connect snapshot mode");
-                    h.ensure_schema().await.expect("schema");
-                    h.db()
-                        .query("CREATE store_meta:snap_probe SET version = $v")
-                        .bind(("v", SUPPORTED_SCHEMA_VERSION))
-                        .await
-                        .unwrap();
-                    // 60s 间隔内 shutdown:数据只能靠关闭时的最终 flush
-                    h.shutdown().await.expect("shutdown flush");
-
-                    let h2 = SurrealHandle::connect(&ep).await.expect("reopen");
-                    let mut resp = h2
-                        .db()
-                        .query("SELECT version FROM store_meta:snap_probe")
-                        .await
-                        .expect("reopen select");
-                    let rows: Vec<serde_json::Value> = resp.take(0).unwrap();
-                    let v = rows.first().and_then(|r| r["version"].as_i64());
-                    assert_eq!(
-                        v,
-                        Some(SUPPORTED_SCHEMA_VERSION),
-                        "shutdown flush 后重开可见"
-                    );
-                    h2.shutdown().await.ok();
-                    let _ = std::fs::remove_dir_all(&dir);
-                });
-            })
-            .expect("spawn big-stack thread")
-            .join()
-            .expect("join test thread");
     }
 
     /// 骨架级连通性验证:Any 引擎 + mem:// + ensure_schema + 版本闸门。
@@ -733,8 +675,8 @@ mod tests {
                     .build()
                     .expect("test runtime");
                 rt.block_on(async {
-                    let ep = Endpoint::parse("mem://").unwrap();
-                    let handle = SurrealHandle::connect(&ep).await.expect("connect mem://");
+                    let ep = endpoint_for_tests("schema");
+                    let handle = SurrealHandle::connect(&ep).await.expect("connect");
                     handle.ensure_schema().await.expect("ensure schema");
 
                     // 版本闸门:初始化后读到 SUPPORTED;伪造更高版本后

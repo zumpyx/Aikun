@@ -41,6 +41,14 @@ jobs:
     runs-on: ubuntu-latest
     # 与 release.yml 同一工具链容器,避免环境差异
     container: ghcr.io/rust-cross/cargo-zigbuild:0.23.0
+    services:
+      surreal:
+        image: surrealdb/surrealdb:v4.0.1
+        # 内存模式即可:每个用例自建命名空间,跑完即弃。
+        command: start --user root --pass root --bind 0.0.0.0:8000
+    env:
+      # 任务跑在容器里,服务主机名是 service 名,不是 127.0.0.1。
+      AIKUN_TEST_DATABASE_URL: ws://surreal:8000?user=root&pass=root
     steps:
       - uses: actions/checkout@v5
 
@@ -62,6 +70,15 @@ jobs:
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
+
+      - name: Wait for SurrealDB
+        run: |
+          for i in $(seq 1 30); do
+            curl -sf http://surreal:8000/version && exit 0
+            sleep 1
+          done
+          echo "SurrealDB did not become ready" >&2
+          exit 1
 
       - name: cargo test
         run: cargo test --locked --workspace

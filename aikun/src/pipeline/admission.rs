@@ -22,18 +22,12 @@ pub(crate) fn model_allowed(allowed: &Option<Vec<String>>, model: &str) -> bool 
     }
 }
 
-/// 两个名字忽略大小写是否相同。模型 id 实际都是 ASCII,`eq_ignore_ascii_case`
-/// 零分配;含非 ASCII 时退回 Unicode 小写比较,与拓扑快照的规范化同口径。
 fn eq_ignore_case(a: &str, b: &str) -> bool {
-    a == b || a.to_lowercase() == b.to_lowercase()
+    aikun_store::pricing::model_names_equal(a, b)
 }
 
-/// `model` 是否以 `prefix` 开头(忽略大小写)。
 fn starts_with_ignore_case(model: &str, prefix: &str) -> bool {
-    match model.get(..prefix.len()) {
-        Some(head) => eq_ignore_case(head, prefix),
-        None => false,
-    }
+    aikun_store::pricing::model_name_starts_with(model, prefix)
 }
 
 /// API key 并发槽位:Drop 时归还在途计数。非流式请求在响应体读完、函数

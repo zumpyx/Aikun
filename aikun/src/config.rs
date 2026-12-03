@@ -8,19 +8,13 @@ pub struct AppConfig {
     /// 渠道 key 静态加密密钥;缺省时派生自 jwt_secret(见 crypto.rs)。
     pub encryption_key: Option<String>,
     pub jwt_expires_in: i64, // seconds
-    /// 旧 SQLite 源库位置(仅随迁语义:显式设 `AIKUN_DATABASE_URL` 且值为
-    /// `sqlite://` 时,嵌入式 SurrealKV 目录随迁同目录;2026-11-18 起
-    /// 该变量名的**非 sqlite 值就是 SurrealDB 端点**,等价于 surreal_url,
-    /// 见 [`resolve_surreal_endpoint`])。
+    /// 旧 SQLite 源库位置(只给迁移工具用)。非 `sqlite://` 的值就是
+    /// SurrealDB 端点,等价于 surreal_url,见 [`resolve_surreal_endpoint`]。
     pub database_url: String,
-    /// SurrealDB 连接端点(阶段 S):嵌入式 `surrealkv://<目录>` /
-    /// 远程 `ws://`/`wss://`/`http://`/`https://`,可带
-    /// `?ns=&db=&user=&pass=`;嵌入式另支持 `&sync=<every|never|时长>`
-    /// (落盘节奏)。未设置 = 嵌入式 SurrealKV 默认
-    /// `surrealkv://./data/data?sync=60s`(仅快照:每分钟落盘,优雅
-    /// 关闭不丢数据,崩溃丢最近一分钟;数据统一收进 `data/` 目录;
-    /// 旧默认位置存在时自动沿用,见 [`default_surreal_url`])。解析
-    /// 与校验见 `aikun_store::surreal::Endpoint::parse`(非法即拒绝启动)。
+    /// SurrealDB 连接端点:远程 `ws://`/`wss://`/`http://`/`https://`,
+    /// 只接受 `ws://` `wss://` `http://` `https://`,可带 `?ns=&db=&user=&pass=`。
+    /// 未设置则拒绝启动。`mem://` 与 `surrealkv://` 已移除。
+    /// 解析与校验见 `aikun_store::surreal::Endpoint::parse`。
     pub surreal_url: String,
     pub health_check_interval: u64, // seconds
     pub max_retries: u32,
@@ -111,7 +105,8 @@ impl Default for AppConfig {
             encryption_key: None,
             jwt_expires_in: 86400 * 7, // 7 days
             database_url: "sqlite://aikun.db?mode=rwc".to_string(),
-            surreal_url: default_surreal_url(),
+            // load() 在没有显式端点时拒绝启动;这里的占位不会被连上。
+            surreal_url: "ws://127.0.0.1:8000".to_string(),
             health_check_interval: 30,
             max_retries: 3,
             auto_disable_threshold: 5,
@@ -163,12 +158,12 @@ const SETTINGS: &[(&str, &str, &str)] = &[
     (
         "database-url",
         "AIKUN_DATABASE_URL",
-        "数据库端点(与 surreal-url 等价,surreal-url 优先):surrealkv://<目录>[?sync=60s] 或远程 ws:// 等;sqlite:// 旧值=源库位置随迁",
+        "数据库端点(与 surreal-url 等价,surreal-url 优先):只接受 ws:// 或 http://(含 wss/https),可带 ?ns=&db=&user=&pass=;sqlite:// 旧值只给迁移工具",
     ),
     (
         "surreal-url",
         "AIKUN_SURREAL_URL",
-        "SurrealDB 端点(未设默认 surrealkv://./data/data?sync=60s 仅快照:每分钟落盘、优雅关闭不丢、崩溃丢最近一分钟;mem://=纯内存;?sync=every 全持久化;远程如 ws://host:8000 可带 ?ns=&db=&user=&pass=)",
+        "SurrealDB 端点(必填):只接受 ws:// 或 http://(含 wss/https),可带 ?ns=&db=&user=&pass=",
     ),
     (
         "health-check-interval",
@@ -359,9 +354,8 @@ impl AppConfig {
             config.database_url = val.clone();
             if val.starts_with("sqlite://") {
                 tracing::info!(
-                    "AIKUN_DATABASE_URL 为 sqlite:// 旧值(源库位置语义):\
-                     嵌入式 SurrealKV 目录将随迁同目录;迁移后请改设 \
-                     SurrealDB 端点(本变量或 AIKUN_SURREAL_URL 均可)"
+                    "AIKUN_DATABASE_URL 为 sqlite:// 旧值,只作为迁移工具的源库;\
+                     运行中的网关请另设 SurrealDB 端点(本变量的非 sqlite 值,或 AIKUN_SURREAL_URL)"
                 );
             }
         }
@@ -370,15 +364,13 @@ impl AppConfig {
             database_env.as_deref(),
         ) {
             EndpointChoice::Surreal(url) => config.surreal_url = url,
-            EndpointChoice::FollowSqlite => {
-                // 位置语义沿用:未显式指定 Surreal 端点、而旧库指向
-                // 非默认位置(如 docker 卷挂载)时,嵌入式 SurrealKV 目录
-                // 取旧库同目录,数据位置随迁、不落回工作目录。
-                if let Some(dir) = sqlite_dir_of(&config.database_url) {
-                    config.surreal_url = format!("surrealkv://{dir}/aikun.surreal?sync=60s");
-                }
+            EndpointChoice::FollowSqlite | EndpointChoice::Default => {
+                panic!(
+                    "未配置 SurrealDB 端点。请设置 AIKUN_DATABASE_URL 或 AIKUN_SURREAL_URL,\
+                     例如 ws://host:8000?ns=aikun&db=aikun&user=...&pass=...。\
+                     数据库只接受 ws:// 或 http://(含 wss/https)。"
+                );
             }
-            EndpointChoice::Default => {}
         }
         // 启动校验:非法端点直接拒绝启动(与 host 解析同口径,不静默回退
         // ——存错引擎/错库比拒启更难排查)。默认值同样过校验。
@@ -570,17 +562,14 @@ impl AppConfig {
     }
 }
 
-/// 从 SQLite URL 揨取数据文件所在目录(:memory: / 无目录 / 空路径返回
-/// None,表示沿用默认工作目录)。用于 SurrealKV 目录的位置语义沿用
-/// (config.load 的 database_url 推导)。
 /// [`resolve_surreal_endpoint`] 的判定结果。
 #[derive(Debug, PartialEq, Eq)]
 enum EndpointChoice {
     /// 显式端点(来自 AIKUN_SURREAL_URL,或 AIKUN_DATABASE_URL 的非 sqlite 值)。
     Surreal(String),
-    /// 无显式端点,但 database_url 是 sqlite:// 旧值 → 位置随迁。
+    /// 无显式端点,database_url 是 sqlite:// 旧值。运行中的网关拒绝启动。
     FollowSqlite,
-    /// 无任何显式配置 → 默认(含旧目录兼容,见 [`default_surreal_url`])。
+    /// 无任何显式配置。运行中的网关拒绝启动。
     Default,
 }
 
@@ -599,46 +588,6 @@ fn resolve_surreal_endpoint(
         Some(_) => EndpointChoice::FollowSqlite,
         None => EndpointChoice::Default,
     }
-}
-
-/// 嵌入式默认数据目录(2026-11-18 起):`./data/aikun.surreal`。
-/// **旧默认位置兼容**:`./aikun.surreal` 存在且新位置不存在时沿用旧
-/// 位置——既有部署(0.6/0.7)升级后不落回空库;要迁移到 data/ 就把
-/// 目录移动过来(或显式设 AIKUN_SURREAL_URL)。多级目录由 SurrealKV
-/// 引擎自动创建(实测),无需手工 mkdir。
-fn default_surreal_url() -> String {
-    // 兼容沿用(升级不落回空库):按世代依次探测旧默认位置,只有旧位置
-    // 存在且新默认(data/data)不存在时才沿用;要切换就把目录改名或
-    // 显式设 AIKUN_SURREAL_URL。
-    // 仅快照模式(2026-11-20 用户裁决):提交不 fsync、每分钟后台落盘
-    // 一次——最重要的数据(渠道/反代凭证)靠优雅关闭的最终 flush 保住
-    // 全量,崩溃最多丢最近一分钟的调用日志/用量明细。要全持久化就显式
-    // 设 ?sync=every(或去掉 sync)。
-    const NEW_DEFAULT: &str = "surrealkv://./data/data?sync=60s";
-    for legacy in ["./data/aikun.surreal", "./aikun.surreal"] {
-        if std::path::Path::new(legacy).exists() && !std::path::Path::new("./data/data").exists() {
-            tracing::info!(
-                "检测到旧默认数据目录 {legacy},继续沿用(不迁移);                 如需切换新默认请把目录改名为 data/data 或显式设置 AIKUN_SURREAL_URL"
-            );
-            return format!("surrealkv://{legacy}?sync=60s");
-        }
-    }
-    NEW_DEFAULT.to_string()
-}
-
-fn sqlite_dir_of(database_url: &str) -> Option<String> {
-    let without_scheme = database_url
-        .strip_prefix("sqlite://")
-        .unwrap_or(database_url);
-    let path = without_scheme.split('?').next()?;
-    if path.is_empty() || path.contains(":memory:") {
-        return None;
-    }
-    let dir = std::path::Path::new(path).parent()?;
-    if dir.as_os_str().is_empty() {
-        return Some(".".to_string());
-    }
-    Some(dir.to_string_lossy().into_owned())
 }
 
 /// 解析 --key value / --key=value 形式的命令行参数。
@@ -765,13 +714,13 @@ mod tests {
         use EndpointChoice::*;
         // 细名优先
         assert_eq!(
-            resolve_surreal_endpoint(Some("ws://h:8000"), Some("surrealkv://./x")),
+            resolve_surreal_endpoint(Some("ws://h:8000"), Some("http://db:8000")),
             Surreal("ws://h:8000".to_string())
         );
         // 通用名的非 sqlite 值 = 端点(等价)
         assert_eq!(
-            resolve_surreal_endpoint(None, Some("surrealkv:///data/aikun.surreal")),
-            Surreal("surrealkv:///data/aikun.surreal".to_string())
+            resolve_surreal_endpoint(None, Some("ws://db:8000?ns=aikun&db=aikun")),
+            Surreal("ws://db:8000?ns=aikun&db=aikun".to_string())
         );
         assert_eq!(
             resolve_surreal_endpoint(None, Some("wss://db.example.com?ns=p")),
@@ -784,44 +733,5 @@ mod tests {
         );
         // 全空:默认
         assert_eq!(resolve_surreal_endpoint(None, None), Default);
-    }
-
-    /// 默认数据目录:旧位置存在且新位置不存在 → 沿用旧位置(升级兼容);
-    /// 其余情况 → 新 data/ 目录。文件系统探测逻辑直接对 Path 斤两,
-    /// 此处锁定字符串常量与兼容函数的存在性(探测分支由 e2e/实机覆盖)。
-    #[test]
-    fn default_surreal_url_prefers_legacy_when_present() {
-        // 无旧目录的全新部署(常见 CI/临时目录):新默认
-        if !std::path::Path::new("./aikun.surreal").exists() {
-            assert_eq!(
-                default_surreal_url(),
-                "surrealkv://./data/data?sync=60s",
-                "全新部署 → data/data(仅快照,每分钟落盘)"
-            );
-        }
-        // 常量锁定:两处路径不漂移
-        assert!(default_surreal_url().starts_with("surrealkv://./"));
-    }
-
-    /// SurrealKV 目录的位置语义沿用:旧库显式指向非默认位置时,嵌入式
-    /// 目录随迁到同目录;:memory: 无文件位置可继承(回退默认);
-    /// 裸文件名 / 相对路径的同目录是工作目录(派生结果与默认值相同)。
-    #[test]
-    fn surreal_dir_follows_database_url_location() {
-        assert_eq!(
-            sqlite_dir_of("sqlite://aikun.db?mode=rwc"),
-            Some(".".to_string())
-        );
-        assert_eq!(
-            sqlite_dir_of("sqlite:///data/aikun.db?mode=rwc"),
-            Some("/data".to_string())
-        );
-        assert_eq!(
-            sqlite_dir_of("/var/lib/aikun/app.db"),
-            Some("/var/lib/aikun".to_string())
-        );
-        assert_eq!(sqlite_dir_of(":memory:"), None);
-        // 裸文件名的同目录 = "."(工作目录),派生出与默认一致的端点
-        assert_eq!(sqlite_dir_of("aikun.db"), Some(".".to_string()));
     }
 }
