@@ -236,6 +236,13 @@ pub trait ProviderStore: Send + Sync + 'static {
     /// 代理池:按 id 删除,返回是否存在。
     async fn delete_proxy(&self, id: &str) -> Result<bool, ()>;
 
+    /// 代理池:部分更新。`Ok(None)` = 不存在。
+    async fn update_proxy(
+        &self,
+        id: &str,
+        patch: &aikun_store::surreal::channels_store::ProxyUpdate,
+    ) -> Result<Option<aikun_store::surreal::channels_store::ProxyRow>, ()>;
+
     /// 代理池:全量(名称序)。
     async fn list_proxies(&self)
     -> Result<Vec<aikun_store::surreal::channels_store::ProxyRow>, ()>;

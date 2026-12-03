@@ -209,6 +209,8 @@ pub struct LogFilters {
     pub success: Option<i32>,
     /// 词法比较原文,不解析(api-mapping 备注 12)
     pub since: Option<String>,
+    /// API key id。非管理员仍被 `user_id` 限制在自己的日志里。
+    pub api_key_id: Option<String>,
 }
 
 /// 日志行(LEFT JOIN 用户名/渠道名已带出;id 三列为库内字符串)。
@@ -510,6 +512,7 @@ impl<S: UserStore> UserService<S> {
         model: Option<String>,
         success: Option<i32>,
         user_id: Option<String>,
+        api_key_id: Option<String>,
         since: Option<String>,
     ) -> LogFilters {
         LogFilters {
@@ -521,6 +524,7 @@ impl<S: UserStore> UserService<S> {
             model: model.filter(|m| !m.is_empty()),
             success,
             since: since.filter(|s| !s.is_empty()),
+            api_key_id: api_key_id.filter(|k| !k.is_empty()),
         }
     }
 }
@@ -789,6 +793,7 @@ impl<S: UserStore> UserApi for UserService<S> {
         model: Option<String>,
         success: Option<ListLogsSuccess>,
         user_id: Option<String>,
+        api_key_id: Option<String>,
         since: Option<String>,
     ) -> ListLogsResponse {
         let Some(auth) = current_auth() else {
@@ -803,6 +808,7 @@ impl<S: UserStore> UserApi for UserService<S> {
                 ListLogsSuccess::Variant1 => 1,
             }),
             user_id,
+            api_key_id,
             since,
         );
         match self.store.query_logs(&filters, limit, offset).await.ok() {
@@ -826,6 +832,7 @@ impl<S: UserStore> UserApi for UserService<S> {
         model: Option<String>,
         success: Option<GetLogStatsSuccess>,
         user_id: Option<String>,
+        api_key_id: Option<String>,
         since: Option<String>,
     ) -> GetLogStatsResponse {
         let Some(auth) = current_auth() else {
@@ -839,6 +846,7 @@ impl<S: UserStore> UserApi for UserService<S> {
                 GetLogStatsSuccess::Variant1 => 1,
             }),
             user_id,
+            api_key_id,
             since,
         );
         match self.store.query_log_stats(&filters).await.ok() {

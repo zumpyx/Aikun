@@ -345,6 +345,44 @@ pub async fn record_model_health(
         tracing::warn!("record_model_health upsert failed: {e}");
     }
     crate::channel::selector::record_request_result(store, provider_id, latency_ms, ok).await;
+    // 渠道健康跟这次实测对齐:有模型失败就不再保持「正常」,
+    // 否则模型页会红、渠道页却绿。
+    sync_channel_health(store, provider_id).await;
+}
+
+/// 用该渠道已有的模型实测汇总 health_status。
+/// 全成功 → healthy,全失败 → unhealthy,有成有败 → degraded。
+async fn sync_channel_health(store: &AppStore, provider_id: &str) {
+    let Ok((_, rows)) = store
+        .channels
+        .list_model_health_scoped(Some(provider_id), 2000, 0)
+        .await
+    else {
+        return;
+    };
+    if rows.is_empty() {
+        return;
+    }
+    let ok = rows.iter().any(|r| r.status == "healthy");
+    let bad = rows.iter().any(|r| r.status != "healthy");
+    let status = if ok && bad {
+        "degraded"
+    } else if ok {
+        "healthy"
+    } else {
+        "unhealthy"
+    };
+    if store
+        .channels
+        .record_health_ping(provider_id, status)
+        .await
+        .is_err()
+    {
+        return;
+    }
+    crate::channel::registry::shared()
+        .cached()
+        .set_health(provider_id, status);
 }
 
 /// Background loop: every MODEL_TEST_INTERVAL_SECS, probe every active

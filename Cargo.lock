@@ -62,7 +62,7 @@ dependencies = [
 
 [[package]]
 name = "aikun"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "aikun-admin",
  "aikun-channels",
@@ -103,6 +103,7 @@ dependencies = [
  "async-trait",
  "axum",
  "chrono",
+ "reqwest",
  "serde_json",
  "tokio",
  "tracing",

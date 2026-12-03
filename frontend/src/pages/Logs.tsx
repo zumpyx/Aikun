@@ -40,11 +40,12 @@ const TIME_RANGES: [string, string, number][] = [
   ['30d', '最近 30 天', 2_592_000_000],
 ]
 
-function useFilterQuery(model: string, user: string, status: string, time: string, isAdmin: boolean) {
+function useFilterQuery(model: string, user: string, apiKey: string, status: string, time: string, isAdmin: boolean) {
   let q = ''
   if (model) q += '&model=' + encodeURIComponent(model)
   if (status) q += '&success=' + status
   if (isAdmin && user) q += '&user_id=' + encodeURIComponent(user)
+  if (apiKey) q += '&api_key_id=' + encodeURIComponent(apiKey)
   const ms = TIME_RANGES.find(([v]) => v === time)?.[2] ?? 0
   if (ms > 0) q += '&since=' + encodeURIComponent(new Date(Date.now() - ms).toISOString())
   return q
@@ -54,10 +55,11 @@ export default function Logs() {
   const { isAdmin } = useAuth()
   const [model, setModel] = useState('')
   const [user, setUser] = useState('')
+  const [apiKey, setApiKey] = useState('')
   const [status, setStatus] = useState('')
   const [time, setTime] = useState('')
-  const [applied, setApplied] = useState({ model: '', user: '', status: '', time: '' })
-  const fq = useFilterQuery(applied.model, applied.user, applied.status, applied.time, isAdmin)
+  const [applied, setApplied] = useState({ model: '', user: '', apiKey: '', status: '', time: '' })
+  const fq = useFilterQuery(applied.model, applied.user, applied.apiKey, applied.status, applied.time, isAdmin)
 
   const models = useQuery({
     queryKey: ['v1-models'],
@@ -68,6 +70,16 @@ export default function Logs() {
     queryKey: ['users'],
     queryFn: async () => (await api<Page<{ id: string; username: string }>>('GET', '/api/users')).data.items ?? [],
     enabled: isAdmin,
+  })
+  const keys = useQuery({
+    queryKey: ['api-keys-for-logs', isAdmin ? (user || 'none') : 'me'],
+    queryFn: async () => {
+      const path = isAdmin && user
+        ? `/api/api-keys?limit=200&user_id=${encodeURIComponent(user)}`
+        : '/api/api-keys?limit=200'
+      return (await api<Page<{ id: string; name: string; key: string }>>('GET', path)).data.items ?? []
+    },
+    enabled: !isAdmin || Boolean(user),
   })
   const stats = useQuery({
     queryKey: ['log-stats', fq],
@@ -106,12 +118,19 @@ export default function Logs() {
           {isAdmin && (
             <div className="min-w-40 flex-1 space-y-1">
               <Label>用户</Label>
-              <select className="h-8 w-full rounded-md border border-border bg-card px-2 text-sm" value={user} onChange={(e) => setUser(e.target.value)}>
+              <select className="h-8 w-full rounded-md border border-border bg-card px-2 text-sm" value={user} onChange={(e) => { setUser(e.target.value); setApiKey('') }}>
                 <option value="">全部用户</option>
                 {(users.data ?? []).map((u) => <option key={u.id} value={u.id}>{u.username}</option>)}
               </select>
             </div>
           )}
+          <div className="min-w-40 flex-1 space-y-1">
+            <Label>API Key</Label>
+            <select className="h-8 w-full rounded-md border border-border bg-card px-2 text-sm" value={apiKey} onChange={(e) => setApiKey(e.target.value)} disabled={isAdmin && !user}>
+              <option value="">{isAdmin && !user ? '先选用户' : '全部 Key'}</option>
+              {(keys.data ?? []).map((k) => <option key={k.id} value={k.id}>{k.name} ({k.key})</option>)}
+            </select>
+          </div>
           <div className="min-w-32 space-y-1">
             <Label>状态</Label>
             <select className="h-8 w-full rounded-md border border-border bg-card px-2 text-sm" value={status} onChange={(e) => setStatus(e.target.value)}>
@@ -126,7 +145,7 @@ export default function Logs() {
               {TIME_RANGES.map(([v, label]) => <option key={v} value={v}>{label}</option>)}
             </select>
           </div>
-          <Button size="sm" className="h-8" onClick={() => setApplied({ model, user, status, time })}>筛选</Button>
+          <Button size="sm" className="h-8" onClick={() => setApplied({ model, user, apiKey, status, time })}>筛选</Button>
         </CardContent>
       </Card>
       {s && (

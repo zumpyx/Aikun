@@ -16,6 +16,8 @@ type PoolItem = { id: string; name: string; url: string; note: string }
 export default function ProxyPool() {
   const qc = useQueryClient()
   const [addOpen, setAddOpen] = useState(false)
+  const [editing, setEditing] = useState<PoolItem | null>(null)
+  const [testingId, setTestingId] = useState<string | null>(null)
 
   const list = useQuery({
     queryKey: ['proxy-pool'],
@@ -31,6 +33,21 @@ export default function ProxyPool() {
       } else sonnerToast.error(errMsg(r))
     },
   })
+
+  const testOne = async (p: PoolItem) => {
+    setTestingId(p.id)
+    try {
+      const r = await api<{ ok: boolean; latency_ms: number; error?: string | null }>('POST', `/api/proxies/${p.id}`, undefined, 20000)
+      if (!r.ok) {
+        sonnerToast.error(errMsg(r))
+        return
+      }
+      if (r.data.ok) sonnerToast.success(`「${p.name}」连通,${r.data.latency_ms}ms`)
+      else sonnerToast.error(`「${p.name}」不通:${r.data.error || '未知错误'}`)
+    } finally {
+      setTestingId(null)
+    }
+  }
 
   const items = list.data?.items ?? []
 
@@ -64,10 +81,16 @@ export default function ProxyPool() {
                     <TD className="font-mono text-xs">{maskUrl(p.url)}</TD>
                     <TD className="text-xs text-muted-foreground">{p.note || '-'}</TD>
                     <TD>
-                      <Button size="sm" variant="outline"
-                        onClick={() => { if (confirm(`确定删除代理「${p.name}」吗?(存量渠道不受影响)`)) del.mutate(p.id) }}>
-                        删除
-                      </Button>
+                      <div className="flex flex-wrap gap-1.5">
+                        <Button size="sm" variant="outline" disabled={testingId === p.id} onClick={() => void testOne(p)}>
+                          {testingId === p.id ? '测试中…' : '测试'}
+                        </Button>
+                        <Button size="sm" variant="outline" onClick={() => setEditing(p)}>编辑</Button>
+                        <Button size="sm" variant="outline"
+                          onClick={() => { if (confirm(`确定删除代理「${p.name}」吗?(存量渠道不受影响)`)) del.mutate(p.id) }}>
+                          删除
+                        </Button>
+                      </div>
                     </TD>
                   </TR>
                 ))}
@@ -77,7 +100,8 @@ export default function ProxyPool() {
         </CardContent>
       </Card>
 
-      {addOpen && <AddModal onOpenChange={setAddOpen} />}
+      {addOpen && <ProxyModal onOpenChange={setAddOpen} />}
+      {editing && <ProxyModal initial={editing} onOpenChange={() => setEditing(null)} />}
     </div>
   )
 }
@@ -87,23 +111,25 @@ function maskUrl(url: string): string {
   return url.replace(/(:\/\/[^:\/]+:)[^@]+@/, '$1***@')
 }
 
-function AddModal({ onOpenChange }: { onOpenChange: (v: boolean) => void }) {
+function ProxyModal({ initial, onOpenChange }: { initial?: PoolItem; onOpenChange: (v: boolean) => void }) {
   const qc = useQueryClient()
-  const [name, setName] = useState('')
-  const [url, setUrl] = useState('')
-  const [note, setNote] = useState('')
+  const [name, setName] = useState(initial?.name ?? '')
+  const [url, setUrl] = useState(initial?.url ?? '')
+  const [note, setNote] = useState(initial?.note ?? '')
   const [busy, setBusy] = useState(false)
+  const editing = Boolean(initial)
 
   const submit = async () => {
     if (!name.trim()) return sonnerToast.error('请填写名称')
     if (!url.trim()) return sonnerToast.error('请填写 URL')
     setBusy(true)
     try {
-      const r = await api<PoolItem>('POST', '/api/proxies', {
-        name: name.trim(), url: url.trim(), note: note.trim(),
-      })
+      const body = { name: name.trim(), url: url.trim(), note: note.trim() }
+      const r = editing
+        ? await api<PoolItem>('PATCH', `/api/proxies/${initial!.id}`, body)
+        : await api<PoolItem>('POST', '/api/proxies', body)
       if (r.ok) {
-        sonnerToast.success(`代理「${r.data.name}」已添加`)
+        sonnerToast.success(editing ? `代理「${r.data.name}」已更新` : `代理「${r.data.name}」已添加`)
         onOpenChange(false)
         void qc.invalidateQueries({ queryKey: ['proxy-pool'] })
       } else sonnerToast.error(errMsg(r))
@@ -114,7 +140,7 @@ function AddModal({ onOpenChange }: { onOpenChange: (v: boolean) => void }) {
 
   return (
     <Dialog open onOpenChange={onOpenChange}>
-      <DialogContent title="添加代理">
+      <DialogContent title={editing ? '编辑代理' : '添加代理'}>
         <form className="space-y-3.5" onSubmit={(e) => { e.preventDefault(); void submit() }}>
           <div className="space-y-1.5">
             <label className="text-xs font-medium text-muted-foreground">名称</label>
@@ -132,7 +158,7 @@ function AddModal({ onOpenChange }: { onOpenChange: (v: boolean) => void }) {
           </div>
           <div className="flex justify-end gap-2 pt-2">
             <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>取消</Button>
-            <Button type="submit" disabled={busy}>{busy ? '添加中…' : '添加'}</Button>
+            <Button type="submit" disabled={busy}>{busy ? '保存中…' : (editing ? '保存' : '添加')}</Button>
           </div>
         </form>
       </DialogContent>

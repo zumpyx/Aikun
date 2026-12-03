@@ -591,7 +591,7 @@ fn api_key_record(row: &sidentity::ApiKeyRow) -> user_port::ApiKeyRecord {
 fn surreal_log_filters(f: &user_port::LogFilters) -> sbilling::LogFilters {
     sbilling::LogFilters {
         user_id: f.user_id.clone(),
-        api_key_id: None,
+        api_key_id: f.api_key_id.clone(),
         provider_id: None,
         model: f.model.clone(),
         success: f.success.map(|s| s == 1),
@@ -1544,6 +1544,18 @@ impl providers_port::ProviderStore for SurrealProviderStore {
             .delete_proxy(id)
             .await
             .map_err(|e| tracing::error!("SurrealProviderStore::delete_proxy: {e}"))
+    }
+
+    async fn update_proxy(
+        &self,
+        id: &str,
+        patch: &aikun_store::surreal::channels_store::ProxyUpdate,
+    ) -> Result<Option<aikun_store::surreal::channels_store::ProxyRow>, ()> {
+        self.store
+            .channels
+            .update_proxy(id, patch)
+            .await
+            .map_err(|e| tracing::error!("SurrealProviderStore::update_proxy: {e}"))
     }
 
     async fn list_proxies(

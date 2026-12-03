@@ -169,10 +169,22 @@ pub trait AdminApi: Send + Sync + 'static {
     ///
     /// `POST /api/proxies`
     async fn admin_create_proxy(&self, body: CreateProxyRequest) -> AdminCreateProxyResponse;
+    /// 编辑代理
+    ///
+    /// `PATCH /api/proxies/{id}`
+    async fn admin_update_proxy(
+        &self,
+        id: String,
+        body: UpdateProxyRequest,
+    ) -> AdminUpdateProxyResponse;
     /// 删除代理
     ///
     /// `DELETE /api/proxies/{id}`
     async fn admin_delete_proxy(&self, id: String) -> AdminDeleteProxyResponse;
+    /// 测试代理连通性
+    ///
+    /// `POST /api/proxies/{id}`
+    async fn admin_test_proxy(&self, id: String) -> AdminTestProxyResponse;
     /// 读缓存的账号信息(零上游调用)
     ///
     /// `GET /api/providers/{id}/zcode/account-info`
@@ -413,6 +425,7 @@ pub trait UserApi: Send + Sync + 'static {
         model: ::std::option::Option<String>,
         success: ::std::option::Option<ListLogsSuccess>,
         user_id: ::std::option::Option<String>,
+        api_key_id: ::std::option::Option<String>,
         since: ::std::option::Option<String>,
     ) -> ListLogsResponse;
     /// 日志统计(与列表共用筛选条件)
@@ -423,6 +436,7 @@ pub trait UserApi: Send + Sync + 'static {
         model: ::std::option::Option<String>,
         success: ::std::option::Option<GetLogStatsSuccess>,
         user_id: ::std::option::Option<String>,
+        api_key_id: ::std::option::Option<String>,
         since: ::std::option::Option<String>,
     ) -> GetLogStatsResponse;
     /// 钱包:本人余额 + 近 30 天消费分析

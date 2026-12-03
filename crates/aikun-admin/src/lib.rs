@@ -244,6 +244,19 @@ impl AdminApi for AdminService {
     ) -> aikun_openapi::openapi::server::errors::AdminDeleteProxyResponse {
         self.providers.admin_delete_proxy(id).await
     }
+    async fn admin_update_proxy(
+        &self,
+        id: String,
+        body: aikun_openapi::openapi::types::UpdateProxyRequest,
+    ) -> aikun_openapi::openapi::server::errors::AdminUpdateProxyResponse {
+        self.providers.admin_update_proxy(id, body).await
+    }
+    async fn admin_test_proxy(
+        &self,
+        id: String,
+    ) -> aikun_openapi::openapi::server::errors::AdminTestProxyResponse {
+        self.providers.admin_test_proxy(id).await
+    }
     async fn admin_zcode_account_info(
         &self,
         id: String,

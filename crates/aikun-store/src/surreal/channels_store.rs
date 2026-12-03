@@ -87,6 +87,14 @@ pub struct NewProxyRow {
     pub note: String,
 }
 
+/// 代理池部分更新。`None` 表示该列不改。
+#[derive(Debug, Clone, Default)]
+pub struct ProxyUpdate {
+    pub name: Option<String>,
+    pub url: Option<String>,
+    pub note: Option<String>,
+}
+
 /// 代理池行(渠道 proxy_url 引用其 URL 值,不外键)。
 #[derive(Debug, Clone)]
 pub struct ProxyRow {
@@ -322,6 +330,16 @@ pub trait ChannelStore: Send + Sync {
 
     /// 代理池:按 id 删除,返回是否存在。
     async fn delete_proxy(&self, id: &str) -> Result<bool, StoreError>;
+
+    /// 代理池:部分更新。`Ok(None)` = 不存在。
+    async fn update_proxy(
+        &self,
+        id: &str,
+        patch: &ProxyUpdate,
+    ) -> Result<Option<ProxyRow>, StoreError>;
+
+    /// 代理池:按 id 读取。
+    async fn find_proxy(&self, id: &str) -> Result<Option<ProxyRow>, StoreError>;
 
     /// 代理池:全量(小表,名称序)。
     async fn list_proxies(&self) -> Result<Vec<ProxyRow>, StoreError>;
@@ -1774,6 +1792,49 @@ impl ChannelStore for SurrealChannels {
             url: row.url,
             note: row.note,
         }))
+    }
+
+    async fn update_proxy(
+        &self,
+        id: &str,
+        patch: &ProxyUpdate,
+    ) -> Result<Option<ProxyRow>, StoreError> {
+        let Some(current) = self.find_proxy(id).await? else {
+            return Ok(None);
+        };
+        let name = patch.name.clone().unwrap_or(current.name);
+        let url = patch.url.clone().unwrap_or(current.url);
+        let note = patch.note.clone().unwrap_or(current.note);
+        let mut res = self
+            .handle
+            .db()
+            .query(
+                "UPDATE type::record('proxy', $id) SET name = $name, url = $url, note = $note RETURN AFTER;",
+            )
+            .bind(("id", id))
+            .bind(("name", name))
+            .bind(("url", url))
+            .bind(("note", note))
+            .await
+            .map_err(qerr)?
+            .check()
+            .map_err(qerr)?;
+        let rows: Vec<serde_json::Value> = res.take(0).map_err(qerr)?;
+        Ok(rows.first().and_then(proxy_from_json))
+    }
+
+    async fn find_proxy(&self, id: &str) -> Result<Option<ProxyRow>, StoreError> {
+        let mut res = self
+            .handle
+            .db()
+            .query("SELECT id, name, url, note FROM proxy WHERE id = type::record('proxy', $id) LIMIT 1;")
+            .bind(("id", id))
+            .await
+            .map_err(qerr)?
+            .check()
+            .map_err(qerr)?;
+        let rows: Vec<serde_json::Value> = res.take(0).map_err(qerr)?;
+        Ok(rows.first().and_then(proxy_from_json))
     }
 
     async fn delete_proxy(&self, id: &str) -> Result<bool, StoreError> {

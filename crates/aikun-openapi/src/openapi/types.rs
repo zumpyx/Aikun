@@ -2936,6 +2936,17 @@ pub struct ProxyJsonObject {
     pub additional_properties: std::collections::BTreeMap<String, serde_json::Value>,
 }
 #[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ProxyTestResult {
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        default,
+        deserialize_with = "tri_state_serde::deserialize"
+    )]
+    pub error: Option<Option<String>>,
+    pub latency_ms: i64,
+    pub ok: bool,
+}
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct RedeemRequest {
     ///输入允许小写/多空格;服务端去空白 + 转大写
     pub code: String,
@@ -2999,6 +3010,15 @@ pub struct UpdateApiKeyRequest {
     /// Additional properties not explicitly defined in the schema
     #[serde(flatten)]
     pub additional_properties: std::collections::BTreeMap<String, serde_json::Value>,
+}
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct UpdateProxyRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
 }
 /**创建:model 必填;价格缺省为 0。
 更新:部分语义;cached_price 三态 —— 字段缺省 = 不改动,

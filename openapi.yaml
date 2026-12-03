@@ -1164,6 +1164,13 @@ paths:
           description: 仅 admin 生效;普通用户强制过滤为自己
           schema:
             type: string
+        - name: api_key_id
+          in: query
+          description: |
+            按 API key 的 id 精确过滤。普通用户即使传入他人的 key,
+            仍被强制限制在自己的日志里,看不到别人的记录。
+          schema:
+            type: string
         - name: since
           in: query
           description: |
@@ -1219,6 +1226,11 @@ paths:
         - name: user_id
           in: query
           description: 仅 admin 生效
+          schema:
+            type: string
+        - name: api_key_id
+          in: query
+          description: 同 GET /api/logs 的 api_key_id
           schema:
             type: string
         - name: since
@@ -1993,17 +2005,70 @@ paths:
           $ref: '#/components/responses/Forbidden'
 
   /api/proxies/{id}:
+    parameters:
+      - $ref: '#/components/parameters/ResourceId'
+    patch:
+      tags: [Admin]
+      operationId: adminUpdateProxy
+      summary: 编辑代理
+      description: |
+        部分更新 name / url / note。url 若出现必须带合法 scheme。
+        只改池内条目;已拷贝到渠道的 proxy_url 不会跟着变。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateProxyRequest'
+      responses:
+        '200':
+          description: 更新后的代理
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProxyPoolItem'
+        '400':
+          description: 没有可更新字段,或 url scheme 非法
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
     delete:
       tags: [Admin]
       operationId: adminDeleteProxy
       summary: 删除代理
       description: |
         仅删池内条目;已引用该 URL 的渠道不受影响(proxy_url 是拷贝值)。
-      parameters:
-        - $ref: '#/components/parameters/ResourceId'
       responses:
         '204':
           description: 已删除
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+    post:
+      tags: [Admin]
+      operationId: adminTestProxy
+      summary: 测试代理连通性
+      description: |
+        经该代理访问一个公网地址,返回是否连通和耗时。
+        代理不存在为 404;连通失败仍是 200,ok=false 带 error。
+      x-action: test
+      responses:
+        '200':
+          description: 测试已执行
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProxyTestResult'
         '404':
           $ref: '#/components/responses/NotFound'
         '401':
@@ -4471,6 +4536,25 @@ components:
         url: {type: string}
         note: {type: string}
       required: [name, url]
+      additionalProperties: false
+
+    UpdateProxyRequest:
+      type: object
+      properties:
+        name: {type: string}
+        url: {type: string}
+        note: {type: string}
+      additionalProperties: false
+
+    ProxyTestResult:
+      type: object
+      properties:
+        ok: {type: boolean}
+        latency_ms: {type: integer}
+        error:
+          type: string
+          nullable: true
+      required: [ok, latency_ms]
       additionalProperties: false
 
     ZcodeAccountInfoCached:

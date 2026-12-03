@@ -26,5 +26,7 @@ chrono = { version = "0.4", features = ["serde"] }
 url = { version = "2", features = ["serde"] }
 
 serde_json = "1"
+# 代理连通性测试:经 socks5/http 代理发一次公网请求
+reqwest = { version = "0.13", default-features = false, features = ["socks", "rustls"] }
 # 日志门面(限流/内部错误可观测性)
 tracing = "0.1"

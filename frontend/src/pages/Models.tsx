@@ -1,8 +1,11 @@
 // 模型列表:/v1/models + admin 渠道健康矩阵(models.js 迁移)
-import { useQuery } from '@tanstack/react-query'
+import { useState } from 'react'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { api, type Page } from '@/lib/api'
 import { useAuth } from '@/lib/auth'
+import { sonnerToast } from '@/lib/toast'
 import { Badge } from '@/components/ui/badge'
+import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
 import { Table, TBody, TD, TH, THead, TR } from '@/components/ui/table'
 
@@ -26,14 +29,27 @@ interface HealthRow {
   error?: string | null
 }
 
+interface PriceRow {
+  model: string
+  prompt_price?: number | null
+  completion_price?: number | null
+}
+
 type CellKind = 'ok' | 'bad' | 'limited' | 'off'
 
 function cellKind(p: ProviderRow, h?: HealthRow): CellKind {
   if (!p.is_active) return 'off'
-  const err = `${h?.error ?? ''} ${p.disabled_reason ?? ''}`.toLowerCase()
-  if (err.includes('429') || err.includes('rate') || err.includes('限速') || p.health_status === 'degraded') return 'limited'
-  if (h) return h.status === 'healthy' ? 'ok' : 'bad'
+  const err = (h?.error ?? '').toLowerCase()
+  if (err.includes('429') || err.includes('rate') || err.includes('限速')) return 'limited'
+  // 有这条模型的实测就用实测。没有实测才跟渠道健康走。
+  // 渠道已被探测标成 healthy 时,不再用一条更旧的失败记录把格子画成故障。
+  if (h && h.status === 'healthy') return 'ok'
+  if (h && h.status && h.status !== 'unknown') {
+    if (p.health_status === 'healthy') return 'ok'
+    return 'bad'
+  }
   if (p.health_status === 'healthy') return 'ok'
+  if (p.health_status === 'degraded') return 'limited'
   if (p.health_status === 'down' || p.health_status === 'unhealthy') return 'bad'
   return 'off'
 }
@@ -56,8 +72,16 @@ function healthPct(p: ProviderRow, h?: HealthRow): number {
   return 0
 }
 
+function fmtPrice(n: number | null | undefined): string {
+  if (n == null || !Number.isFinite(n)) return '—'
+  return n.toLocaleString('zh-CN', { maximumFractionDigits: 4 })
+}
+
 export default function Models() {
   const { isAdmin } = useAuth()
+  const qc = useQueryClient()
+  const [testing, setTesting] = useState(false)
+  const [progress, setProgress] = useState('')
   const models = useQuery({
     queryKey: ['v1-models'],
     queryFn: async () => ((await api<{ data?: { id: string; owned_by: string }[] }>('GET', '/v1/models')).data.data ?? []),
@@ -72,6 +96,55 @@ export default function Models() {
     queryFn: async () => (await api<Page<HealthRow>>('GET', '/api/model-health')).data.items ?? [],
     enabled: isAdmin,
   })
+  const prices = useQuery({
+    queryKey: ['model-prices'],
+    queryFn: async () => {
+      const page = await api<Page<PriceRow>>('GET', '/api/models/prices?limit=500&offset=0')
+      return page.data.items ?? []
+    },
+    enabled: isAdmin,
+  })
+
+  async function testAll() {
+    const rows = providers.data ?? []
+    const jobs = rows.flatMap((p) => (p.models ?? []).map((model) => ({ id: p.id, model })))
+    if (jobs.length === 0) {
+      sonnerToast.message('没有可测的渠道模型')
+      return
+    }
+    setTesting(true)
+    let done = 0
+    let failed = 0
+    const queue = [...jobs]
+    const worker = async () => {
+      for (;;) {
+        const job = queue.shift()
+        if (!job) return
+        const r = await api<{ ok?: boolean }>(
+          'POST',
+          `/api/providers/${job.id}/model-tests`,
+          { model: job.model, message: 'Say OK', stream: false },
+          180000,
+        )
+        if (!r.ok || r.data.ok === false) failed += 1
+        done += 1
+        setProgress(`${done}/${jobs.length}`)
+      }
+    }
+    try {
+      await Promise.all([worker(), worker(), worker()])
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ['providers'] }),
+        qc.invalidateQueries({ queryKey: ['model-health'] }),
+      ])
+      sonnerToast.success(failed === 0 ? `已测 ${done} 个，全部通过` : `已测 ${done} 个，${failed} 个失败`)
+    } catch (e) {
+      sonnerToast.error(e instanceof Error ? e.message : '测试中断')
+    } finally {
+      setTesting(false)
+      setProgress('')
+    }
+  }
 
   const data = models.data ?? []
   if (models.isLoading) return <div className="py-10 text-center text-sm text-muted-foreground">加载中...</div>
@@ -101,10 +174,17 @@ export default function Models() {
   for (const p of providers.data) for (const m of p.models ?? []) (provMap[m] ??= []).push(p)
   const healthMap: Record<string, HealthRow> = {}
   for (const h of health.data ?? []) healthMap[`${h.provider_id}|${h.model}`] = h
+  const priceMap = new Map<string, PriceRow>()
+  for (const p of prices.data ?? []) priceMap.set(p.model.toLowerCase(), p)
 
   return (
     <div className="space-y-4">
-      <div><h2 className="text-xl font-bold">模型列表</h2><p className="text-sm text-muted-foreground">网关上所有可用模型</p></div>
+      <div className="flex items-start justify-between gap-3">
+        <div><h2 className="text-xl font-bold">模型列表</h2><p className="text-sm text-muted-foreground">价格与计费页同一份刊例价(元/1M tokens)</p></div>
+        <Button type="button" size="sm" disabled={testing} onClick={() => void testAll()}>
+          {testing ? `测试中 ${progress}` : '测试全部渠道模型'}
+        </Button>
+      </div>
       <div className="flex flex-wrap items-center gap-4 text-xs text-muted-foreground">
         <span className="flex items-center gap-1.5"><i className="size-2.5 rounded-[2px] bg-emerald-500" />正常</span>
         <span className="flex items-center gap-1.5"><i className="size-2.5 rounded-[2px] bg-amber-400" />限速</span>
@@ -114,13 +194,16 @@ export default function Models() {
       </div>
       <Card><CardContent className="p-0">
         <Table>
-          <THead><TR><TH className="w-[42%]">模型 ID</TH><TH>渠道健康（每个方块代表一个支持渠道）</TH></TR></THead>
+          <THead><TR><TH className="w-[28%]">模型 ID</TH><TH>输入价</TH><TH>输出价</TH><TH>渠道健康（每个方块代表一个支持渠道）</TH></TR></THead>
           <TBody>
             {data.map((m) => {
               const provs = provMap[m.id] ?? []
+              const price = priceMap.get(m.id.toLowerCase())
               return (
                 <TR key={m.id}>
                   <TD><code>{m.id}</code></TD>
+                  <TD>{fmtPrice(price?.prompt_price)}</TD>
+                  <TD>{fmtPrice(price?.completion_price)}</TD>
                   <TD>
                     {provs.length === 0 ? (
                       <span className="text-xs text-muted-foreground">无渠道</span>
