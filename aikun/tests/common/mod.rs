@@ -248,6 +248,14 @@ fn spawn_child(
     db_url: &str,
 ) -> Child {
     Command::new(env!("CARGO_BIN_EXE_aikun"))
+        // 先丢掉运行测试的机器自己的代理,再套用例显式给的环境变量。
+        // 顺序反过来会把 Kimi 直连对照用的黑洞代理也清掉。
+        .env_remove("http_proxy")
+        .env_remove("https_proxy")
+        .env_remove("all_proxy")
+        .env_remove("HTTP_PROXY")
+        .env_remove("HTTPS_PROXY")
+        .env_remove("ALL_PROXY")
         .envs(extra_env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
         .current_dir(dir)
         .env("AIKUN_HOST", format!("127.0.0.1:{}", port))
@@ -256,14 +264,6 @@ fn spawn_child(
         // 检查通道:已知密码重置 admin,登录 /api/auth/login 拿 JWT
         .env("AIKUN_RESET_ADMIN_PASSWORD", E2E_ADMIN_PASSWORD)
         .env("AIKUN_HEALTH_CHECK_INTERVAL", "3600")
-        // 被测进程要直连本机 mock 和测试库。继承 http_proxy 会把
-        // 127.0.0.1 送进代理,上游调用变成 502。
-        .env_remove("http_proxy")
-        .env_remove("https_proxy")
-        .env_remove("all_proxy")
-        .env_remove("HTTP_PROXY")
-        .env_remove("HTTPS_PROXY")
-        .env_remove("ALL_PROXY")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
