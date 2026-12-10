@@ -25,7 +25,9 @@ export function Shell({ children }: { children: React.ReactNode }) {
   const { user, version, isAdmin, logout } = useAuth()
   const nav = useNavigate()
   return (
-    <div className="flex min-h-screen">
+    // 整页固定一屏高、只让右侧主区滚动:外层用 min-h-screen 时,
+    // 内容变长会把整个容器撑高,侧栏也跟着一起滚走。
+    <div className="flex h-screen overflow-hidden">
       <aside className="flex w-[6.5rem] shrink-0 flex-col border-r border-border bg-card">
         <div className="flex items-center gap-1.5 px-2 py-4 border-b border-border">
           <div className="flex size-7 shrink-0 items-center justify-center rounded-md bg-primary text-primary-foreground">
@@ -69,7 +71,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
           {version && <div className="mt-1.5 text-center text-[10px] text-muted-foreground">v{version}</div>}
         </div>
       </aside>
-      <main className="flex-1 overflow-x-hidden p-6">{children}</main>
+      <main className="min-w-0 flex-1 overflow-y-auto overflow-x-hidden p-6">{children}</main>
     </div>
   )
 }
