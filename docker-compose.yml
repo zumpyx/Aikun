@@ -23,11 +23,55 @@ services:
       POSTGRES_USER: ${POSTGRES_USER:-aikun}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?请在 .env 中设置 POSTGRES_PASSWORD}
       POSTGRES_DB: ${POSTGRES_DB:-aikun}
-      # 排序规则用内置 C.UTF-8(字节序):与网关里显式的 COLLATE "C" 一致,
-      # 换别的 locale 会让列表顺序随数据库而变。数据校验和默认打开。
-      POSTGRES_INITDB_ARGS: "--locale-provider=builtin --locale=C.UTF-8 --data-checksums"
+      # 建库参数(只在第一次初始化时生效;之后要改只能重建集群):
+      #   builtin + C.UTF-8 —— 字节序排序,不随 glibc / ICU 升级变化(glibc locale
+      #   在发行版升级后排序可能变,索引要 REINDEX);网关里对排序敏感的地方另外
+      #   显式写了 COLLATE "C",集群默认只是兜底。
+      #   需要中文拼音这类语言敏感排序时不要重建集群,给那一列建 ICU 排序规则即可:
+      #   CREATE COLLATION zh_pinyin (provider = icu, locale = 'zh-Hans-u-co-pinyin');
+      POSTGRES_INITDB_ARGS: >-
+        --encoding=UTF8 --locale-provider=builtin --locale=C.UTF-8
+        --data-checksums --auth-host=scram-sha-256
+    # PG 18 起官方镜像的 PGDATA 是 /var/lib/postgresql/18/docker,
+    # 数据目录挂父目录 /var/lib/postgresql(挂 .../data 在 18 上不生效)
     volumes:
-      - ./pgdata:/var/lib/postgresql/data
+      - ./pgdata:/var/lib/postgresql
+    # shared_buffers 超过约 1GB 时才需要加大;/dev/shm 太小会让并行查询报错
+    shm_size: 256m
+    # 运行参数(下面这组按 2GB 内存的机器给,内存不同按注释比例缩放;不写就用默认):
+    #   shared_buffers          = 约 25% 内存
+    #   effective_cache_size    = 约 50–75% 内存
+    #   max_connections         = 50(网关连接池默认 16,留余量就够)
+    #   wal_compression=zstd    写放大降下来(Debian 构建带 zstd)
+    #   random_page_cost=1.1    SSD;机械盘保持 4
+    #   jit=off                 小查询用不上 JIT,编译开销反而更贵
+    #   fsync / synchronous_commit / full_page_writes 保持默认 on:这是计费数据
+    # command:
+    #   - postgres
+    #   - -c
+    #   - shared_buffers=512MB
+    #   - -c
+    #   - effective_cache_size=1536MB
+    #   - -c
+    #   - work_mem=8MB
+    #   - -c
+    #   - maintenance_work_mem=256MB
+    #   - -c
+    #   - max_connections=50
+    #   - -c
+    #   - wal_compression=zstd
+    #   - -c
+    #   - random_page_cost=1.1
+    #   - -c
+    #   - jit=off
+    #   - -c
+    #   - checkpoint_timeout=15min
+    #   - -c
+    #   - max_wal_size=4GB
+    #   - -c
+    #   - log_min_duration_statement=200ms
+    #   - -c
+    #   - log_checkpoints=on
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
       interval: 10s
