@@ -14,10 +14,10 @@
 //! * 跨字段校验(协议↔地址联动)、channel_kind 注册表校验;
 //! * 连通性测试不更新 EMA 延迟;model_health 实测落库 + 过滤/分页。
 //!
-//! 阶段 S 检查通道:密文形态(enc:v1: 前缀、逐 key 独立密文)不再经
-//! 数据库直连断言(SQLite 时代做法)——库内形态由 aikun-store 单测承担
+//! 检查通道:密文形态(enc:v1: 前缀、逐 key 独立密文)不再经
+//! 数据库直连断言——库内形态由 aikun-store 单测承担
 //! (crypto.rs round_trip 的同明文异密文、channels_store.rs 的密文往返,
-//! docs/surreal-migration.md §七第 2 层);e2e 锚定「api_key 永不出参 +
+//! docs/postgres-migration.md);e2e 锚定「api_key 永不出参 +
 //! key 行为可用 + 查重/批量语义」。
 
 mod common;
@@ -406,7 +406,7 @@ async fn channel_kinds_catalog_and_validation() {
     assert_eq!(list[0]["kind"], "generic");
     assert!(
         list.iter()
-            .any(|k| k["kind"] == "qoder" && k["experimental"] == true),
+            .any(|k| k["kind"] == "qoder" && k["experimental"] == false),
         "{kinds}"
     );
     assert!(list.iter().any(|k| k["kind"] == "workbuddy"));

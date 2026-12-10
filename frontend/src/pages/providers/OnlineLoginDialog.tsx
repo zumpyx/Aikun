@@ -1,12 +1,14 @@
-// 在线登录弹窗:ZCode(国内 BigModel 账号)/ MiniMax Code / Grok Build / Kimi Code。
+// 在线登录弹窗:ZCode(国内 BigModel 账号)/ MiniMax Code / Grok Build / Kimi Code /
+// WorkBuddy / Qoder(国内)。
 // init → 开授权窗 → 轮询直到渠道建好;关闭弹窗即停止轮询。接口前缀按 def.onlineLogin
-// 选(zcode / minimax / grok / kimi)。各家请求体与终态不同,不能只换前缀:
+// 选(zcode / minimax / grok / kimi / workbuddy / qoder)。各家请求体与终态不同,不能只换前缀:
 // - zcode:init 带 env,轮询多带 poll_token;过期 / 失败以 200 + status 返回;
 //   成功后渠道在后台领取免费额度;
 // - minimax:固定 3s 轮询、总超时 5 分钟;
 // - grok / kimi:设备码契约——poll 只带 flow_id;轮询间隔取 init 的 interval,并在 pending
 //   响应带回更大的 interval(slow_down)时跟着放慢;过期 / 拒绝由后端回 4xx problem,
-//   传输故障(网络 / 502)时后端保留登录流,这里下一拍重试。
+//   传输故障(网络 / 502)时后端保留登录流,这里下一拍重试;
+// - workbuddy / qoder:同属设备码式轮询(没有用户码,打开页面直接授权)。
 import { useEffect, useRef, useState } from 'react'
 import { api, errMsg, type ApiResult } from '@/lib/api'
 import { Button } from '@/components/ui/button'
@@ -51,7 +53,7 @@ export function OnlineLoginDialog({ def, onClose, onDone }: {
 }) {
   const flow = def.onlineLogin
   const isZcode = flow === 'zcode'
-  const isDevice = flow === 'grok' || flow === 'kimi'
+  const isDevice = flow === 'grok' || flow === 'kimi' || flow === 'workbuddy' || flow === 'qoder'
   // Grok Build:登录与建出的渠道走同一个出网代理,初值取内置定义(默认 7897)
   const [proxyUrl, setProxyUrl] = useState(def.defaultProxy ?? '')
   const [login, setLogin] = useState<LoginState>({ state: 'idle' })
@@ -86,6 +88,10 @@ export function OnlineLoginDialog({ def, onClose, onDone }: {
         // 一律直连,后端忽略任何代理设置;区块只做国内站
         r = await api<LoginInit>('POST', '/api/providers/kimi/login-init', { region: 'cn' }, OAUTH_API_MS)
         break
+      case 'workbuddy':
+      case 'qoder':
+        r = await api<LoginInit>('POST', `/api/providers/${flow}/login-init`, {}, OAUTH_API_MS)
+        break
       default:
         setLogin({ state: 'error', message: '该类型不支持在线登录' })
         return
@@ -102,7 +108,7 @@ export function OnlineLoginDialog({ def, onClose, onDone }: {
       authorizeUrl: init.authorize_url,
       message: isZcode
         ? `已打开授权窗口(智谱 BigModel 账号),完成授权后自动创建渠道并领取免费额度…`
-        : `已打开授权窗口,用户码 ${init.user_code ?? '-'},完成后自动创建渠道`,
+        : `已打开授权窗口${init.user_code ? `,用户码 ${init.user_code}` : ''},完成后自动创建渠道`,
     })
     // 轮询间隔与总超时:设备码流程用 init 返回的 interval / expires_in(多给 30s 余量),
     // 其余沿用固定 3s / 5 分钟。pollMs 之后还会随 pending 响应里的 interval 调整。

@@ -16,7 +16,7 @@ use aikun_openapi::openapi::types::{
 };
 use async_trait::async_trait;
 
-use aikun_store::surreal::channels_store::ProxyTaskRow;
+use aikun_store::postgres::channels_store::ProxyTaskRow;
 
 use super::{
     AdminProvidersService, ProviderCandidate, insert_checked, to_api_provider, validate_candidate,

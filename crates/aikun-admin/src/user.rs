@@ -139,8 +139,8 @@ fn store_down(status: u16) -> Problem {
 // DbUserStore)实现本端口;业务编排(权限分叉、分页 clamp、校验、限流、
 // 信封映射)在本 crate。SQL 语义逐条迁自旧 handler,见各方法文档。
 
-/// 出参视角的用户行(getCurrentUser)。时间字段是库内原文
-/// (`YYYY-MM-DD HH:MM:SS` 或 RFC3339),出参统一经 `sqlite_utc` 转换。
+/// 出参视角的用户行(getCurrentUser)。时间字段是库内原文(RFC3339),
+/// 出参统一经 `parse_db_time` 规范化。
 pub struct UserBalanceRecord {
     pub id: String,
     pub username: String,
@@ -161,7 +161,7 @@ pub struct ApiKeyRecord {
     pub key_suffix: String,
     pub name: String,
     pub is_active: bool,
-    /// 库内原文(RFC3339 / SQLite datetime 混存),出参经宽松解析转换
+    /// 库内原文(RFC3339),出参时转换
     pub last_used_at: Option<String>,
     pub expires_at: Option<String>,
     /// JSON array 文本
@@ -259,11 +259,9 @@ pub struct WalletSnapshot {
 /// 每模型单价三元组(prompt, completion, cached;每 1M tokens,元)。
 pub type PriceTriple = (f64, f64, Option<f64>);
 
-/// 过渡期 User tag 存储端口(装配层实现,复用二进制 db 模块;适配器写
-/// main.rs,由集成工人装配)。`Err(())` = 存储不可用(如连接锁中毒)。
-/// 阶段 S async 化(docs/surreal-migration.md §六):端口随装配适配器
-/// 翻转 `#[async_trait]`;纯计算方法(generate_api_key_material /
-/// hash_code)保持 sync。
+/// User tag 存储端口(由 main.rs 的适配器实现)。`Err(())` = 存储不可用。
+/// 纯计算方法(generate_api_key_material / hash_code)保持 sync,其余
+/// 都是 async。
 #[allow(clippy::result_unit_err)]
 #[async_trait::async_trait]
 pub trait UserStore: Send + Sync + 'static {
@@ -387,21 +385,21 @@ fn opaque_id(s: &Option<String>) -> Option<Option<i64>> {
     Some(s.as_deref().and_then(|v| v.parse::<i64>().ok()))
 }
 
-/// 可空时间列(SQLite datetime / RFC3339 混存)→ 显式 null 或解析值;
+/// 可空时间列(RFC3339)→ 显式 null 或解析值;
 /// 解析失败的存量脏数据按 null 出(创建/更新路径已保证可解析)。
-fn opt_sqlite_time(s: &Option<String>) -> Option<Option<chrono::DateTime<chrono::Utc>>> {
+fn opt_db_time(s: &Option<String>) -> Option<Option<chrono::DateTime<chrono::Utc>>> {
     Some(s.as_deref().and_then(parse_expiry))
 }
 
 /// 出参视角的 key 映射(key 恒掩码;时间为 RFC3339)。
 fn to_api_key(rec: &ApiKeyRecord) -> ApiKey {
     ApiKey {
-        created_at: crate::sqlite_utc(&rec.created_at),
-        expires_at: opt_sqlite_time(&rec.expires_at),
+        created_at: crate::parse_db_time(&rec.created_at),
+        expires_at: opt_db_time(&rec.expires_at),
         id: rec.id.clone(),
         is_active: rec.is_active,
         key: mask_api_key(&rec.key_suffix),
-        last_used_at: opt_sqlite_time(&rec.last_used_at),
+        last_used_at: opt_db_time(&rec.last_used_at),
         max_concurrent: Some(rec.max_concurrent),
         models: serde_json::from_str(&rec.models_json).unwrap_or_default(),
         name: rec.name.clone(),
@@ -419,7 +417,7 @@ fn to_api_log(rec: LogRecord) -> RequestLog {
         cached_tokens: Some(rec.cached_tokens),
         completion_tokens: Some(rec.completion_tokens),
         cost: micro_to_yuan(rec.cost_micro),
-        created_at: crate::sqlite_utc(&rec.created_at),
+        created_at: crate::parse_db_time(&rec.created_at),
         error_message: Some(rec.error_message),
         id: rec.id,
         latency_ms: Some(rec.latency_ms),
@@ -550,7 +548,7 @@ impl<S: UserStore> UserApi for UserService<S> {
         match found {
             Some(rec) => GetCurrentUserResponse::Ok(UserWithBalance {
                 balance: micro_to_yuan(rec.balance_micro),
-                created_at: crate::sqlite_utc(&rec.created_at),
+                created_at: crate::parse_db_time(&rec.created_at),
                 display_name: rec.display_name,
                 id: rec.id,
                 is_active: rec.is_active,
@@ -558,7 +556,7 @@ impl<S: UserStore> UserApi for UserService<S> {
                     "admin" => UserRole::Admin,
                     _ => UserRole::User,
                 },
-                updated_at: crate::sqlite_utc(&rec.updated_at),
+                updated_at: crate::parse_db_time(&rec.updated_at),
                 username: rec.username,
             }),
             None => GetCurrentUserResponse::NotFound(problem(404, "not_found", "资源不存在")),
@@ -649,13 +647,13 @@ impl<S: UserStore> UserApi for UserService<S> {
         };
         match self.store.insert_api_key(&row).await.ok() {
             Some(rec) => CreateApiKeyResponse::Created(ApiKeyCreated {
-                created_at: crate::sqlite_utc(&rec.created_at),
-                expires_at: opt_sqlite_time(&rec.expires_at),
+                created_at: crate::parse_db_time(&rec.created_at),
+                expires_at: opt_db_time(&rec.expires_at),
                 id: rec.id,
                 is_active: rec.is_active,
                 // 完整明文仅此一次返回
                 key,
-                last_used_at: opt_sqlite_time(&rec.last_used_at),
+                last_used_at: opt_db_time(&rec.last_used_at),
                 max_concurrent: Some(rec.max_concurrent),
                 models: serde_json::from_str(&rec.models_json).unwrap_or_default(),
                 name: rec.name,

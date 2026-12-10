@@ -4,7 +4,7 @@
 import type { ProviderDetail } from './types'
 
 /** 在线登录走的接口:/api/providers/<前缀>/login-init 与 login-poll。 */
-export type OnlineLoginFlow = 'zcode' | 'minimax' | 'grok' | 'kimi'
+export type OnlineLoginFlow = 'zcode' | 'minimax' | 'grok' | 'kimi' | 'workbuddy' | 'qoder'
 
 export interface BuiltinDef {
   /** 分区 id,同时是类型选择卡片的主键 */
@@ -136,6 +136,50 @@ export const GROK_BUILD: BuiltinDef = {
   loginNote: '需 SuperGrok 或 X Premium+ 订阅;在打开的 x.ai 页面授权。凭证不要与官方 Grok CLI 共用(refresh token 轮换会互踢)。',
 }
 
+export const WORKBUDDY_CN: BuiltinDef = {
+  id: 'workbuddy',
+  kind: 'workbuddy',
+  label: 'WorkBuddy（国内）',
+  desc: '腾讯 WorkBuddy / CodeBuddy：在线登录；个人号签到、连登、猫猫旅行',
+  name: 'WorkBuddy 订阅·国内',
+  website_url: 'https://www.workbuddy.cn',
+  docs_url: 'https://www.workbuddy.cn',
+  protocols: ['openai'],
+  default_protocol: 'openai',
+  openai_base_url: 'https://www.workbuddy.cn',
+  anthropic_base_url: '',
+  keyPlaceholder: 'WorkBuddy refresh token，每行一个',
+  hint: '只接国内站 www.workbuddy.cn。推荐在线登录。手填时 API Key 填 refresh token，不要填 access token。企业号和静态 Key 可以对话，但没有个人活动。',
+  note: '[国内] 手动添加',
+  defaultModels: ['deepseek-v4.1-flash', 'glm-5.3', 'glm-5.2', 'kimi-k3', 'hy4-preview', 'minimax-m3'],
+  batchKeys: true,
+  onlineLogin: 'workbuddy',
+  credentialLabel: 'refresh token',
+  loginNote: '在打开的腾讯页面用国内账号授权。授权成功后渠道保存 refresh token，access token 由网关续期。',
+}
+
+export const QODER_CN: BuiltinDef = {
+  id: 'qoder',
+  kind: 'qoder',
+  label: 'Qoder（国内）',
+  desc: 'Qoder 国内订阅：在线登录或粘贴 drt- / pt-；只领取已可领的活动',
+  name: 'Qoder 订阅·国内',
+  website_url: 'https://qoder.com.cn',
+  docs_url: 'https://qoder.com.cn',
+  protocols: ['openai'],
+  default_protocol: 'openai',
+  openai_base_url: 'https://gateway.qoder.com.cn',
+  anthropic_base_url: '',
+  keyPlaceholder: 'drt- 开头的 refresh token，或 pt- 个人令牌，每行一个',
+  hint: '只接国内站 qoder.com.cn。推荐在线登录。手填 drt- refresh token 或 pt- 个人令牌。网关不代做桌面任务，只领取已经可领的积分、兑换码和 Pro 包。',
+  note: '[国内] 手动添加',
+  defaultModels: ['Qwen3.8-Max', 'Qwen3.7-Max', 'DeepSeek-V4-Pro', 'GLM-5.3', 'Kimi-K3', 'Auto'],
+  batchKeys: true,
+  onlineLogin: 'qoder',
+  credentialLabel: 'refresh token 或 PAT',
+  loginNote: '在打开的 qoder.com.cn 页面授权。国际站 qoder.com 不能用这个入口。',
+}
+
 export const DEEPSEEK: BuiltinDef = {
   id: 'deepseek',
   kind: 'deepseek',
@@ -154,21 +198,18 @@ export const DEEPSEEK: BuiltinDef = {
 }
 
 /** 已支持的内置应用:每个一页区块,顺序即页面顺序。 */
-export const BUILTINS: readonly BuiltinDef[] = [ZCODE_CN, MINIMAX_CN, KIMI_CN, GROK_BUILD, DEEPSEEK]
+export const BUILTINS: readonly BuiltinDef[] = [ZCODE_CN, MINIMAX_CN, KIMI_CN, WORKBUDDY_CN, QODER_CN, GROK_BUILD, DEEPSEEK]
 
 /** 凭证由网关托管的订阅类型:渠道 api_key 存的是 OAuth refresh token,access token
  * 由网关按需换发。refresh token 每次换发都轮换——表单里不能拿用户粘贴的那份去
  * 换发(换完粘贴的这份就作废、新值又没处落库,渠道一建好就是死凭证)。所以这几类
  * 在表单里不拉模型,用内置默认目录建渠道;建好后在「详情」里带 provider_id 拉取
  * (那一步由网关换发并把轮换后的新值写回渠道)。 */
-export const OAUTH_MANAGED_KINDS: readonly string[] = ['grok-build', 'kimi-code', 'minimax-code']
+export const OAUTH_MANAGED_KINDS: readonly string[] = ['grok-build', 'kimi-code', 'minimax-code', 'workbuddy', 'qoder']
 export const isOAuthManaged = (kind?: string | null) => OAUTH_MANAGED_KINDS.includes((kind ?? '').trim())
 
-/** 待接入的内置应用:类型选择里可见,暂不能添加。 */
-export const COMING_SOON: readonly { id: string; label: string; hint: string }[] = [
-  { id: 'workbuddy', label: 'WorkBuddy', hint: '订阅协议尚未接入,待接入后开放' },
-  { id: 'qoder', label: 'Qoder', hint: '订阅协议尚未接入,待接入后开放' },
-]
+/** 待接入的内置应用。国内 WorkBuddy / Qoder 已开放，这里先留空。 */
+export const COMING_SOON: readonly { id: string; label: string; hint: string }[] = []
 
 /** 通用表单的常用地址:点一下填好协议 / Base URL / 名称,字段仍可改。 */
 export interface QuickFill {
@@ -224,7 +265,7 @@ export const isCnKimi = (p: ProviderDetail) =>
 const isLegacyDeepSeek = (p: ProviderDetail) =>
   norm(p.openai_base_url) === DEEPSEEK.openai_base_url && !norm(p.anthropic_base_url)
 
-export type SectionId = 'zcode-cn' | 'minimax-code-cn' | 'kimi-code-cn' | 'grok-build' | 'deepseek' | 'other' | 'custom'
+export type SectionId = 'zcode-cn' | 'minimax-code-cn' | 'kimi-code-cn' | 'workbuddy' | 'qoder' | 'grok-build' | 'deepseek' | 'other' | 'custom'
 
 /** 渠道归属的区块。每个渠道必有归属——旧实现里 WorkBuddy / Qoder、未带国内
  * 标记的 MiniMax 在哪一组都匹配不上,页面上直接看不见。 */
@@ -234,6 +275,8 @@ export function sectionOf(p: ProviderDetail): SectionId {
   if (kind === 'minimax-code') return isCnMiniMax(p) ? 'minimax-code-cn' : 'other'
   // Kimi Code 只有国内站有添加入口;国际站渠道(导入或接口建的)归「其他」
   if (kind === 'kimi-code') return isCnKimi(p) ? 'kimi-code-cn' : 'other'
+  if (kind === 'workbuddy') return 'workbuddy'
+  if (kind === 'qoder') return 'qoder'
   if (kind === 'grok-build') return 'grok-build'
   if (kind === 'deepseek' || (!kind && isLegacyDeepSeek(p))) return 'deepseek'
   if (!kind || kind === 'generic') return 'custom'
@@ -250,6 +293,8 @@ export function typeLabel(p: ProviderDetail): string {
   if (kind === 'zcode') return isDomestic(p) ? 'ZCode 国内' : 'ZCode 国际'
   if (kind === 'minimax-code') return isCnMiniMax(p) ? 'MiniMax Code 国内' : 'MiniMax Code 国际'
   if (kind === 'kimi-code') return isCnKimi(p) ? 'Kimi Code 国内' : 'Kimi Code 国际'
+  if (kind === 'workbuddy') return 'WorkBuddy 国内'
+  if (kind === 'qoder') return 'Qoder 国内'
   if (kind === 'grok-build') return 'Grok Build'
   if (kind === 'zai-plan') return 'Z.ai Coding Plan'
   if (kind === 'bigmodel-plan') return 'BigModel Coding Plan'

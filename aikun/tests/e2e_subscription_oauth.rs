@@ -24,6 +24,13 @@
 //! * K5:环境代理要同时设 HTTP_PROXY / HTTPS_PROXY / ALL_PROXY——reqwest 只拿
 //!   HTTPS_PROXY 管 https 目标,模拟上游是 http,单设它连非直连客户端都劫持不了,
 //!   什么也证明不了;另配一条 generic 渠道当对照,证明环境代理确实会劫持非直连客户端。
+//!
+//! WorkBuddy / Qoder（国内站）也在这里，用例编号 W1–W7 与 Q1–Q6：
+//! * 上游根由 AIKUN_WORKBUDDY_API_BASE、AIKUN_WORKBUDDY_AUTH_BASE、AIKUN_QODER_GATEWAY、
+//!   AIKUN_QODER_OPENAPI、AIKUN_QODER_SITE 指到同一个模拟服务。不设的话，token 刷新
+//!   与对话打的是写死的官方地址——测试会带着假凭证敲真实上游。
+//! * 两家的对话上游恒为 SSE：WorkBuddy 回标准 OpenAI chunk；Qoder 每帧包一层
+//!   `statusCodeValue` 信封，请求体按官方字母表编码并带 COSY 签名。
 
 mod common;
 
@@ -39,6 +46,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::any,
 };
+use base64::Engine as _;
 use common::{TestApp, openai_completion, wait_success_log};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -64,6 +72,22 @@ const RELOGIN_HINT: &str = "登录已失效,请重新在线登录";
 /// 模拟上游的模型目录(两家布局不同,按路径前缀区分)。
 const GROK_MODELS: [&str; 3] = ["grok-4.6", "grok-4.20", "grok-4.3"];
 const KIMI_MODELS: [&str; 4] = ["kimi-for-coding", "k3", "k3-256k", "k3.1-pro"];
+/// WorkBuddy 登录建出的渠道自带的模型目录。
+const WORKBUDDY_MODELS: [&str; 6] = [
+    "deepseek-v4.1-flash",
+    "glm-5.3",
+    "glm-5.2",
+    "kimi-k3",
+    "hy4-preview",
+    "minimax-m3",
+];
+/// Qoder 的公开 client_id 与对话端点(适配器里的常量;这里写字面量,断言才有独立性)。
+const QODER_CLIENT_ID: &str = "1c5e33e1-364d-4ce6-b02c-acaa81274a5c";
+const QODER_CHAT: &str = "/algo/api/v2/service/pro/sse/agent_chat_generation";
+/// Qoder 请求体的自定义字母表(与被测代码是同一张表;解码器在这里独立实现,
+/// 顺带锚定编码形状)。
+const QODER_ALPHABET: &str = "_doRTgHZBKcGVjlvpC,@aFSx#DPuNJme&i*MzLOEn)sUrthbf%Y^w.(kIQyXqWA!";
+const STD_BASE64: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 // ---------- 模拟服务:OAuth 端点 + 上游 ----------
 
@@ -97,9 +121,18 @@ impl Recorded {
         serde_json::from_str(&self.body).unwrap_or(Value::Null)
     }
 
-    /// 是 Grok / Kimi / MiniMax 的 token 端点。
+    /// 是 token 端点:Grok / Kimi / MiniMax 的表单端点,WorkBuddy 的刷新端点,以及
+    /// Qoder 按 refresh 前缀分流的三个换发端点。
     fn is_token_endpoint(&self) -> bool {
-        self.path == "/oauth2/token" || self.path == "/api/oauth/token"
+        const PATHS: [&str; 6] = [
+            "/oauth2/token",
+            "/api/oauth/token",
+            "/v2/plugin/auth/token/refresh",
+            "/api/v1/deviceToken/refresh",
+            "/api/v1/jobToken/refresh",
+            "/api/v1/jobToken/exchange",
+        ];
+        PATHS.contains(&self.path.as_str())
     }
 }
 
@@ -110,6 +143,8 @@ enum Step {
     Once(u16, Value),
     /// 一直回它(用例需要一个稳定故障时用,比如 G3 的 invalid_grant)。
     Always(u16, Value),
+    /// 一直回一段 SSE 原文(对话上游是流式时用)。
+    AlwaysSse(String),
 }
 
 impl Step {
@@ -119,6 +154,10 @@ impl Step {
 
     fn always(status: u16, body: Value) -> Self {
         Step::Always(status, body)
+    }
+
+    fn sse(text: String) -> Self {
+        Step::AlwaysSse(text)
     }
 }
 
@@ -227,31 +266,67 @@ async fn mock_handler(State(st): State<Arc<Mutex<MockState>>>, req: Request) -> 
         .await
         .unwrap_or_default();
     let body = String::from_utf8_lossy(&bytes).to_string();
+    let record = Recorded {
+        method: method.clone(),
+        path: path.clone(),
+        target: target.clone(),
+        headers,
+        body: body.clone(),
+    };
     let scripted = {
         let mut st = st.lock().unwrap();
-        st.requests.push(Recorded {
-            method: method.clone(),
-            path: path.clone(),
-            target: target.clone(),
-            headers,
-            body: body.clone(),
-        });
+        st.requests.push(record.clone());
         st.script
             .get_mut(&path)
             .and_then(|queue| match queue.front() {
-                Some(Step::Always(status, value)) => Some((*status, value.clone())),
+                Some(Step::Always(status, value)) => Some(Reply::Json(*status, value.clone())),
+                Some(Step::AlwaysSse(text)) => Some(Reply::Sse(text.clone())),
                 Some(Step::Once(..)) => queue.pop_front().map(|step| match step {
-                    Step::Once(status, value) | Step::Always(status, value) => (status, value),
+                    Step::Once(status, value) | Step::Always(status, value) => {
+                        Reply::Json(status, value)
+                    }
+                    Step::AlwaysSse(text) => Reply::Sse(text),
                 }),
                 None => None,
             })
     };
-    let (status, value) = scripted.unwrap_or_else(|| default_reply(&path, &body));
-    (StatusCode::from_u16(status).unwrap(), Json(value)).into_response()
+    match scripted.unwrap_or_else(|| default_reply(&record)) {
+        Reply::Json(status, value) => {
+            (StatusCode::from_u16(status).unwrap(), Json(value)).into_response()
+        }
+        Reply::Sse(text) => (
+            StatusCode::OK,
+            [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+            text,
+        )
+            .into_response(),
+    }
+}
+
+/// 模拟服务的一次应答:JSON,或一段 SSE 原文。
+enum Reply {
+    Json(u16, Value),
+    Sse(String),
 }
 
 /// 没挂脚本的路径按真实上游同形应答。
-fn default_reply(path: &str, body: &str) -> (u16, Value) {
+fn default_reply(rec: &Recorded) -> Reply {
+    let path = rec.path.as_str();
+    let (status, value) = match path {
+        // WorkBuddy:刷新端点按无状态轮换应答
+        "/v2/plugin/auth/token/refresh" => workbuddy_token_default(rec),
+        // Qoder:换发端点按无状态轮换应答
+        "/api/v1/deviceToken/refresh" | "/api/v1/jobToken/refresh" => qoder_token_default(rec),
+        // 对话上游恒为 SSE:WorkBuddy 回标准 chunk,Qoder 每帧包一层信封
+        "/v2/chat/completions" => return Reply::Sse(workbuddy_sse("OK")),
+        QODER_CHAT => return Reply::Sse(qoder_sse("OK")),
+        _ => default_json(path, &rec.body),
+    };
+    Reply::Json(status, value)
+}
+
+/// 没挂脚本的路径按真实上游同形应答(JSON 部分)。
+fn default_json(path: &str, body: &str) -> (u16, Value) {
     match path {
         "/oauth2/token" | "/api/oauth/token" => token_default(body),
         "/oauth2/device/code" => (
@@ -298,11 +373,91 @@ fn default_reply(path: &str, body: &str) -> (u16, Value) {
         "/v1/billing" | "/billing" => (200, grok_billing()),
         _ if path.ends_with("/me") => (200, kimi_me()),
         _ if path.ends_with("/usages") => (200, kimi_usages()),
+        // ---- WorkBuddy(国内):授权服务、账号概况、个人活动 ----
+        "/v2/plugin/auth/state" => (
+            200,
+            json!({"code": 0, "data": {
+                "state": "wb_state_e2e",
+                "authUrl": "https://www.workbuddy.cn/login?client=workbuddy"
+            }}),
+        ),
+        // 设备授权轮询:默认一直没授权
+        "/v2/plugin/auth/token" => (202, json!({"code": 11217})),
+        "/v2/plugin/login/account" => (
+            200,
+            json!({"code": 0, "data": {"uid": "wb_uid_1", "nickname": "小雾"}}),
+        ),
+        "/v2/chat/busy" => (200, json!({"code": 0, "data": {"busy": false}})),
+        "/v3/config" => (
+            200,
+            json!({"code": 0, "data": {"models": [
+                {"id": "glm-5.3-live"}, {"id": "kimi-k3-live"}
+            ]}}),
+        ),
+        "/v2/billing/meter/get-user-resource" => {
+            (200, json!({"code": 0, "data": {"credits": 100}}))
+        }
+        "/v2/billing/meter/checkin-activity-status" => {
+            (200, json!({"code": 0, "data": {"checked_in_today": false}}))
+        }
+        "/activity/growth/streak" => (
+            200,
+            json!({"code": 0, "data": {"redemption_status": {
+                "tiers": [{"tier": "3"}, {"tier": "7"}],
+                "tier_3_status": "claimable",
+                "tier_7_status": "locked"
+            }}}),
+        ),
+        "/v2/billing/meter/daily-checkin" => (200, json!({"code": 0, "data": {"credit": 5}})),
+        "/activity/growth/redeem" => (200, json!({"code": 0})),
+        "/activity/growth/lottery/summary" => (200, json!({"code": 0, "data": {"chances": 1}})),
+        "/activity/growth/lottery/draw" => (200, json!({"code": 0})),
+        "/billing/meter/check-gift-claimed" => (
+            200,
+            json!({"code": 0, "data": {"active": true, "claimed": false, "credit_num": 10}}),
+        ),
+        "/billing/meter/claim-gift" => (200, json!({"code": 0, "data": {"credit_num": 10}})),
+        "/activity/growth/buddy/travel/status" => (
+            200,
+            json!({"code": 0, "data": {"state": "arrived", "record_id": 42}}),
+        ),
+        "/activity/growth/buddy/travel/claim" => (200, json!({"code": 0})),
+        "/v2/report" => (200, json!({"code": 0})),
+        "/v2/activity/growth/tasks" => (
+            200,
+            json!({"code": 0, "data": {"tasks": [
+                {"task_code": "T_DONE", "accept_status": "accepted", "progress": {"current": 3, "target": 3}},
+                {"task_code": "T_TODO", "accept_status": "accepted", "progress": {"current": 1, "target": 3}}
+            ]}}),
+        ),
+        "/activity/growth/tasks/T_DONE/claim" => (200, json!({"code": 0})),
+        "/v2/activity/growth/tasks/accept" => (200, json!({"code": 0})),
+        // ---- Qoder(国内):账号、活动、模型目录 ----
+        "/api/v1/deviceToken/poll" => (202, json!({})),
+        "/api/v1/jobToken/exchange" => (
+            200,
+            json!({"accessToken": "pt_access_1", "expires_in": 86_400_000}),
+        ),
+        "/api/v1/userinfo" => (200, json!({"id": "q_uid_1", "name": "青禾"})),
+        "/api/v2/quota/usage" => (200, json!({"credits": {"used": 10, "total": 500}})),
+        "/api/v2/user/plan" => (200, json!({"plan": "free"})),
+        "/sash/api/v1/me/campaigns" => (200, json!({"campaigns": []})),
+        "/sash/api/v1/me/pro-upgrade/eligibility" => (200, json!({"eligible": false})),
+        "/sash/api/v1/me/pro-upgrade/claim" => (200, json!({})),
+        "/algo/api/v2/model/list" => (200, json!({"data": [{"key": "gmodel"}, {"key": "dmodel"}]})),
+        p if p.starts_with("/sash/api/v1/me/campaigns/") && p.ends_with("/claim") => {
+            (200, json!({}))
+        }
         _ => (
             404,
             json!({"error": {"message": format!("模拟服务没有这个路径:{path}")}}),
         ),
     }
+}
+
+/// `refresh-N` / `drt-N` 这类「前缀-序号」里的序号。
+fn token_number(presented: &str) -> Option<u32> {
+    presented.rsplit_once('-').and_then(|(_, n)| n.parse().ok())
 }
 
 /// token 端点的默认行为:设备码轮询一律 pending(要 ready 的用例自己挂脚本);refresh
@@ -311,10 +466,7 @@ fn default_reply(path: &str, body: &str) -> (u16, Value) {
 fn token_default(body: &str) -> (u16, Value) {
     if form_field(body, "grant_type").as_deref() == Some("refresh_token") {
         let presented = form_field(body, "refresh_token").unwrap_or_default();
-        return match presented
-            .rsplit_once('-')
-            .and_then(|(_, n)| n.parse::<u32>().ok())
-        {
+        return match token_number(&presented) {
             Some(n) => (
                 200,
                 json!({
@@ -334,6 +486,91 @@ fn token_default(body: &str) -> (u16, Value) {
         };
     }
     (400, json!({"error": "authorization_pending"}))
+}
+
+/// WorkBuddy 刷新端点的默认行为:refresh 在 `X-Refresh-Token` 头里,按无状态轮换
+/// 应答(camelCase,`expiresIn` 是秒);不认识的 refresh token 按会话作废应答。
+fn workbuddy_token_default(rec: &Recorded) -> (u16, Value) {
+    let presented = rec.header("x-refresh-token").unwrap_or_default();
+    match token_number(&presented) {
+        Some(n) => (
+            200,
+            json!({
+                "accessToken": format!("access-{}", n + 1),
+                "refreshToken": format!("refresh-{}", n + 1),
+                "expiresIn": 3600
+            }),
+        ),
+        None => (
+            401,
+            json!({"code": 12153, "msg": "模拟服务不认识的 refresh token"}),
+        ),
+    }
+}
+
+/// Qoder 换发端点的默认行为:refresh 在 JSON 体的 `refresh_token` 里,前缀不变、
+/// 序号 +1;`expires_in` 是毫秒。
+fn qoder_token_default(rec: &Recorded) -> (u16, Value) {
+    let body = rec.json();
+    let presented = body["refresh_token"].as_str().unwrap_or_default();
+    match token_number(presented) {
+        Some(n) => {
+            let (prefix, _) = presented.rsplit_once('-').unwrap_or(("", ""));
+            (
+                200,
+                json!({
+                    "deviceToken": format!("access-{}", n + 1),
+                    "refresh_token": format!("{prefix}-{}", n + 1),
+                    "expires_in": 3_600_000
+                }),
+            )
+        }
+        None => (
+            401,
+            json!({"code": 12153, "msg": "模拟服务不认识的 refresh token"}),
+        ),
+    }
+}
+
+/// OpenAI 风格的一帧 `data:`。
+fn data_frame(chunk: &Value) -> String {
+    format!("data: {chunk}\n\n")
+}
+
+/// WorkBuddy 上游的 SSE:一帧内容 + 收尾帧 + usage 帧(5 输入 + 3 输出)。
+fn workbuddy_sse(text: &str) -> String {
+    let frame = |delta: Value, finish: Option<&str>| {
+        data_frame(&json!({
+            "id": "chatcmpl-cn",
+            "object": "chat.completion",
+            "model": "upstream-model",
+            "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]
+        }))
+    };
+    format!(
+        "{}{}{}data: [DONE]\n\n",
+        frame(json!({"role": "assistant", "content": text}), None),
+        frame(json!({}), Some("stop")),
+        data_frame(&json!({
+            "id": "chatcmpl-cn",
+            "object": "chat.completion",
+            "model": "upstream-model",
+            "choices": [],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8}
+        })),
+    )
+}
+
+/// Qoder 上游的 SSE:同样的帧,每帧包一层 `statusCodeValue` 信封。
+fn qoder_sse(text: &str) -> String {
+    workbuddy_sse(text)
+        .split("\n\n")
+        .filter(|frame| !frame.is_empty())
+        .map(|frame| {
+            let data = frame.strip_prefix("data: ").unwrap_or(frame);
+            data_frame(&json!({"headers": {}, "body": data, "statusCodeValue": 200}))
+        })
+        .collect()
 }
 
 /// application/x-www-form-urlencoded 的字段值(`+` → 空格、%XX 解码)。
@@ -612,7 +849,7 @@ async fn start_blackhole_proxy() -> Proxy {
 // ---------- 被测应用 / 管理面 / 客户端夹具 ----------
 
 /// 拉起被测应用:Grok issuer、Kimi 国内站 OAuth host、MiniMax OAuth 端点根、登录后
-/// 首拉根全部指向模拟服务。
+/// 首拉根、WorkBuddy / Qoder 国内站的上游根,全部指向模拟服务。
 async fn spawn_app(mock: &Mock, initial_fetch_base: Option<String>) -> TestApp {
     let fetch_base = initial_fetch_base.unwrap_or_else(|| mock.base.clone());
     TestApp::spawn_with_env(&[
@@ -620,6 +857,11 @@ async fn spawn_app(mock: &Mock, initial_fetch_base: Option<String>) -> TestApp {
         ("AIKUN_KIMI_OAUTH_HOST", mock.base.as_str()),
         ("AIKUN_MINIMAX_OAUTH_ORIGIN", mock.base.as_str()),
         ("AIKUN_LOGIN_INITIAL_FETCH_BASE", fetch_base.as_str()),
+        ("AIKUN_WORKBUDDY_API_BASE", mock.base.as_str()),
+        ("AIKUN_WORKBUDDY_AUTH_BASE", mock.base.as_str()),
+        ("AIKUN_QODER_GATEWAY", mock.base.as_str()),
+        ("AIKUN_QODER_OPENAPI", mock.base.as_str()),
+        ("AIKUN_QODER_SITE", mock.base.as_str()),
     ])
     .await
 }
@@ -681,6 +923,46 @@ async fn seed_kimi(app: &TestApp, base: &str, refresh_token: &str) -> String {
             "default_protocol": "anthropic",
             "note": "[国内] e2e",
             "website_url": "https://www.kimi.com/code",
+        }),
+    )
+    .await
+}
+
+/// WorkBuddy 渠道(国内站):api_key 存 refresh token,地址指向模拟服务,备注带 uid
+/// (对话头 `X-User-Id` 的来源)。
+async fn seed_workbuddy(app: &TestApp, mock: &Mock, refresh_token: &str, note: &str) -> String {
+    create_channel(
+        app,
+        json!({
+            "name": "workbuddy-e2e",
+            "channel_kind": "workbuddy",
+            "api_key": refresh_token,
+            "openai_base_url": mock.base,
+            "models": ["deepseek-v4.1-flash"],
+            "protocols": ["openai"],
+            "default_protocol": "openai",
+            "note": note,
+            "website_url": "https://www.workbuddy.cn",
+        }),
+    )
+    .await
+}
+
+/// Qoder 渠道(国内站):api_key 存 refresh token 或 `pt-` 个人令牌,备注带 uid。
+/// 地址是官方网关——测试里对话与换发都由配置指到模拟服务,不看渠道行地址。
+async fn seed_qoder(app: &TestApp, refresh_token: &str) -> String {
+    create_channel(
+        app,
+        json!({
+            "name": "qoder-e2e",
+            "channel_kind": "qoder",
+            "api_key": refresh_token,
+            "openai_base_url": "https://gateway.qoder.com.cn",
+            "models": ["GLM-5.3"],
+            "protocols": ["openai"],
+            "default_protocol": "openai",
+            "note": "[国内] uid=q_uid_1",
+            "website_url": "https://qoder.com.cn",
         }),
     )
     .await
@@ -763,6 +1045,98 @@ async fn chat_anthropic(app: &TestApp, api_key: &str, body: Value) -> reqwest::R
         .send()
         .await
         .unwrap()
+}
+
+/// OpenAI 协议客户端的一次**流式**对话,返回收到的全部 SSE 正文。
+async fn chat_openai_stream(app: &TestApp, api_key: &str, model: &str) -> String {
+    let mut resp = app
+        .client()
+        .post(format!("{}/v1/chat/completions", app.base))
+        .json(&json!({
+            "model": model,
+            "stream": true,
+            "messages": [{"role": "user", "content": "你好"}]
+        }))
+        .bearer_auth(api_key)
+        .send()
+        .await
+        .unwrap();
+    let status = resp.status();
+    let mut text = String::new();
+    while let Some(chunk) = resp.chunk().await.unwrap() {
+        text.push_str(&String::from_utf8_lossy(&chunk));
+    }
+    assert_eq!(status, 200, "{text}");
+    text
+}
+
+/// `POST /api/providers/{id}/qoder/claim`(断言 200),返回响应体。
+async fn qoder_claim_mode(app: &TestApp, jwt: &str, pid: &str, mode: &str) -> Value {
+    admin_post(
+        app,
+        jwt,
+        &format!("/api/providers/{pid}/qoder/claim"),
+        json!({"mode": mode}),
+    )
+    .await
+}
+
+/// `target`(路径 + query)里某个 query 参数的值。测试里的值都是裸字符,不做百分号解码。
+fn query_param(target: &str, key: &str) -> Option<String> {
+    let query = target.split_once('?')?.1;
+    query.split('&').find_map(|pair| {
+        pair.strip_prefix(key)?
+            .strip_prefix('=')
+            .map(str::to_string)
+    })
+}
+
+/// Qoder 请求体编码的逆运算(与被测代码各自实现):官方字母表 → 标准 base64,把
+/// 轮转拼回去,再 base64 解码成 JSON。
+fn qoder_decode(encoded: &str) -> Value {
+    let standard: String = encoded
+        .chars()
+        .map(|c| {
+            if c == '$' {
+                '='
+            } else {
+                STD_BASE64
+                    .chars()
+                    .nth(QODER_ALPHABET.find(c).expect("官方字母表里的字符"))
+                    .unwrap()
+            }
+        })
+        .collect();
+    let n = standard.len();
+    let a = n / 3;
+    let restored = format!(
+        "{}{}{}",
+        &standard[n - a..],
+        &standard[a..n - a],
+        &standard[..a]
+    );
+    serde_json::from_slice(
+        &base64::engine::general_purpose::STANDARD
+            .decode(restored)
+            .unwrap(),
+    )
+    .unwrap()
+}
+
+/// WorkBuddy / Qoder 会改动账号状态的活动端点(签到、兑换、抽奖、礼包、旅行、上报、领任务)。
+fn is_activity_mutation(path: &str) -> bool {
+    [
+        "/v2/billing/meter/daily-checkin",
+        "/activity/growth/redeem",
+        "/activity/growth/lottery/draw",
+        "/billing/meter/claim-gift",
+        "/activity/growth/buddy/travel/claim",
+        "/activity/growth/buddy/travel/depart",
+        "/v2/report",
+        "/v2/activity/growth/tasks/accept",
+    ]
+    .contains(&path)
+        || (path.starts_with("/activity/growth/tasks/") && path.ends_with("/claim"))
 }
 
 /// 等某模型的对话成功日志到 `n` 条(重启后的用例靠条数区分新旧行)。
@@ -860,11 +1234,17 @@ fn assert_kimi_identity_headers(req: &Recorded) {
     );
 }
 
-/// refresh token 只允许出现在 token 端点的表单体里:任何请求的任何头、其它请求的体
-/// 里都不出现。
+/// WorkBuddy 的刷新端点:refresh token 本来就走 `X-Refresh-Token` 头,不进请求体。
+const REFRESH_IN_HEADER_ENDPOINT: &str = "/v2/plugin/auth/token/refresh";
+
+/// refresh token 只允许出现在 token 端点:表单 / JSON 应用的在请求体里,WorkBuddy 的在
+/// `X-Refresh-Token` 头里。其它任何请求的任何头、其它请求的体里都不出现。
 fn assert_refresh_token_stays_on_token_endpoint(requests: &[Recorded], tokens: &[&str]) {
     for r in requests {
         for (name, value) in &r.headers {
+            if r.path == REFRESH_IN_HEADER_ENDPOINT && name == "x-refresh-token" {
+                continue;
+            }
             for t in tokens {
                 assert!(
                     !value.contains(t),
@@ -2280,4 +2660,1093 @@ async fn m2_login_without_refresh_token_creates_no_channel() {
 
     let list = app.admin_get("/api/providers?limit=50").await;
     assert_eq!(list["total"], 0, "不落库:{list}");
+}
+
+// ---------- WorkBuddy(国内) ----------
+
+/// W1:国内站在线登录。init 向授权服务要 state 并返回授权链接;poll 先 pending 后
+/// ready;建出的渠道 kind / 协议 / 备注正确,api_key 是登录拿到的 refresh token——
+/// 随后拉账号信息时刷新端点收到的就是它。登录流用完即弃。
+#[tokio::test]
+async fn w1_workbuddy_login_creates_channel_storing_refresh_token() {
+    let mock = Mock::start().await;
+    let app = spawn_app(&mock, None).await;
+    let jwt = app.admin_token().await;
+    mock.on(
+        "/v2/plugin/auth/token",
+        vec![
+            Step::once(200, json!({"code": 11217})),
+            Step::once(
+                200,
+                json!({"code": 0, "data": {"accessToken": "wb_access_login", "refreshToken": "refresh-7"}}),
+            ),
+        ],
+    );
+
+    let init = admin_post(&app, &jwt, "/api/providers/workbuddy/login-init", json!({})).await;
+    let authorize = init["authorize_url"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        authorize.starts_with(
+            "https://www.workbuddy.cn/login?client=workbuddy&version=5.11.3&loginSessionId="
+        ),
+        "{init}"
+    );
+    assert!(
+        uuid_shaped(authorize.rsplit('=').next().unwrap_or("")),
+        "{authorize}"
+    );
+    assert_eq!(init["interval"], 3);
+    assert_eq!(init["expires_in"], 600);
+    let flow_id = init["flow_id"].as_str().unwrap().to_string();
+
+    // 向授权服务要 state:POST,带客户端头族
+    let state = mock.to("/v2/plugin/auth/state");
+    assert_eq!(state.len(), 1);
+    assert_eq!(state[0].method, "POST");
+    assert_eq!(state[0].target, "/v2/plugin/auth/state?platform=workbuddy");
+    assert_eq!(
+        state[0].header("x-domain").as_deref(),
+        Some("www.workbuddy.cn")
+    );
+    assert_eq!(
+        state[0].header("x-no-authorization").as_deref(),
+        Some("true")
+    );
+
+    let pending = admin_post(
+        &app,
+        &jwt,
+        "/api/providers/workbuddy/login-poll",
+        json!({"flow_id": &flow_id}),
+    )
+    .await;
+    assert_eq!(pending, json!({"status": "pending"}));
+    let ready = admin_post(
+        &app,
+        &jwt,
+        "/api/providers/workbuddy/login-poll",
+        json!({"flow_id": &flow_id}),
+    )
+    .await;
+    assert_eq!(ready["status"], "ready", "{ready}");
+    assert_eq!(ready["name"], "WorkBuddy 小雾", "名称取账号信息里的昵称");
+    let pid = ready["provider_id"].as_str().unwrap().to_string();
+
+    // 两次轮询都打授权服务的 token 端点,带的是 state;账号信息用登录拿到的 access token
+    let polls = mock.to("/v2/plugin/auth/token");
+    assert_eq!(polls.len(), 2);
+    assert!(
+        polls
+            .iter()
+            .all(|p| p.target == "/v2/plugin/auth/token?state=wb_state_e2e"),
+        "{polls:?}"
+    );
+    let acct = mock.to("/v2/plugin/login/account");
+    assert_eq!(acct.len(), 1);
+    assert_eq!(
+        acct[0].header("authorization").as_deref(),
+        Some("Bearer wb_access_login")
+    );
+    assert!(acct[0].header("x-no-authorization").is_none(), "{acct:?}");
+
+    // 登录流用完即弃:再轮询是 404
+    let gone = app
+        .client()
+        .post(format!("{}/api/providers/workbuddy/login-poll", app.base))
+        .bearer_auth(&jwt)
+        .json(&json!({"flow_id": &flow_id}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(gone.status(), 404);
+
+    let row = app.provider(&pid).await;
+    assert_eq!(row["channel_kind"], "workbuddy", "{row}");
+    assert_eq!(row["note"], "[国内] uid=wb_uid_1 nick=小雾");
+    // 出参把地址按 URL 规范化(空路径补尾斜杠),对任何渠道类型都一样
+    assert_eq!(
+        row["openai_base_url"],
+        format!("{}/", mock.base),
+        "登录建出的渠道地址取配置的 API 根"
+    );
+    assert_eq!(row["protocols"], json!(["openai"]));
+    assert_eq!(row["default_protocol"], "openai");
+    assert_eq!(row["models"], json!(WORKBUDDY_MODELS));
+    assert_eq!(row["proxy_url"], "");
+    assert!(row.get("api_key").is_none(), "api_key 永不出参:{row}");
+
+    // key = refresh-7:拉账号信息时刷新端点收到它,换出 access-8
+    let info = account_info(&app, &pid, "workbuddy").await;
+    assert_eq!(info["uid"], "wb_uid_1");
+    assert_eq!(info["personal"], true);
+    assert_eq!(info["quota"]["credits"], 100, "{info}");
+    for absent in ["quota_error", "checkin_error", "streak_error"] {
+        assert!(info.get(absent).is_none(), "{absent}: {info}");
+    }
+    let refreshes = mock.to("/v2/plugin/auth/token/refresh");
+    assert_eq!(refreshes.len(), 1, "{refreshes:?}");
+    assert_eq!(
+        refreshes[0].header("x-refresh-token").as_deref(),
+        Some("refresh-7")
+    );
+    assert_eq!(refreshes[0].body, "{}");
+    let quota = mock.to("/v2/billing/meter/get-user-resource");
+    assert_eq!(
+        quota[0].header("authorization").as_deref(),
+        Some("Bearer access-8")
+    );
+    assert_eq!(quota[0].header("x-user-id").as_deref(), Some("wb_uid_1"));
+    assert_refresh_token_stays_on_token_endpoint(&mock.requests(), &["refresh-7", "refresh-8"]);
+}
+
+/// W2:渠道 api_key=refresh-0 → 网关用 `X-Refresh-Token` 换发 → 上游收到
+/// `Authorization: Bearer access-1`。上游恒为 SSE,下游要非流式时网关把它折成一条
+/// completion(内容与 usage 都在),usage 进记账;轮换出的 refresh-1 落库,重启后的
+/// 换发只能拿 refresh-1。refresh token 只出现在刷新端点的头里。
+#[tokio::test]
+async fn w2_nonstream_client_gets_folded_completion_and_rotation_persists() {
+    let mock = Mock::start().await;
+    let mut app = spawn_app(&mock, None).await;
+    let user = app.seed_user_funded().await;
+    seed_workbuddy(&app, &mock, "refresh-0", "[国内] uid=wb_uid_1").await;
+
+    let resp = chat_openai(&app, &user.api_key, "deepseek-v4.1-flash").await;
+    assert_eq!(resp.status(), 200, "{:?}", resp.text().await);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["object"], "chat.completion");
+    assert_eq!(body["choices"][0]["message"]["content"], "OK", "{body}");
+    assert_eq!(body["choices"][0]["finish_reason"], "stop");
+    assert_eq!(
+        body["usage"]["total_tokens"], 8,
+        "usage 帧折进了 completion:{body}"
+    );
+    let log = wait_success_log(&app, &user.id, WAIT).await;
+    assert_eq!(log["total_tokens"], 8, "usage 进了记账:{log}");
+
+    let sent = mock.to("/v2/chat/completions");
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0].method, "POST");
+    assert_eq!(
+        sent[0].header("authorization").as_deref(),
+        Some("Bearer access-1")
+    );
+    assert_eq!(sent[0].header("x-user-id").as_deref(), Some("wb_uid_1"));
+    assert_eq!(sent[0].header("x-codebuddy-request").as_deref(), Some("1"));
+    assert!(
+        sent[0]
+            .header("user-agent")
+            .unwrap_or_default()
+            .starts_with("WorkBuddy/5.11.3"),
+        "{:?}",
+        sent[0].header("user-agent")
+    );
+    assert!(
+        uuid_shaped(&sent[0].header("x-conversation-id").unwrap_or_default()),
+        "会话头族:{sent:?}"
+    );
+    let upstream_body = sent[0].json();
+    assert_eq!(
+        upstream_body["stream"], true,
+        "下游要非流式,上游仍按流式请求"
+    );
+    assert_eq!(upstream_body["stream_options"]["include_usage"], true);
+    assert_eq!(upstream_body["messages"][0]["content"], "你好");
+
+    let refreshes = mock.to("/v2/plugin/auth/token/refresh");
+    assert_eq!(refreshes.len(), 1, "{refreshes:?}");
+    assert_eq!(
+        refreshes[0].header("x-refresh-token").as_deref(),
+        Some("refresh-0")
+    );
+    assert_refresh_token_stays_on_token_endpoint(&mock.requests(), &["refresh-0", "refresh-1"]);
+    let raw = body.to_string();
+    assert!(
+        !raw.contains("refresh-0") && !raw.contains("access-1"),
+        "客户端响应不带任何 token:{raw}"
+    );
+
+    // 重启:库里的 key 已是轮换后的 refresh-1,缓存随进程消失——之后换出的是 access-2
+    let mark = mock.request_count();
+    app.restart().await;
+    let resp = chat_openai(&app, &user.api_key, "deepseek-v4.1-flash").await;
+    assert_eq!(resp.status(), 200, "{:?}", resp.text().await);
+    wait_success_count(&app, &user.id, "deepseek-v4.1-flash", 2).await;
+
+    let after = mock.since(mark);
+    let sent = to_in(&after, "/v2/chat/completions");
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(
+        sent[0].header("authorization").as_deref(),
+        Some("Bearer access-2"),
+        "access-2 只能由落库的 refresh-1 换出"
+    );
+    let refreshes = to_in(&after, "/v2/plugin/auth/token/refresh");
+    assert!(!refreshes.is_empty(), "重启后缓存为空,至少换发一次");
+    assert!(
+        refreshes
+            .iter()
+            .all(|r| r.header("x-refresh-token").as_deref() == Some("refresh-1")),
+        "重启后的换发都必须用落库的 refresh-1:{refreshes:?}"
+    );
+    assert_refresh_token_stays_on_token_endpoint(&after, &["refresh-0", "refresh-1", "refresh-2"]);
+}
+
+/// W3:非流式下游 + 工具调用——流式分片按 index 归并成完整的 tool_calls,不丢。
+#[tokio::test]
+async fn w3_tool_calls_survive_folding() {
+    let mock = Mock::start().await;
+    let app = spawn_app(&mock, None).await;
+    let user = app.seed_user_funded().await;
+    seed_workbuddy(&app, &mock, "refresh-0", "[国内] uid=wb_uid_1").await;
+    let frame = |delta: Value| {
+        data_frame(&json!({
+            "id": "chatcmpl-wb",
+            "model": "deepseek-v4.1-flash",
+            "choices": [{"index": 0, "delta": delta, "finish_reason": null}]
+        }))
+    };
+    mock.on(
+        "/v2/chat/completions",
+        vec![Step::sse(format!(
+            "{}{}{}data: [DONE]\n\n",
+            frame(json!({"tool_calls": [{"index": 0, "id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": ""}}]})),
+            frame(json!({"tool_calls": [{"index": 0, "function": {"arguments": "{\"city\":"}}]})),
+            frame(json!({"tool_calls": [{"index": 0, "function": {"arguments": "\"北京\"}"}}]})),
+        ))],
+    );
+
+    let resp = app
+        .client()
+        .post(format!("{}/v1/chat/completions", app.base))
+        .json(&json!({
+            "model": "deepseek-v4.1-flash",
+            "messages": [{"role": "user", "content": "北京天气"}],
+            "tools": [{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}}]
+        }))
+        .bearer_auth(&user.api_key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200, "{:?}", resp.text().await);
+    let body: Value = resp.json().await.unwrap();
+    let tool = &body["choices"][0]["message"]["tool_calls"][0];
+    assert_eq!(tool["id"], "call_1", "{body}");
+    assert_eq!(tool["type"], "function");
+    assert_eq!(tool["function"]["name"], "get_weather");
+    assert_eq!(tool["function"]["arguments"], "{\"city\":\"北京\"}");
+    let sent = mock.to("/v2/chat/completions");
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(
+        sent[0].json()["tools"][0]["function"]["name"],
+        "get_weather",
+        "工具定义原样到达上游"
+    );
+}
+
+/// W4:流式下游——上游的 SSE 原样转发(仍是标准 OpenAI chunk),以 [DONE] 收尾。
+#[tokio::test]
+async fn w4_stream_client_receives_sse() {
+    let mock = Mock::start().await;
+    let app = spawn_app(&mock, None).await;
+    let user = app.seed_user_funded().await;
+    seed_workbuddy(&app, &mock, "refresh-0", "[国内] uid=wb_uid_1").await;
+
+    let text = chat_openai_stream(&app, &user.api_key, "deepseek-v4.1-flash").await;
+    assert!(text.contains("\"content\":\"OK\""), "{text}");
+    assert!(text.trim_end().ends_with("data: [DONE]"), "{text}");
+    wait_success_count(&app, &user.id, "deepseek-v4.1-flash", 1).await;
+    assert_eq!(mock.to("/v2/chat/completions").len(), 1);
+}
+
+/// W5:上游 200 但回的不是 SSE(限流的 JSON 信封)——不能折成一条成功的空补全:
+/// 按坏体故障转移,客户端 502,日志记失败。
+#[tokio::test]
+async fn w5_non_sse_error_body_is_not_folded_into_success() {
+    let mock = Mock::start().await;
+    let app = spawn_app(&mock, None).await;
+    let user = app.seed_user_funded().await;
+    seed_workbuddy(&app, &mock, "refresh-0", "[国内] uid=wb_uid_1").await;
+    mock.on(
+        "/v2/chat/completions",
+        vec![Step::always(
+            200,
+            json!({"code": 429, "msg": "rate limited"}),
+        )],
+    );
+
+    let resp = chat_openai(&app, &user.api_key, "deepseek-v4.1-flash").await;
+    assert_eq!(resp.status(), 502, "{:?}", resp.text().await);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["error"]["type"], "upstream_error");
+
+    let page = app
+        .wait_admin(
+            &format!("/api/logs?user_id={}&limit=200", user.id),
+            WAIT,
+            |page| {
+                page["items"].as_array().is_some_and(|items| {
+                    items
+                        .iter()
+                        .any(|l| l["model"] == json!("deepseek-v4.1-flash"))
+                })
+            },
+        )
+        .await;
+    let rows: Vec<Value> = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|l| l["model"] == json!("deepseek-v4.1-flash"))
+        .cloned()
+        .collect();
+    assert!(
+        rows.iter().all(|l| l["success"] == json!(false)),
+        "不该有成功日志:{rows:?}"
+    );
+}
+
+/// W6:刷新端点回 401(登录态作废)→ 渠道被自动禁用,原因写明重新在线登录;对话
+/// 上游一次都没被打到;客户端是掩码后的通用 502;日志里不出现 token。
+#[tokio::test]
+async fn w6_invalid_session_disables_channel_and_asks_for_relogin() {
+    let mock = Mock::start().await;
+    let app = spawn_app(&mock, None).await;
+    let user = app.seed_user_funded().await;
+    let pid = seed_workbuddy(&app, &mock, "refresh-0", "[国内] uid=wb_uid_1").await;
+    mock.on(
+        "/v2/plugin/auth/token/refresh",
+        vec![Step::always(
+            401,
+            json!({"code": 12153, "msg": "session expired"}),
+        )],
+    );
+
+    let resp = chat_openai(&app, &user.api_key, "deepseek-v4.1-flash").await;
+    let status = resp.status();
+    let raw = resp.text().await.unwrap();
+    assert_eq!(status, 502, "{raw}");
+    assert!(
+        !raw.contains("refresh-0") && !raw.contains("session expired"),
+        "客户端响应不得带出凭证细节:{raw}"
+    );
+    assert!(
+        mock.to("/v2/chat/completions").is_empty(),
+        "没有 access token 就不该打对话上游"
+    );
+    let refreshes = mock.to("/v2/plugin/auth/token/refresh");
+    assert!(!refreshes.is_empty());
+    assert!(
+        refreshes
+            .iter()
+            .all(|r| r.header("x-refresh-token").as_deref() == Some("refresh-0")),
+        "{refreshes:?}"
+    );
+    assert_refresh_token_stays_on_token_endpoint(&mock.requests(), &["refresh-0"]);
+
+    let p = app
+        .wait_admin(&format!("/api/providers/{pid}"), WAIT_ADMIN, |p| {
+            p["is_active"] == json!(false)
+        })
+        .await;
+    let reason = p["disabled_reason"].as_str().unwrap_or_default();
+    assert!(
+        reason.contains("重新在线登录"),
+        "禁用原因应提示重新在线登录:{p}"
+    );
+
+    let page = app
+        .wait_admin(
+            &format!("/api/logs?user_id={}&limit=200", user.id),
+            WAIT_ADMIN,
+            |page| {
+                page["items"]
+                    .as_array()
+                    .is_some_and(|items| items.iter().any(|l| l["status_code"] == json!(401)))
+            },
+        )
+        .await;
+    let row = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["status_code"] == json!(401))
+        .expect("401 日志行");
+    let message = row["error_message"].as_str().unwrap_or_default();
+    assert!(message.contains(RELOGIN_HINT), "{row}");
+    assert!(!message.contains("refresh-0"), "日志不得出现 token:{row}");
+    assert_eq!(row["success"], json!(false));
+}
+
+/// W7:管理面。连通性测试先换 access token 再探 `/v2/chat/busy`;活动接口只打各自
+/// 该打的端点,凭证是换来的 access token;只领进度达标的任务;企业号不跑个人活动、
+/// 账号概况如实标成非个人;拉模型新建态不打上游、编辑态真打;自动活动开关可读可写。
+#[tokio::test]
+async fn w7_admin_surface_benefits_models_and_activity_switch() {
+    let mock = Mock::start().await;
+    let app = spawn_app(&mock, None).await;
+    let jwt = app.admin_token().await;
+
+    // 拉模型,新建态:不换发、不打上游,给内置目录
+    let resp = fetch_models(
+        &app,
+        &jwt,
+        json!({"base_url": &mock.base, "api_key": "refresh-typed-in-form", "protocol": "openai", "channel_kind": "workbuddy"}),
+    )
+    .await;
+    assert_eq!(resp.status(), 200, "{:?}", resp.text().await);
+    assert_eq!(
+        resp.json::<Value>().await.unwrap()["models"],
+        json!(WORKBUDDY_MODELS)
+    );
+    assert!(
+        mock.requests().is_empty(),
+        "新建态既不换发也不打上游:{:?}",
+        mock.requests()
+    );
+
+    let pid = seed_workbuddy(&app, &mock, "refresh-0", "[国内] uid=wb_uid_1").await;
+
+    // 连通性测试:Bearer 是换来的 access token
+    let r = app
+        .client()
+        .post(format!("{}/api/providers/{pid}/tests", app.base))
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201, "{:?}", r.text().await);
+    assert_eq!(r.json::<Value>().await.unwrap()["status"], "healthy");
+    let busy = mock.to("/v2/chat/busy");
+    assert_eq!(busy.len(), 1, "{busy:?}");
+    assert_eq!(
+        busy[0].header("authorization").as_deref(),
+        Some("Bearer access-1")
+    );
+
+    // 编辑态拉模型(带 provider_id、key 留空):真打 /v3/config
+    let resp = fetch_models(
+        &app,
+        &jwt,
+        json!({"base_url": &mock.base, "api_key": "", "protocol": "openai", "provider_id": &pid, "channel_kind": "workbuddy"}),
+    )
+    .await;
+    assert_eq!(resp.status(), 200, "{:?}", resp.text().await);
+    assert_eq!(
+        resp.json::<Value>().await.unwrap()["models"],
+        json!(["glm-5.3-live", "kimi-k3-live"])
+    );
+    let config = mock.to("/v3/config");
+    assert_eq!(config.len(), 1, "{config:?}");
+    assert_eq!(
+        config[0].header("authorization").as_deref(),
+        Some("Bearer access-1")
+    );
+
+    // 签到 / 连登 / 礼包 / 旅行:四个步骤都成;claimable 的档位领了,locked 的不领
+    let benefits = admin_post(
+        &app,
+        &jwt,
+        &format!("/api/providers/{pid}/workbuddy/benefits"),
+        json!({}),
+    )
+    .await;
+    let steps: Vec<(&str, bool)> = benefits["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| {
+            (
+                s["step"].as_str().unwrap_or_default(),
+                s["ok"].as_bool().unwrap_or(false),
+            )
+        })
+        .collect();
+    assert_eq!(
+        steps,
+        [
+            ("checkin", true),
+            ("streak", true),
+            ("gift", true),
+            ("travel", true)
+        ],
+        "{benefits}"
+    );
+    assert_eq!(benefits["steps"][1]["draws"], 1, "{benefits}");
+    assert_eq!(benefits["steps"][1]["redeemed"][0]["tier"], "3");
+    assert_eq!(benefits["steps"][1]["redeemed"][0]["ok"], true);
+    let redeem = mock.to("/activity/growth/redeem");
+    assert_eq!(redeem.len(), 1, "{redeem:?}");
+    assert_eq!(redeem[0].json()["tier"], "3");
+    for path in [
+        "/v2/billing/meter/daily-checkin",
+        "/activity/growth/lottery/draw",
+        "/billing/meter/claim-gift",
+        "/activity/growth/buddy/travel/claim",
+    ] {
+        let hits = mock.to(path);
+        assert_eq!(hits.len(), 1, "{path}: {hits:?}");
+        assert_eq!(
+            hits[0].header("authorization").as_deref(),
+            Some("Bearer access-1"),
+            "{path}"
+        );
+        assert_eq!(
+            hits[0].header("x-user-id").as_deref(),
+            Some("wb_uid_1"),
+            "{path}"
+        );
+    }
+
+    // 成长任务:上报一条活跃,只领进度达标的
+    let tasks = admin_post(
+        &app,
+        &jwt,
+        &format!("/api/providers/{pid}/workbuddy/tasks"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(tasks["report"]["ok"], true, "{tasks}");
+    assert_eq!(
+        tasks["tasks"]["claimed"],
+        json!(["T_DONE"]),
+        "只领进度达标的:{tasks}"
+    );
+    let report = mock.to("/v2/report");
+    assert_eq!(report.len(), 1, "活跃上报一条");
+    let event: Value = serde_json::from_str(&report[0].body).unwrap();
+    assert_eq!(event[0]["eventCode"], "chat_request_send");
+    assert_eq!(event[0]["userId"], "wb_uid_1");
+    assert!(
+        mock.requests()
+            .iter()
+            .all(|r| !r.path.contains("T_TODO/claim")),
+        "没达标的任务不领"
+    );
+
+    // 企业号:没有个人活动——除了换发与账号概况,不碰任何活动端点
+    let mark = mock.request_count();
+    let ent = seed_workbuddy(
+        &app,
+        &mock,
+        "refresh-9",
+        "[国内] uid=wb_uid_9 nick=甲 enterprise=1",
+    )
+    .await;
+    let skipped = admin_post(
+        &app,
+        &jwt,
+        &format!("/api/providers/{ent}/workbuddy/benefits"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(
+        skipped["skipped"], "企业号或静态 Key 没有个人活动",
+        "{skipped}"
+    );
+    let info = account_info(&app, &ent, "workbuddy").await;
+    assert_eq!(info["personal"], false, "企业号如实标成非个人:{info}");
+    assert_eq!(info["quota"]["credits"], 100, "{info}");
+    assert!(
+        mock.since(mark)
+            .iter()
+            .all(|r| !is_activity_mutation(&r.path)),
+        "企业号不该有任何活动请求:{:?}",
+        mock.since(mark)
+    );
+
+    // 自动活动开关:默认开,可关可开
+    assert_eq!(
+        app.admin_get("/api/settings/workbuddy-activities").await["enabled"],
+        true,
+        "默认开"
+    );
+    let saved = admin_post(
+        &app,
+        &jwt,
+        "/api/settings/workbuddy-activities",
+        json!({"enabled": false}),
+    )
+    .await;
+    assert_eq!(saved, json!({"enabled": false}));
+    assert_eq!(
+        app.admin_get("/api/settings/workbuddy-activities").await["enabled"],
+        false
+    );
+    admin_post(
+        &app,
+        &jwt,
+        "/api/settings/workbuddy-activities",
+        json!({"enabled": true}),
+    )
+    .await;
+    assert_eq!(
+        app.admin_get("/api/settings/workbuddy-activities").await["enabled"],
+        true
+    );
+}
+
+// ---------- Qoder(国内) ----------
+
+/// Q1:国内站在线登录(PKCE)。init 返回的授权链接带 S256 challenge;poll 用与它配对
+/// 的 verifier 轮询,先 pending 后 ready;建出的渠道 kind / 备注正确、地址仍是官方
+/// 网关,api_key 是登录拿到的 refresh token(随后换发端点收到的就是它)。
+#[tokio::test]
+async fn q1_qoder_login_creates_channel_storing_refresh_token() {
+    let mock = Mock::start().await;
+    let app = spawn_app(&mock, None).await;
+    let jwt = app.admin_token().await;
+    mock.on(
+        "/api/v1/deviceToken/poll",
+        vec![
+            Step::once(202, json!({})),
+            Step::once(
+                200,
+                json!({"token": "qoder_access_login", "refresh_token": "drt-7"}),
+            ),
+        ],
+    );
+
+    let init = admin_post(&app, &jwt, "/api/providers/qoder/login-init", json!({})).await;
+    let authorize = init["authorize_url"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        authorize.starts_with(&format!("{}/device/selectAccounts?", mock.base)),
+        "{init}"
+    );
+    for fragment in [
+        "challenge_method=S256",
+        "redirect_uri=qoder-work-cn://",
+        &format!("client_id={QODER_CLIENT_ID}"),
+        "machine_id=",
+    ] {
+        assert!(
+            authorize.contains(fragment),
+            "授权链接缺 {fragment}:{authorize}"
+        );
+    }
+    let challenge = query_param(&authorize, "challenge").unwrap();
+    assert_eq!(
+        challenge.len(),
+        43,
+        "S256 challenge 是 32 字节的 base64url:{challenge}"
+    );
+    let flow_id = init["flow_id"].as_str().unwrap().to_string();
+
+    let pending = admin_post(
+        &app,
+        &jwt,
+        "/api/providers/qoder/login-poll",
+        json!({"flow_id": &flow_id}),
+    )
+    .await;
+    assert_eq!(pending, json!({"status": "pending"}));
+    let ready = admin_post(
+        &app,
+        &jwt,
+        "/api/providers/qoder/login-poll",
+        json!({"flow_id": &flow_id}),
+    )
+    .await;
+    assert_eq!(ready["status"], "ready", "{ready}");
+    let pid = ready["provider_id"].as_str().unwrap().to_string();
+
+    // 轮询:verifier 与授权链接里的 challenge 配对(S256),nonce 与链接里的一致
+    let polls = mock.to("/api/v1/deviceToken/poll");
+    assert_eq!(polls.len(), 2, "{polls:?}");
+    for p in &polls {
+        assert!(
+            p.target.starts_with("/api/v1/deviceToken/poll?"),
+            "{}",
+            p.target
+        );
+        assert_eq!(
+            query_param(&p.target, "challenge_method").as_deref(),
+            Some("S256")
+        );
+        assert_eq!(
+            query_param(&p.target, "nonce"),
+            query_param(&authorize, "nonce"),
+            "nonce 前后一致"
+        );
+    }
+    let verifier = query_param(&polls[1].target, "verifier").unwrap();
+    let digest = <sha2::Sha256 as sha2::Digest>::digest(verifier.as_bytes());
+    assert_eq!(
+        challenge,
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest),
+        "poll 带的 verifier 必须是授权链接里 challenge 的原像"
+    );
+
+    // 账号信息用登录拿到的 access token
+    let me = mock.to("/api/v1/userinfo");
+    assert_eq!(me.len(), 1);
+    assert_eq!(
+        me[0].header("authorization").as_deref(),
+        Some("Bearer qoder_access_login")
+    );
+
+    let row = app.provider(&pid).await;
+    assert_eq!(row["channel_kind"], "qoder", "{row}");
+    assert_eq!(row["name"], "Qoder 青禾", "名称取 userinfo 的昵称");
+    assert_eq!(row["note"], "[国内] uid=q_uid_1");
+    assert_eq!(
+        row["openai_base_url"], "https://gateway.qoder.com.cn/",
+        "地址仍是官方网关(出参按 URL 规范化,带尾斜杠)"
+    );
+    assert_eq!(row["protocols"], json!(["openai"]));
+    assert!(row.get("api_key").is_none(), "api_key 永不出参:{row}");
+    let models = row["models"].as_array().expect("登录建出的渠道带内置目录");
+    assert!(
+        models.contains(&json!("GLM-5.3")) && models.contains(&json!("Auto")),
+        "{row}"
+    );
+
+    // key = drt-7:拉账号信息时换发端点收到它(走 deviceToken/refresh)
+    let info = account_info(&app, &pid, "qoder").await;
+    assert_eq!(info["user"]["id"], "q_uid_1", "{info}");
+    assert_eq!(info["plan"]["plan"], "free", "{info}");
+    let refreshes = mock.to("/api/v1/deviceToken/refresh");
+    assert_eq!(refreshes.len(), 1, "{refreshes:?}");
+    assert_eq!(refreshes[0].json(), json!({"refresh_token": "drt-7"}));
+    assert_refresh_token_stays_on_token_endpoint(&mock.requests(), &["drt-7", "drt-8"]);
+}
+
+/// Q2:渠道 api_key=drt-0 → 走 deviceToken/refresh 换发(`expires_in` 是毫秒)→ 对话
+/// 请求带 COSY 签名头族,请求体按官方字母表编码(解码后是 Qoder 的 chat 结构,模型名
+/// 换成目录里的 key),响应的信封被拆开、折成一条 completion,usage 进记账。refresh
+/// token 只出现在换发端点的体里——身份体里那份是加密的。
+#[tokio::test]
+async fn q2_chat_is_cosy_signed_and_envelope_is_folded() {
+    let mock = Mock::start().await;
+    let app = spawn_app(&mock, None).await;
+    let user = app.seed_user_funded().await;
+    seed_qoder(&app, "drt-0").await;
+
+    let resp = chat_openai(&app, &user.api_key, "GLM-5.3").await;
+    assert_eq!(resp.status(), 200, "{:?}", resp.text().await);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["object"], "chat.completion", "{body}");
+    assert_eq!(body["choices"][0]["message"]["content"], "OK", "{body}");
+    assert_eq!(body["usage"]["total_tokens"], 8, "{body}");
+    let log = wait_success_log(&app, &user.id, WAIT).await;
+    assert_eq!(log["total_tokens"], 8, "usage 进了记账:{log}");
+
+    let sent = mock.to(QODER_CHAT);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0].method, "POST");
+    assert_eq!(query_param(&sent[0].target, "Encode").as_deref(), Some("1"));
+    let auth = sent[0].header("authorization").unwrap_or_default();
+    assert!(auth.starts_with("Bearer COSY."), "COSY 签名:{auth}");
+    assert_eq!(
+        auth.matches('.').count(),
+        2,
+        "Bearer COSY.{{payload}}.{{sig}}:{auth}"
+    );
+    for (name, want) in [
+        ("cosy-version", "1.1.75"),
+        ("cosy-user", "q_uid_1"),
+        ("cosy-business-product", "cli"),
+        ("login-version", "v2"),
+        ("x-model-key", "gmodel"),
+        ("x-model-source", "system"),
+    ] {
+        assert_eq!(
+            sent[0].header(name).as_deref(),
+            Some(want),
+            "{name}: {sent:?}"
+        );
+    }
+    for name in [
+        "cosy-key",
+        "cosy-date",
+        "cosy-machinetoken",
+        "cosy-machinehostname",
+    ] {
+        assert!(
+            !sent[0].header(name).unwrap_or_default().is_empty(),
+            "{name} 不应为空"
+        );
+    }
+    assert!(
+        uuid_shaped(&sent[0].header("cosy-machineid").unwrap_or_default()),
+        "机器标识:{sent:?}"
+    );
+    // 请求体:解码后是 Qoder 的 chat 结构
+    let decoded = qoder_decode(&sent[0].body);
+    assert_eq!(decoded["model_config"]["key"], "gmodel", "{decoded}");
+    assert_eq!(decoded["model_config"]["display_name"], "GLM-5.3");
+    assert_eq!(decoded["session_type"], "qodercli");
+    assert_eq!(decoded["stream"], true);
+    assert_eq!(decoded["messages"][0]["content"], "你好");
+    assert_eq!(decoded["chat_context"]["text"]["text"], "你好");
+    assert!(
+        uuid_shaped(decoded["request_id"].as_str().unwrap_or("")),
+        "{decoded}"
+    );
+
+    let refreshes = mock.to("/api/v1/deviceToken/refresh");
+    assert_eq!(refreshes.len(), 1, "{refreshes:?}");
+    assert_eq!(refreshes[0].json(), json!({"refresh_token": "drt-0"}));
+    assert_refresh_token_stays_on_token_endpoint(&mock.requests(), &["drt-0", "drt-1"]);
+    let raw = body.to_string();
+    assert!(
+        !raw.contains("drt-0") && !raw.contains("access-1"),
+        "客户端响应不带任何 token:{raw}"
+    );
+}
+
+/// Q3:流式下游——信封逐帧拆开再转发,客户端收到的是标准 OpenAI chunk,以 [DONE] 收尾。
+#[tokio::test]
+async fn q3_stream_client_receives_unwrapped_sse() {
+    let mock = Mock::start().await;
+    let app = spawn_app(&mock, None).await;
+    let user = app.seed_user_funded().await;
+    seed_qoder(&app, "drt-0").await;
+
+    let text = chat_openai_stream(&app, &user.api_key, "GLM-5.3").await;
+    assert!(text.contains("\"content\":\"OK\""), "{text}");
+    assert!(
+        !text.contains("statusCodeValue"),
+        "信封不该透给客户端:{text}"
+    );
+    assert!(text.trim_end().ends_with("data: [DONE]"), "{text}");
+    wait_success_count(&app, &user.id, "GLM-5.3", 1).await;
+    assert_eq!(mock.to(QODER_CHAT).len(), 1);
+}
+
+/// Q4:`pt-` 个人令牌走 jobToken/exchange(体里是 personal_token),不走刷新端点。
+#[tokio::test]
+async fn q4_personal_token_uses_exchange_endpoint() {
+    let mock = Mock::start().await;
+    let app = spawn_app(&mock, None).await;
+    let user = app.seed_user_funded().await;
+    seed_qoder(&app, "pt-e2e-token").await;
+
+    let resp = chat_openai(&app, &user.api_key, "GLM-5.3").await;
+    assert_eq!(resp.status(), 200, "{:?}", resp.text().await);
+    assert_eq!(
+        resp.json::<Value>().await.unwrap()["choices"][0]["message"]["content"],
+        "OK"
+    );
+
+    let exchanges = mock.to("/api/v1/jobToken/exchange");
+    assert_eq!(exchanges.len(), 1, "{exchanges:?}");
+    assert_eq!(
+        exchanges[0].json(),
+        json!({"personal_token": "pt-e2e-token"})
+    );
+    assert!(
+        mock.to("/api/v1/deviceToken/refresh").is_empty()
+            && mock.to("/api/v1/jobToken/refresh").is_empty(),
+        "个人令牌不走刷新端点"
+    );
+    let sent = mock.to(QODER_CHAT);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(
+        sent[0]
+            .header("authorization")
+            .unwrap_or_default()
+            .starts_with("Bearer COSY."),
+        "{sent:?}"
+    );
+}
+
+/// Q5:领取只对 CLAIMABLE 且达标的活动发请求;每日模式只领积分、不碰 Pro 包;被上游
+/// 拒绝的不计入已领;同一身份已被领过(SAME_PERSON_ALREADY_CLAIMED)时 6 小时内不再
+/// 打上游。
+#[tokio::test]
+async fn q5_claim_only_claimable_and_backs_off_on_same_person() {
+    let mock = Mock::start().await;
+    let app = spawn_app(&mock, None).await;
+    let jwt = app.admin_token().await;
+    let pid = seed_qoder(&app, "drt-0").await;
+    mock.on(
+        "/sash/api/v1/me/campaigns",
+        vec![Step::always(200, json!({"campaigns": [
+            {"campaignId": "c_credits", "claimStatus": "CLAIMABLE", "benefit": {"kind": "CREDITS"}},
+            {"campaignId": "c_locked", "claimStatus": "LOCKED", "benefit": {"kind": "CREDITS"}},
+            {"campaignId": "c_todo", "claimStatus": "CLAIMABLE", "requiredAchievementKey": "k1", "achievementCompleted": false, "benefit": {"kind": "CREDITS"}},
+            {"campaignId": "c_fail", "claimStatus": "CLAIMABLE", "benefit": {"kind": "CREDITS"}},
+            {"campaignId": "c_voucher", "claimStatus": "CLAIMABLE", "benefit": {"kind": "VOUCHER"}}
+        ]}))],
+    );
+    mock.on(
+        "/sash/api/v1/me/campaigns/c_credits/claim",
+        vec![Step::always(200, json!({}))],
+    );
+    mock.on(
+        "/sash/api/v1/me/campaigns/c_fail/claim",
+        vec![Step::always(500, json!({"failureCode": "UNKNOWN"}))],
+    );
+    mock.on(
+        "/sash/api/v1/me/campaigns/c_voucher/claim",
+        vec![Step::always(
+            200,
+            json!({"failureCode": "SAME_PERSON_ALREADY_CLAIMED"}),
+        )],
+    );
+
+    // 每日模式:只领积分。c_fail 被上游拒绝 → 进 failed、不算已领
+    let daily = qoder_claim_mode(&app, &jwt, &pid, "daily").await;
+    assert_eq!(daily["claimed"], json!(["c_credits"]), "{daily}");
+    assert_eq!(daily["failed"][0]["id"], "c_fail", "{daily}");
+    assert_eq!(daily["ok"], false, "有被拒的就不算全成:{daily}");
+    assert_eq!(daily["blocked"], false);
+    assert!(daily["pro"].is_null(), "每日模式不试 Pro 包:{daily}");
+    assert_eq!(
+        mock.to("/sash/api/v1/me/campaigns/c_credits/claim").len(),
+        1
+    );
+    assert!(
+        mock.to("/sash/api/v1/me/campaigns/c_todo/claim").is_empty()
+            && mock
+                .to("/sash/api/v1/me/campaigns/c_locked/claim")
+                .is_empty(),
+        "没达标的和 LOCKED 的不发请求"
+    );
+    assert!(
+        mock.to("/sash/api/v1/me/campaigns/c_voucher/claim")
+            .is_empty()
+    );
+    assert!(
+        mock.to("/sash/api/v1/me/pro-upgrade/eligibility")
+            .is_empty(),
+        "每日模式不查 Pro 包资格"
+    );
+    let claim = &mock.to("/sash/api/v1/me/campaigns/c_credits/claim")[0];
+    assert_eq!(
+        claim.header("authorization").as_deref(),
+        Some("Bearer access-1")
+    );
+
+    // 全部模式:兑换码被「同一身份已领过」挡回 → blocked,不算已领;之后试 Pro 包
+    let all = qoder_claim_mode(&app, &jwt, &pid, "all").await;
+    assert_eq!(all["claimed"], json!(["c_credits"]), "{all}");
+    assert_eq!(all["blocked"], true);
+    assert_eq!(all["pro"]["detail"], "当前不可领 Pro 包", "{all}");
+    assert_eq!(
+        mock.to("/sash/api/v1/me/campaigns/c_voucher/claim").len(),
+        1
+    );
+    assert_eq!(mock.to("/sash/api/v1/me/pro-upgrade/eligibility").len(), 1);
+
+    // 退避期内零上游请求
+    let mark = mock.request_count();
+    let skipped = qoder_claim_mode(&app, &jwt, &pid, "all").await;
+    assert!(
+        skipped["skipped"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("6 小时"),
+        "{skipped}"
+    );
+    assert_eq!(mock.request_count(), mark, "退避期内零上游请求");
+}
+
+/// Q6:账号信息三段(用户 / 额度 / 套餐)各打各的端点,带的是换来的 access token;
+/// 拉模型新建态不打上游、编辑态走 COSY 签名通道;自动领取开关可读可写。
+#[tokio::test]
+async fn q6_account_info_models_and_activity_switch() {
+    let mock = Mock::start().await;
+    let app = spawn_app(&mock, None).await;
+    let jwt = app.admin_token().await;
+
+    // 拉模型,新建态:不换发、不打上游,给内置目录
+    let resp = fetch_models(
+        &app,
+        &jwt,
+        json!({"base_url": "https://gateway.qoder.com.cn", "api_key": "drt-typed-in-form", "protocol": "openai", "channel_kind": "qoder"}),
+    )
+    .await;
+    assert_eq!(resp.status(), 200, "{:?}", resp.text().await);
+    let defaults: Vec<&str> = aikun_channels::adapters::qoder::DEFAULT_MODELS.to_vec();
+    assert_eq!(
+        resp.json::<Value>().await.unwrap()["models"],
+        json!(defaults)
+    );
+    assert!(
+        mock.requests().is_empty(),
+        "新建态既不换发也不打上游:{:?}",
+        mock.requests()
+    );
+
+    let pid = seed_qoder(&app, "drt-0").await;
+
+    let info = account_info(&app, &pid, "qoder").await;
+    assert_eq!(info["user"]["id"], "q_uid_1", "{info}");
+    assert_eq!(info["quota"]["credits"]["total"], 500, "{info}");
+    assert_eq!(info["plan"]["plan"], "free", "{info}");
+    for path in [
+        "/api/v1/userinfo",
+        "/api/v2/quota/usage",
+        "/api/v2/user/plan",
+    ] {
+        assert_eq!(
+            mock.to(path)[0].header("authorization").as_deref(),
+            Some("Bearer access-1"),
+            "{path}"
+        );
+    }
+
+    // 编辑态拉模型:走网关的 COSY 签名通道,返回目录里的展示名
+    let resp = fetch_models(
+        &app,
+        &jwt,
+        json!({"base_url": "https://gateway.qoder.com.cn", "api_key": "", "protocol": "openai", "provider_id": &pid, "channel_kind": "qoder"}),
+    )
+    .await;
+    assert_eq!(resp.status(), 200, "{:?}", resp.text().await);
+    assert_eq!(
+        resp.json::<Value>().await.unwrap()["models"],
+        json!(["GLM-5.3", "DeepSeek-V4-Pro"])
+    );
+    let list = mock.to("/algo/api/v2/model/list");
+    assert_eq!(list.len(), 1, "{list:?}");
+    assert!(
+        list[0]
+            .header("authorization")
+            .unwrap_or_default()
+            .starts_with("Bearer COSY.")
+    );
+    assert_eq!(query_param(&list[0].target, "Encode").as_deref(), Some("1"));
+    assert!(
+        list[0].body.is_ascii() && !list[0].body.contains('{'),
+        "请求体是编码过的:{:?}",
+        list[0].body
+    );
+
+    // 连通性测试:先换 access token 再查 userinfo
+    let r = app
+        .client()
+        .post(format!("{}/api/providers/{pid}/tests", app.base))
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201, "{:?}", r.text().await);
+    assert_eq!(r.json::<Value>().await.unwrap()["status"], "healthy");
+
+    // 自动领取开关:默认开,可关可开
+    assert_eq!(
+        app.admin_get("/api/settings/qoder-activities").await["enabled"],
+        true,
+        "默认开"
+    );
+    let saved = admin_post(
+        &app,
+        &jwt,
+        "/api/settings/qoder-activities",
+        json!({"enabled": false}),
+    )
+    .await;
+    assert_eq!(saved, json!({"enabled": false}));
+    assert_eq!(
+        app.admin_get("/api/settings/qoder-activities").await["enabled"],
+        false
+    );
 }

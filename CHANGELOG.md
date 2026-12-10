@@ -7,6 +7,52 @@
 
 ## [Unreleased]
 
+### 变更（数据库：SurrealDB → PostgreSQL）
+
+- **运行库换成 PostgreSQL**（开发与测试基于 18）。数据库配置只剩 `AIKUN_DATABASE_URL`（`postgres://`），另有两个可选项：`AIKUN_DB_SCHEMA`（表所在的 schema，默认 `public`）和 `AIKUN_DB_POOL_SIZE`（连接池上限，默认 16）。`--surreal-url` 与 `AIKUN_SURREAL_URL` 已删除：还留着的话启动时报错并提示改法。
+- **从 SurrealDB 升级要用迁移工具搬一次数据**：停掉旧网关 → `aikun-migrate copy`（源库只读，搬完逐表、逐行、逐字段对账，全部一致才报成功）→ 换连接串、启动新版本。余额、渠道密文、日志明细等全量搬运，ID 不变。步骤见 README「数据与升级」。
+- **网关重启后，当天已用的每日额度不再清零**。旧实现每次启动都会按日志重建当天的 API Key 用量计数器，但重建出来的行 key 多带了一层反引号，而配额检查查的是不带反引号的 key，于是重启后的配额检查只看得到重启以后的用量。
+- **吞吐提高**：同一基准下并发 50 约 945 QPS（远程 SurrealDB 约 540，更早的嵌入式 SurrealKV 约 576），并发 10 / 100 / 200 也在 890–945 之间。
+- 请求日志的 `id` 变为自增整数（对外仍是字符串，内容从 26 位 ULID 变成数字）。列表排序与筛选都不依赖它的具体取值。
+- 网关到数据库的连接不加密（未启用 TLS，连接串里的 `sslmode` 不生效），请同机部署或放在可信网络内。
+- 测试与基准脚本改用 `AIKUN_TEST_DATABASE_URL`，每个用例在测试库里新建一个临时 schema；CI 改用 `postgres:18` 服务。
+
+### 工程（数据库）
+
+- 存储层重写为 `crates/aikun-store/src/postgres/`（`tokio-postgres` + `deadpool-postgres`，纯 Rust，musl 静态编译无障碍），`surrealdb` 依赖从依赖树中移除；能力 trait 的签名不变。
+- 表结构改为带序号的迁移文件（`migrations/0001_init.sql`），应用记录写进库内的 `schema_migrations`（含校验和）：库比二进制新、或迁移文件被改动过时拒绝启动。
+- `aikun-migrate` 改为 SurrealDB → PostgreSQL（`check` / `export` / `import` / `copy`）；SQLite → SurrealDB 那条老路已删除。设计与验证记录见 `docs/postgres-migration.md`。
+
+### 工程（CI）
+
+- **按分支分档跑**：推送到 `dev` 只跑测试；`main`（以及指向 `main` 的 PR）才跑 fmt / clippy / 生成物守卫 / 前端，并在**推送 `main` 时构建并发布镜像**（`latest` + `sha-<短>`）。同一 ref 连续推送会取消上一轮还在排队的 job。带版本号的镜像与多平台二进制仍由 tag 触发的 `release.yml` 产出。
+
+### 变更（WorkBuddy / Qoder 国内版）
+
+- **WorkBuddy（国内）** 不再是实验占位。在线登录走腾讯 CodeBuddy 设备授权，对话打到 `www.workbuddy.cn` 的 `/v2/chat/completions`。个人号按北京时间自动签到、连登兑换、猫猫旅行、活跃上报，并领取已经完成的成长任务。企业号和静态 Key 跳过这些活动。
+- **Qoder（国内）** 不再是实验占位。在线登录走 `qoder.com.cn` 设备授权，对话经 `gateway.qoder.com.cn` 的 COSY 签名通道。活动只领取已经可领的积分、兑换码和 Pro 包，不代做桌面任务。同一身份已被领过时 6 小时内不再重试。
+
+### 修复（WorkBuddy / Qoder 接入收尾）
+
+- **非流式请求的工具调用不再丢失**。两家的对话上游恒为 SSE，下游要非流式时网关把流折成一条补全；折叠此前只拼正文，`tool_calls` 整个丢掉——带工具调用的非流式请求会拿到一条空消息。现在按 index 归并分片（`arguments` 逐段拼接），`reasoning_content` 一并保留。
+- **上游 200 但回的不是 SSE 时不再算成功**。限流 / 鉴权失败的 JSON 信封此前会被折成正文为空的补全，按 200 成功记账；现在按坏体故障转移（客户端 502，日志记失败）。
+- **Qoder 换发认 camelCase 字段**（`deviceToken` / `jobToken`）。此前只认 `accessToken` / `access_token` / `token` / `device_token`，上游若按端点名回 `deviceToken`，`drt-` 渠道会一直换不出 access token。
+- **Qoder 的 PKCE verifier 改用密码学随机数**（32 字节，base64url 43 字符）。此前由时间种子经线性同余生成，可预测。
+- **签到 / 领奖被上游拒绝时不再报成功**。业务码非 0 或 HTTP 非 2xx 的活动请求归入 `failed`，`ok` 如实为 false（WorkBuddy 的任务领取、连登兑换、礼包、旅行；Qoder 的活动领取与 Pro 包）。企业号在账号概况里如实标为非个人号。
+- **Qoder 拉模型失败时如实报错**。此前目录接口非 2xx 时直接返回内置目录，看起来像拉成功了。
+- **「登录态作废」只认业务码字段**。此前对整个响应体做数字子串匹配，时间戳 / 请求 id 里出现同样的数字会把渠道误判成需要重新登录。
+- WorkBuddy 在线登录流过期或被放弃后会清掉（此前只在授权成功时删除，放弃的登录会一直留着）。
+- Qoder 只有一份内置模型目录：登录建出的渠道与新建态拉模型用同一份（适配器里的 `DEFAULT_MODELS`），此前两处各有一份、内容和顺序都不一样。
+- **渠道详情里的活动提示照实报结果**。活动接口一律 200 + 结果体，成败写在 `ok` / `failed` / `*_error` 里；此前的提示语是写死的，上游拒绝领取、上报被拒、账号信息没取到时界面照样说成功。现在按返回体说明：哪几项领取失败及原因、活跃上报失败、几项成长任务领取失败、连登兑换失败次数、账号信息哪几项没取到、同一身份已领过或已跳过。
+- **Qoder 账号概况：上游回非 2xx 时不再把错误体当成账号信息**。此前 userinfo / quota / plan 任一接口回 401 或 5xx，错误体原样记成该项账号信息；现在记成 `<项>_error`（与 WorkBuddy 一致）。
+- **在线登录弹窗不再显示「用户码 -」**。WorkBuddy / Qoder 的登录没有用户码（打开页面直接授权），此前的等待提示照拼「用户码 -」。
+
+### 工程（WorkBuddy / Qoder 可测）
+
+- **上游根可配置**：`AIKUN_WORKBUDDY_API_BASE`、`AIKUN_WORKBUDDY_AUTH_BASE`、`AIKUN_QODER_GATEWAY`、`AIKUN_QODER_OPENAPI`、`AIKUN_QODER_SITE`（默认空 = 官方）。此前地址写死，既有的渠道类型用例会带着假凭证去打真实的 `www.workbuddy.cn`；现在端到端测试把全部上游流量指向模拟服务。
+- 端到端补 W1–W7、Q1–Q6：在线登录、换发与轮换落库（跨重启）、SSE 折叠与流式、工具调用、坏体、会话作废、活动与开关、PKCE 配对、COSY 签名与请求体编码。
+- 前端改动过了浏览器冒烟（headless Chromium：登录页 → 表单登录 → 渠道页 → 两家的活动开关、详情面板、在线登录弹窗 → 其余页面），上游全部指向模拟服务：正常 / 拒绝 / 已领过三种场景 66 项、上游不可达 34 项全过，无未捕获异常。模拟服务的回复形状照端到端测试的夹具写的，未对真实上游验证。
+
 ## [0.8.0] - 2026-12-03
 ### 变更(代理可编辑可测试,日志可按 API Key 筛选)
 

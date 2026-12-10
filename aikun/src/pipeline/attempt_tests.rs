@@ -1,5 +1,5 @@
 //! `single_attempt` 对 OAuth 凭证托管渠道的集成单测:真实的管线发送路径 +
-//! 测试内的模拟上游 / token 端点 + mem:// 库(夹具见 `channel::test_support`)。
+//! 测试内的模拟上游 / token 端点 + 测试库(夹具见 `channel::test_support`)。
 //!
 //! 把计划 §3.1 接入点表的前两行锁住:发送前换 token、Permanent 走上游 401
 //! 口径、上游 401 强制刷新重发一次、Transient 按传输失败。
@@ -13,12 +13,12 @@ use tokio_util::sync::CancellationToken;
 use super::*;
 use crate::channel::oauth::{CredentialError, RELOGIN_HINT, TokenManager};
 use crate::channel::test_support::{
-    MockServer, Reply, app_state, kimi_row, mem_store, row_key, run_big_stack, seed_provider,
-    seed_row,
+    MockServer, Reply, app_state, kimi_row, row_key, run_big_stack, seed_provider, seed_row,
+    test_store,
 };
 use crate::pipeline::context::{Conversion, RequestCtx};
 use aikun_channels::adapters::grok_build::{CLIENT_VERSION, DEFAULT_MODELS, KIND};
-use aikun_store::surreal::billing_store::LogFilters;
+use aikun_store::postgres::billing_store::LogFilters;
 
 const CHAT: &str = "/v1/chat/completions";
 const TOKEN: &str = "/oauth2/token";
@@ -107,7 +107,7 @@ async fn wait_for_disabled(store: &crate::store::AppStore, id: &str) -> aikun_ch
 async fn recent_logs(
     store: &crate::store::AppStore,
     provider_id: &str,
-) -> Vec<aikun_store::surreal::billing_store::LogRow> {
+) -> Vec<aikun_store::postgres::billing_store::LogRow> {
     for _ in 0..200 {
         let (_, rows) = store
             .billing
@@ -145,7 +145,7 @@ fn managed_channel_sends_access_token_and_persists_rotation() {
         let _guard = IssuerGuard::set(&upstream.base);
         upstream.on(TOKEN, vec![token("access-1", Some("refresh-1"))]);
         upstream.on(CHAT, vec![chat_ok()]);
-        let store = mem_store().await;
+        let store = test_store().await;
         let p = seed_provider(&store, KIND, "refresh-0", &upstream.base, "").await;
         let state = app_state(&store);
         assert!(TokenManager::shared().is_managed(&p));
@@ -240,7 +240,7 @@ fn upstream_401_forces_refresh_and_retries_once() {
                 chat_ok(),
             ],
         );
-        let store = mem_store().await;
+        let store = test_store().await;
         let p = seed_provider(&store, KIND, "refresh-0", &upstream.base, "").await;
         let state = app_state(&store);
 
@@ -307,7 +307,7 @@ fn invalid_grant_fails_like_upstream_401_and_disables_with_relogin_reason() {
                 json!({"error": "invalid_grant", "error_description": "refresh token refresh-0 was rotated"}),
             )],
         );
-        let store = mem_store().await;
+        let store = test_store().await;
         let p = seed_provider(&store, KIND, "refresh-0", &upstream.base, "").await;
         let state = app_state(&store);
 
@@ -376,7 +376,7 @@ fn transient_exchange_failure_is_a_transport_error() {
             TOKEN,
             vec![Reply::json(500, json!({"error": "server_error"}))],
         );
-        let store = mem_store().await;
+        let store = test_store().await;
         let p = seed_provider(&store, KIND, "refresh-0", &upstream.base, "").await;
         let state = app_state(&store);
 
@@ -427,7 +427,7 @@ fn unmanaged_channel_keeps_plain_bearer() {
     run_big_stack(async {
         let upstream = MockServer::start().await;
         upstream.on(CHAT, vec![chat_ok()]);
-        let store = mem_store().await;
+        let store = test_store().await;
         let p = seed_provider(&store, "generic", "sk-plain", &upstream.base, "").await;
         let state = app_state(&store);
         assert!(!TokenManager::shared().is_managed(&p));
@@ -486,7 +486,7 @@ fn mid_chain_row_request_reuses_cached_token() {
                 chat_ok(),
             ],
         );
-        let store = mem_store().await;
+        let store = test_store().await;
         let p = seed_provider(&store, KIND, "refresh-0", &upstream.base, "").await;
         let state = app_state(&store);
         let body = json!({"model": "grok-test", "messages": [{"role": "user", "content": "hi"}]});
@@ -577,7 +577,7 @@ fn concurrent_401s_force_a_single_refresh() {
                 chat_ok(),
             ],
         );
-        let store = mem_store().await;
+        let store = test_store().await;
         let p = seed_provider(&store, KIND, "refresh-0", &upstream.base, "").await;
         let state = app_state(&store);
         let body = json!({"model": "grok-test", "messages": [{"role": "user", "content": "hi"}]});
@@ -657,7 +657,7 @@ fn kimi_channel_sends_direct_with_honest_headers() {
         let _guard = KimiHostGuard;
         upstream.on(KIMI_TOKEN, vec![token("access-1", Some("refresh-1"))]);
         upstream.on(KIMI_MESSAGES, vec![anthropic_ok()]);
-        let store = mem_store().await;
+        let store = test_store().await;
         let p = seed_row(
             &store,
             kimi_row(
@@ -787,7 +787,7 @@ fn kimi_openai_protocol_path_normalizes_tool_schemas() {
         let _guard = KimiHostGuard;
         upstream.on(KIMI_TOKEN, vec![token("access-1", None)]);
         upstream.on(KIMI_CHAT, vec![chat_ok()]);
-        let store = mem_store().await;
+        let store = test_store().await;
         let mut row = kimi_row("refresh-0", &format!("{}/coding/v1", upstream.base), "");
         row.protocols_json = r#"["openai"]"#.into();
         row.default_protocol = "openai".into();
@@ -849,8 +849,8 @@ const MESSAGES: &str = "/v1/messages";
 
 /// 「MiniMax Code 在线登录产物」形态的渠道行:Anthropic、备注带 `[国内]`、
 /// 行内 api_key 是 refresh token。
-fn minimax_row(key: &str, base: &str) -> aikun_store::surreal::channels_store::NewProvider {
-    aikun_store::surreal::channels_store::NewProvider {
+fn minimax_row(key: &str, base: &str) -> aikun_store::postgres::channels_store::NewProvider {
+    aikun_store::postgres::channels_store::NewProvider {
         name: "minimax-code-test".into(),
         channel_kind: aikun_channels::adapters::minimax_code::KIND.into(),
         protocols_json: r#"["anthropic"]"#.into(),
@@ -874,7 +874,7 @@ fn minimax_channel_swaps_refresh_token_for_access_token() {
         let _guard = MinimaxOriginGuard::set(&upstream.base);
         upstream.on(TOKEN, vec![token("access-1", Some("refresh-1"))]);
         upstream.on(MESSAGES, vec![anthropic_ok()]);
-        let store = mem_store().await;
+        let store = test_store().await;
         let p = seed_row(&store, minimax_row("refresh-0", &upstream.base)).await;
         let state = app_state(&store);
         assert!(
@@ -945,7 +945,7 @@ fn minimax_upstream_401_forces_refresh_and_retries_once() {
                 anthropic_ok(),
             ],
         );
-        let store = mem_store().await;
+        let store = test_store().await;
         let p = seed_row(&store, minimax_row("refresh-0", &upstream.base)).await;
         let state = app_state(&store);
 
@@ -1002,7 +1002,7 @@ fn minimax_access_token_only_row_is_flagged_for_relogin() {
                 json!({"error": "invalid_grant", "error_description": "expired"}),
             )],
         );
-        let store = mem_store().await;
+        let store = test_store().await;
         let p = seed_row(&store, minimax_row("legacy-access-token", &upstream.base)).await;
         let state = app_state(&store);
 
@@ -1045,7 +1045,7 @@ fn minimax_access_token_only_row_is_flagged_for_relogin() {
 fn minimax_token_endpoint_follows_region() {
     let _origin = crate::channel::test_support::lock_minimax_origin();
     run_big_stack(async {
-        let store = mem_store().await;
+        let store = test_store().await;
         let mut intl = minimax_row("r", "https://agent.minimax.io/x");
         intl.note = "国际 MiniMax Code 在线登录".into();
         intl.website_url = "https://agent.minimax.io".into();

@@ -4,9 +4,9 @@
 //! 匹配规则与 SQLite 侧 `billing::find_price` 逐值一致:精确命中优先;
 //! 否则取以 `*` 结尾的通配条目中最长前缀;单独的 `*` 是兜底条目。
 //!
-//! 阶段 S:播种入口在 Surreal 侧(`surreal/billing_store.rs` 的
-//! `seed_default_prices_if_empty`),快照与汇率折算统一收口到本文件的
-//! [`default_price_rules`],消除双处定义(原 TODO 已结)。
+//! 播种入口在 PostgreSQL 侧(`postgres/billing_store.rs` 的
+//! `seed_default_prices_if_empty`,二进制启动时调用),快照与汇率折算统一收口到
+//! 本文件的 [`default_price_rules`],消除双处定义(原 TODO 已结)。
 
 use crate::PriceRule;
 

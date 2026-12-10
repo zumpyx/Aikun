@@ -93,7 +93,7 @@ impl Drop for StreamAbortGuard {
         }
         let latency = self.start.elapsed().as_millis() as i32;
         let (p, c, t, k) = self.usage.lock().map(|u| *u).unwrap_or((0, 0, 0, 0));
-        // 阶段 S:记账是 async Surreal 查询,Drop 里投递为独立任务(无
+        // 记账是 async 数据库查询,Drop 里投递为独立任务(无
         // runtime 上下文时丢弃并留痕——进程已在关停,与旧的"无运行时
         // 同步写"等价取舍:499 断连的补偿记账尽力而为)。
         let store = self.store.clone();

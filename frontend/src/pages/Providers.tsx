@@ -17,9 +17,10 @@ import { ChannelDetailDialog } from './providers/ChannelDetailDialog'
 import { ImportDialog } from './providers/ImportDialog'
 import { MiniMaxSchedule } from './providers/MiniMaxSchedule'
 import {
-  DEEPSEEK, GROK_BUILD, KIMI_CN, MINIMAX_CN, ZCODE_CN,
+  DEEPSEEK, GROK_BUILD, KIMI_CN, MINIMAX_CN, QODER_CN, WORKBUDDY_CN, ZCODE_CN,
   builtinDefFor, sectionOf, type BuiltinDef, type SectionId,
 } from './providers/registry'
+import { ActivitySchedule } from './providers/ActivitySchedule'
 import type { ProviderDetail } from './providers/types'
 
 /** 接口单页上限 200;超出部分不显示(页面顶部有提示)。 */
@@ -63,7 +64,7 @@ export default function Providers() {
   }
 
   const groups: Record<SectionId, ProviderDetail[]> = {
-    'zcode-cn': [], 'minimax-code-cn': [], 'kimi-code-cn': [], 'grok-build': [], deepseek: [], other: [], custom: [],
+    'zcode-cn': [], 'minimax-code-cn': [], 'kimi-code-cn': [], workbuddy: [], qoder: [], 'grok-build': [], deepseek: [], other: [], custom: [],
   }
   for (const p of rows) groups[sectionOf(p)].push(p)
 
@@ -293,6 +294,32 @@ export default function Providers() {
       >
         <div className="px-4 pt-3"><MiniMaxSchedule /></div>
         <ChannelTable rows={groups['minimax-code-cn']} selected={selected} onToggle={toggleOne} onToggleAll={toggleAll} actions={accountActions} emptyText={loading ? '加载中...' : '暂无账号——用「在线登录」一键接入(推荐),或「添加账号」粘贴 OAuth refresh token'} />
+      </Section>
+
+      <Section
+        title={WORKBUDDY_CN.label} desc={WORKBUDDY_CN.desc} rows={groups.workbuddy} unit="账号"
+        toolbar={<>
+          <Button variant="outline" onClick={() => setDialog({ kind: 'login', def: WORKBUDDY_CN })}>在线登录</Button>
+          <Button onClick={() => setDialog({ kind: 'account', def: WORKBUDDY_CN })}>添加账号</Button>
+          <Button variant="outline" onClick={() => void setGroupPriority(WORKBUDDY_CN.label, groups.workbuddy)}>统一优先级</Button>
+        </>}
+        footnote="个人号每天北京时间 09:00 / 21:00 签到并处理连登与猫猫旅行，10:00 上报活跃，11:00 领取已完成的成长任务，22:00 续期。企业号和静态 Key 不跑这些活动。国内直连，不需要代理。"
+      >
+        <div className="px-4 pt-3"><ActivitySchedule path="/api/settings/workbuddy-activities" label="自动活动" /></div>
+        <ChannelTable rows={groups.workbuddy} selected={selected} onToggle={toggleOne} onToggleAll={toggleAll} actions={accountActions} emptyText={loading ? '加载中...' : '暂无账号——用「在线登录」接入国内 WorkBuddy'} />
+      </Section>
+
+      <Section
+        title={QODER_CN.label} desc={QODER_CN.desc} rows={groups.qoder} unit="账号"
+        toolbar={<>
+          <Button variant="outline" onClick={() => setDialog({ kind: 'login', def: QODER_CN })}>在线登录</Button>
+          <Button onClick={() => setDialog({ kind: 'account', def: QODER_CN })}>添加账号</Button>
+          <Button variant="outline" onClick={() => void setGroupPriority(QODER_CN.label, groups.qoder)}>统一优先级</Button>
+        </>}
+        footnote="每天北京时间 09:00 / 21:00 领取已可领的积分和兑换码，并尝试一次 Pro 包；22:00 续期。网关不代做桌面任务。同一身份已被领过时，6 小时内不再重试。"
+      >
+        <div className="px-4 pt-3"><ActivitySchedule path="/api/settings/qoder-activities" label="自动领取" /></div>
+        <ChannelTable rows={groups.qoder} selected={selected} onToggle={toggleOne} onToggleAll={toggleAll} actions={accountActions} emptyText={loading ? '加载中...' : '暂无账号——用「在线登录」接入国内 Qoder'} />
       </Section>
 
       <Section

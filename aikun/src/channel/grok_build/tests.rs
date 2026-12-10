@@ -15,7 +15,7 @@ use serde_json::json;
 
 use super::*;
 use crate::channel::test_support::{
-    MockServer, Reply, mem_store, row_key, run_big_stack, seed_provider,
+    MockServer, Reply, row_key, run_big_stack, seed_provider, test_store,
 };
 
 fn b64url(s: &str) -> String {
@@ -652,7 +652,7 @@ fn device_login_init_poll_ready_creates_channel() {
                 })),
             ],
         );
-        let store = mem_store().await;
+        let store = test_store().await;
         let state = crate::channel::test_support::app_state(&store);
         hermetic_login_client(&state);
 
@@ -758,7 +758,7 @@ fn device_login_honors_proxy() {
                 json!({"device_code": "dc", "user_code": "A", "verification_uri": "https://a.b"}),
             )],
         );
-        let store = mem_store().await;
+        let store = test_store().await;
         let state = crate::channel::test_support::app_state(&store);
         let err = login_init(
             State(state.clone()),
@@ -791,7 +791,7 @@ fn device_poll_terminal_outcomes() {
         let issuer = MockServer::start().await;
         super::init(issuer.base.clone());
         let _restore = RestoreIssuer;
-        let store = mem_store().await;
+        let store = test_store().await;
         let state = crate::channel::test_support::app_state(&store);
 
         // 四条登录流各轮询一次,按发起顺序出队;第 5 个响应留给第 4 条流的重试
@@ -864,7 +864,7 @@ fn device_poll_transient_outcomes_keep_login_flow() {
         let issuer = MockServer::start().await;
         super::init(issuer.base.clone());
         let _restore = RestoreIssuer;
-        let store = mem_store().await;
+        let store = test_store().await;
         let state = crate::channel::test_support::app_state(&store);
 
         // 两条登录流:一条遇代理 502 错误页(非 JSON),一条遇上游 429
@@ -944,7 +944,7 @@ fn account_info_handler_sections_revoked_and_models_writeback() {
         let issuer = MockServer::start().await;
         super::init(issuer.base.clone());
         let _restore = RestoreIssuer;
-        let store = mem_store().await;
+        let store = test_store().await;
         let state = crate::channel::test_support::app_state(&store);
         let token = jwt(json!({"sub": "u-1", "email": "me@x.ai", "tier": 1}));
         issuer.on(

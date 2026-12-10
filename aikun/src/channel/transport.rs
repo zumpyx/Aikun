@@ -67,6 +67,24 @@ pub async fn read_json_limited(
     serde_json::from_slice(&buf).map_err(|e| BodyReadError::Parse(e.to_string()))
 }
 
+/// 读取上游响应正文（不解析 JSON）。WorkBuddy / Qoder 的非流式调用实际上收到的是 SSE。
+pub async fn read_text_limited(
+    resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<String, BodyReadError> {
+    use futures_util::StreamExt;
+    let mut stream = std::pin::pin!(resp.bytes_stream());
+    let mut buf: Vec<u8> = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let bytes = chunk.map_err(|e| BodyReadError::Read(e.to_string()))?;
+        if buf.len() + bytes.len() > max_bytes {
+            return Err(BodyReadError::TooLarge(max_bytes));
+        }
+        buf.extend_from_slice(&bytes);
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
 /// Build a proper URL path based on provider type and base URL.
 pub use aikun_channels::build_api_url; // 移至 channels crate,re-export 保持旧路径
 
@@ -334,6 +352,16 @@ pub async fn send_request(
         connect_timeout_secs,
     );
 
+    if provider.channel_kind.trim() == aikun_channels::adapters::qoder::KIND {
+        return crate::channel::qoder::send_chat(
+            &client,
+            provider,
+            &request_body,
+            ttfb_timeout_secs,
+        )
+        .await;
+    }
+
     adapter.prepare_request(provider, protocol, &mut request_body);
     let url = adapter.chat_url(provider, protocol);
 
@@ -490,7 +518,11 @@ pub async fn send_request(
     // idle 超时约束);但首字节必须有界:上游 accept 后迟迟不发响应头时
     // 按传输失败处理并故障转移,而不是挂到整体重试 deadline 才被取消。
     // 首字节上界来自 AIKUN_TTFB_TIMEOUT_SECS(9.2),不再借道渠道超时。
-    let send_result = if stream {
+    // WorkBuddy 的上游恒为 SSE(适配器把 stream 改成了 true):下游要非流式时
+    // 首字节同样要有界。
+    let upstream_streams =
+        stream || provider.channel_kind.trim() == aikun_channels::adapters::workbuddy::KIND;
+    let send_result = if upstream_streams {
         match tokio::time::timeout(
             std::time::Duration::from_secs(ttfb_timeout_secs.max(1)),
             req.send(),

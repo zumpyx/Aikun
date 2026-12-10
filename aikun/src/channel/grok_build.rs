@@ -35,7 +35,7 @@ use tracing::{info, warn};
 
 use aikun_channels::adapters::grok_build::{BASE, CLIENT_VERSION, DEFAULT_MODELS, KIND};
 use aikun_channels::{Provider, base_url_for};
-use aikun_store::surreal::channels_store::{NewProvider, ProviderPatch};
+use aikun_store::postgres::channels_store::{NewProvider, ProviderPatch};
 
 use crate::AppState;
 use crate::channel::oauth::{CredentialError, OAuthApp, RELOGIN_HINT, TokenManager, Tokens};
@@ -105,6 +105,7 @@ pub fn oauth_app(_provider: &Provider) -> OAuthApp {
         // 登录与全部上游请求都走渠道代理
         force_direct: false,
         extra_form: Vec::new(),
+        grant: crate::channel::oauth::TokenGrant::Form,
     }
 }
 

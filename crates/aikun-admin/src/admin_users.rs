@@ -52,8 +52,7 @@ use crate::problem;
 // ---------- 过渡期存储端口(装配层实现;SQL 语义写在方法文档里) ----------
 
 /// users 表出参行(password_hash / token_version 永不出参)。
-/// 时间是 SQLite 存储原文(`YYYY-MM-DD HH:MM:SS`),出参经 `sqlite_utc`
-/// 转 RFC3339;余额按库内口径整数微元(1 元 = 1e6 微元)。
+/// 时间是库内原文(RFC3339),出参经 `parse_db_time` 规范化;余额按库内口径整数微元(1 元 = 1e6 微元)。
 pub struct AdminUserRecord {
     pub id: String,
     pub username: String,
@@ -145,10 +144,8 @@ pub struct UserPatch {
     pub demotes_or_disables: bool,
 }
 
-/// users 方法组端口(过渡期由 main.rs 适配器实现,aikun-store 就位后收编)。
-/// 方法是同步的:SQLite 进程内 + 互斥锁,单条开销极小(与 AuthStore 同口径)。
-/// 阶段 S async 化(docs/surreal-migration.md §六):端口随装配适配器
-/// 翻转 `#[async_trait]`;纯计算方法(random_password)保持 sync。
+/// users 方法组端口(由 main.rs 的适配器实现)。纯计算方法
+/// (random_password)保持 sync,其余都是 async。
 #[async_trait::async_trait]
 pub trait AdminUsersStore: Send + Sync + 'static {
     /// 列表页(读锁):
@@ -594,12 +591,12 @@ fn micro_to_yuan(micro: i64) -> f64 {
 fn to_user_with_balance(rec: &AdminUserRecord) -> UserWithBalance {
     UserWithBalance {
         balance: micro_to_yuan(rec.balance_micro),
-        created_at: crate::sqlite_utc(&rec.created_at),
+        created_at: crate::parse_db_time(&rec.created_at),
         display_name: rec.display_name.clone(),
         id: rec.id.clone(),
         is_active: rec.is_active,
         role: user_role(&rec.role),
-        updated_at: crate::sqlite_utc(&rec.updated_at),
+        updated_at: crate::parse_db_time(&rec.updated_at),
         username: rec.username.clone(),
     }
 }
@@ -612,8 +609,8 @@ fn to_api_user(rec: &AdminUserRecord) -> User {
         display_name: rec.display_name.clone(),
         role: user_role(&rec.role),
         is_active: rec.is_active,
-        created_at: crate::sqlite_utc(&rec.created_at),
-        updated_at: crate::sqlite_utc(&rec.updated_at),
+        created_at: crate::parse_db_time(&rec.created_at),
+        updated_at: crate::parse_db_time(&rec.updated_at),
     }
 }
 

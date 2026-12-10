@@ -9,12 +9,11 @@
 //! (元)两侧边界。单请求费用常远小于 1 分,按分取整会让大量请求免费,
 //! 故取微元;整数累加/扣减无浮点误差。转换只走 yuan_to_micro/micro_to_yuan。
 //!
-//! 阶段 S:价格表读侧经 SurrealDB 能力 trait(async;docs/surreal-migration.md
-//! §六),直查 SQL 已随 SQLite 后端移除;缓存结构(世代 + 表令牌)不变。
+//! 价格表读侧经能力 trait(async);缓存结构(世代 + 表令牌)不变。
 
 use std::sync::{Arc, OnceLock, RwLock};
 
-use aikun_store::surreal::billing_store::BillingStore;
+use aikun_store::postgres::billing_store::BillingStore;
 use aikun_store::{CacheToken, PriceRule};
 
 /// 元(f64)→ 微元(i64),四舍五入。仅用于 API/费率边界入库。
@@ -79,9 +78,8 @@ fn price_table() -> &'static PriceTable {
     })
 }
 
-/// 测试钩子:清空价格缓存。(阶段 S 切换后暂无调用点——缓存失效的
-/// 库内行为由 aikun-store 的 surreal 单测覆盖;钩子为下一批恢复缓存
-/// 对照测试保留。)
+/// 测试钩子:清空价格缓存。(暂无调用点——缓存失效的库内行为由
+/// aikun-store 的单测覆盖;钩子为缓存对照测试保留。)
 #[cfg(test)]
 #[allow(dead_code)]
 pub(crate) fn reset_price_table_for_test() {
@@ -97,7 +95,7 @@ pub(crate) fn reset_price_table_for_test() {
 
 /// 查模型价格(计费热路径):先比对 (存储实例, 世代, 表令牌),一致走
 /// 内存匹配;变化则回源重载全量规则(单次往返)。令牌点查与规则拉取
-/// 都是 Surreal 查询,天然可 await——不再需要 blocking 线程中转。
+/// 都是 async 数据库查询,不需要 blocking 线程中转。
 pub async fn find_price_cached(
     billing: &dyn BillingStore,
     store_id: u64,

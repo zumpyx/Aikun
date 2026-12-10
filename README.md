@@ -1,6 +1,6 @@
 # Aikun
 
-**轻量、稳定的 AI 网关**——多渠道聚合、故障转移、双协议接入。单二进制,数据库用远程 SurrealDB。
+**轻量、稳定的 AI 网关**——多渠道聚合、故障转移、双协议接入。单二进制,数据库用 PostgreSQL。
 
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL%20v3-blue.svg)](https://www.gnu.org/licenses/agpl-3.0)
 [![Release](https://img.shields.io/github/v/release/Zumpyx/aikun)](https://github.com/Zumpyx/aikun/releases)
@@ -20,9 +20,9 @@
 - **计费与兑换码**:按模型价格表实时计费(整数微元记账,无浮点漂移);余额不足即 402 拒绝请求;管理员可批量生成兑换码,用户在钱包页自助充值,并查看当前在售模型的只读价格
 - **Key 限额**:每把 API Key 可独立配置每分钟请求数、每日 Token 额度与并发请求上限
 - **健康观测**:渠道健康检查(默认每 30 秒 ping 一次)+ 模型级测试矩阵(每 30 分钟自动探测,绿/红/灰小方格一目了然),也可手动单点测试或一键全测
-- **渠道适配器**:每种上游是一个渠道适配器(`ChannelAdapter`),URL、鉴权、请求/响应修补都在适配器里;兼容 OpenAI/Anthropic 的上游直接用「通用」类型,特殊上游(如 WorkBuddy、Qoder,目前为占位实现)新增一个文件即可接入,详见 [docs/refactor-plan.md](docs/refactor-plan.md)
+- **渠道适配器**:每种上游是一个渠道适配器(`ChannelAdapter`),URL、鉴权、请求/响应修补都在适配器里;兼容 OpenAI/Anthropic 的上游直接用「通用」类型,特殊上游(如 Grok Build、Kimi Code、MiniMax Code、WorkBuddy、Qoder)新增一个适配器即可接入,详见 [docs/refactor-plan.md](docs/refactor-plan.md)
 - **响应缓存(可选)**:非流式请求的网关侧响应缓存,默认关闭;进程内内存后端(零外部依赖),按用户隔离、命中照常计费
-- **轻量稳定**:Rust 编写,单二进制内嵌管理前端;数据放在远程 SurrealDB。musl 静态编译,解压即跑
+- **轻量稳定**:Rust 编写,单二进制内嵌管理前端;数据放在 PostgreSQL。musl 静态编译,解压即跑
 - **安全默认**:API Key 哈希存储(明文仅在创建时展示一次)、JWT 改密即失效、登录限流、CSP / CORS 白名单、渠道凭证脱敏回显
 
 ## 预设渠道
@@ -59,7 +59,10 @@
 
 ### 2. 运行
 
+需要一个 PostgreSQL(开发与测试基于 18)。把连接串写进环境变量或工作目录的 `.env`,然后启动;表结构会自动创建 / 升级:
+
 ```bash
+export AIKUN_DATABASE_URL='postgres://用户:口令@127.0.0.1:5432/aikun'
 ./aikun                          # 默认监听 127.0.0.1:3000
 ./aikun --host 0.0.0.0:3000      # 需要对外提供服务时
 ```
@@ -71,7 +74,8 @@
 镜像发布在 GHCR(`ghcr.io/zumpyx/aikun`),多架构(linux/amd64、linux/arm64),约 20MB:
 
 ```bash
-# 方式一:docker compose(推荐)——先创建 .env 设置 AIKUN_JWT_SECRET,然后:
+# 方式一:docker compose(推荐)——复制 env.example 为 .env,设置 AIKUN_JWT_SECRET 和
+#        AIKUN_DATABASE_URL(指向你的 PostgreSQL),然后:
 docker compose up -d
 docker logs aikun   # 首次启动查看随机 admin 密码
 
@@ -79,11 +83,11 @@ docker logs aikun   # 首次启动查看随机 admin 密码
 docker run -d --name aikun --restart unless-stopped \
   -p 3001:3000 \
   -e AIKUN_JWT_SECRET=$(openssl rand -hex 32) \
-  -e 'AIKUN_DATABASE_URL=ws://host:8000?ns=aikun&db=aikun&user=...&pass=...' \
+  -e 'AIKUN_DATABASE_URL=postgres://user:password@host:5432/aikun' \
   ghcr.io/zumpyx/aikun:latest
 ```
 
-容器内配置通过 `AIKUN_*` 环境变量注入(见下方配置表)。数据库是远程 SurrealDB,镜像里不再带数据目录。容器默认监听 `0.0.0.0:3000`,宿主机端口改 `docker-compose.yml` 端口映射左侧即可。本地构建镜像:`docker compose build`(镜像同时内置 `aikun-migrate` 存量迁移工具)。
+容器内配置通过 `AIKUN_*` 环境变量注入(见下方配置表)。数据库是 PostgreSQL,镜像里不带数据库也不带数据目录,连接串指向你自己的实例。容器默认监听 `0.0.0.0:3000`,宿主机端口改 `docker-compose.yml` 端口映射左侧即可。本地构建镜像:`docker compose build`(镜像同时内置 `aikun-migrate`,供从 SurrealDB 升级时搬迁存量数据)。
 
 配置加载口径:**裸机启动自动加载工作目录的 `.env`;Docker 部署经 compose 的 `env_file: .env` 注入容器**(也可直接写在 compose 的 `environment` 里,同名项 `environment` 优先)。
 
@@ -122,8 +126,10 @@ export AIKUN_JWT_SECRET=$(openssl rand -hex 32)
 | `--jwt-secret` | `AIKUN_JWT_SECRET` | (公开默认值,**必须修改**) | JWT 签名密钥 |
 | `--encryption-key` | `AIKUN_ENCRYPTION_KEY` | (空,派生自 JWT secret) | 渠道 key 静态加密密钥 |
 | `--jwt-expires-in` | `AIKUN_JWT_EXPIRES_IN` | `604800` | JWT 有效期(秒) |
-| `--database-url` / `--surreal-url` | `AIKUN_DATABASE_URL` / `AIKUN_SURREAL_URL`(等价,后者优先) | (必填,不设则拒绝启动) | 只接受 `ws://` `wss://` `http://` `https://`,可带 `?ns=&db=&user=&pass=`。`user`/`pass` 先按 root 登录,认证失败再按命名空间用户、数据库用户试。`mem://` 与 `surrealkv://` 已移除 |
-| `--database-url` | `AIKUN_DATABASE_URL` | (仅迁移工具) | 值为 `sqlite://` 时只作为 `aikun-migrate` 的源库,不能当运行库 |
+| `--database-url` | `AIKUN_DATABASE_URL` | (必填,不设则拒绝启动) | PostgreSQL 连接串,`postgres://` 或 `postgresql://`,如 `postgres://用户:口令@主机:5432/库名`;口令含特殊字符时做百分号编码。只接受 PostgreSQL 地址:旧版的 `ws://`(SurrealDB)地址和 `AIKUN_SURREAL_URL` 会被拒绝并提示改法 |
+| `--db-schema` | `AIKUN_DB_SCHEMA` | `public` | 存放数据表的 schema,不存在时自动创建;同一实例里跑多套网关时各用各的 |
+| `--db-pool-size` | `AIKUN_DB_POOL_SIZE` | `16` | 连接池上限。要给同一实例上的其它客户端留出连接数 |
+| (仅环境变量) | `AIKUN_TEST_DATABASE_URL` | (空) | 测试与基准脚本用的连接串,指向一个**专门的测试库**(每个用例在其中新建临时 schema),不要指向正在使用的业务库 |
 | `--health-check-interval` | `AIKUN_HEALTH_CHECK_INTERVAL` | `30` | 健康检查间隔(秒) |
 | `--max-retries` | `AIKUN_MAX_RETRIES` | `3` | 单请求最大渠道尝试次数 |
 | `--auto-disable-threshold` | `AIKUN_AUTO_DISABLE_THRESHOLD` | `5` | 连续失败自动禁用阈值 |
@@ -203,14 +209,17 @@ aikun/src/            二进制 crate:装配与运行时(main.rs)
 crates/
 ├── aikun-protocol/   协议层(纯数据变换,无网络无 DB):enum Protocol + 穷举 match;sse / usage /
 │                     stream / error,openai/ anthropic/ responses/ 各含 request / response / stream 转换
-├── aikun-channels/   渠道适配器:adapters/(ChannelAdapter 编译期静态注册,generic / workbuddy / qoder)、
-│                     provider、url
+├── aikun-channels/   渠道适配器:adapters/(ChannelAdapter 编译期静态注册,generic / deepseek /
+│                     zai-plan / bigmodel-plan / zcode / grok-build / kimi-code / minimax-code /
+│                     workbuddy / qoder)、provider、url
 ├── aikun-openapi/    管理面 API 脚手架(openapi.yaml 经 scripts/gen-api.sh 生成,勿手改)
 ├── aikun-admin/      管理面 API 业务实现(impl 生成的 AuthApi / UserApi / AdminApi trait)
-└── aikun-store/      仓储层:连接池 / schema / 行映射 / 静态加密 / 口令哈希 / 默认价格播种
+└── aikun-store/      仓储层:PostgreSQL 连接池 / 版本化迁移 / 行映射 / 静态加密 / 口令哈希 / 默认价格播种
 ```
 
 **新增一种渠道**:上游兼容 OpenAI / Anthropic 时无需写代码,选「通用」即可。特殊上游在 `crates/aikun-channels/src/adapters/` 新建 `xxx.rs` 实现 `ChannelAdapter`(只覆写与标准协议不同的钩子:`chat_url` / `auth_headers` / `prepare_request` / `normalize_response` / `normalize_stream_event`),在 `adapters/mod.rs` 声明模块并在 `ChannelRegistry::builtin()` 注册一行,管理端「渠道类型(适配器)」下拉即可选择。适配器在编译期注册,不是运行时插件系统。完整设计与各阶段进度见 [docs/refactor-plan.md](docs/refactor-plan.md)。
+
+**订阅型账号渠道**(在线登录、refresh token 托管、账号活动,如 ZCode / Grok Build / Kimi Code / MiniMax Code / WorkBuddy / Qoder)在适配器之外,还要在 `aikun/src/channel/` 下各有一个模块:`init(…)` 在启动时注入上游根并把本应用登记进凭证管理器,外加登录 / 账号信息 / 活动接口与每日定时任务。上游根必须留成配置项(`AIKUN_<渠道>_*`)——端到端测试靠它把全部上游流量指向模拟服务,写死的话测试会带着假凭证去敲真实上游。
 
 **响应缓存**:设置 `AIKUN_CACHE_MODE=deterministic` 开启。只缓存非流式成功响应;准入检查先于缓存(余额/限额不会被绕过);命中时响应头带 `x-aikun-cache: HIT`,请求日志照常记录(`provider_id` 为空);请求头 `Cache-Control: no-cache` 可跳过缓存。
 
@@ -226,22 +235,32 @@ crates/
 
 ## 性能与容量
 
-瓶颈在上游渠道而不在网关。存储是远程 SurrealDB。下面的数字是移除嵌入式引擎之前、嵌入式 SurrealKV 上的测量(2026-11-17,12 核 Apple M6,node v26.13.1,release 二进制,mock 上游零延迟,非流式请求,含完整计费链路):并发 50 时 **≈576 QPS**(P50 78.9ms / P99 202ms);并发 10 / 100 / 200 分别 609 / 569 / 539 QPS(完整数字见 `CHANGELOG.md` [0.6.0])。计费事务随响应落库、不异步丢账的取舍不变。复现方法:`cargo build --release` 后 `node scripts/bench.js`。
+瓶颈在上游渠道而不在网关。存储是 PostgreSQL。2026-12-10 在 PostgreSQL 18 上的测量(12 核 Apple M6,node v26.14.0,release 二进制,mock 上游零延迟,非流式请求,含完整计费链路;数据库在局域网另一台机器上,连接池用默认的 16):并发 10 / 50 / 100 / 200 分别 **905 / 945 / 891 / 939 QPS**,并发 50 时 P50 50.2ms / P99 84.7ms。吞吐从并发 10 起就不再随并发上升:每个请求都要在连接池上做几次数据库往返,并发再高只是在排队。作为参照,更早的嵌入式 SurrealKV 上并发 50 约 576 QPS(完整数字见 `CHANGELOG.md` [0.6.0])。计费事务随响应落库、不异步丢账的取舍不变。复现方法:`cargo build --release` 后设置 `AIKUN_TEST_DATABASE_URL`(指向测试库),运行 `node scripts/bench.js`。
 
 ## 数据与升级
 
-- 存储为远程 **SurrealDB**(`ws://` 或 `http://`,命名空间与库默认都是 `aikun`)。schema 在启动时自动初始化(幂等)。嵌入式 SurrealKV 已从二进制移除;旧的 `./data` 目录不再被网关打开。
-- 备份与迁移用服务端的 `surreal export` / `surreal import`。
-- 降级保护:库的 schema 版本(元数据表 `store_meta:schema.version`,替代旧 `PRAGMA user_version`)比二进制新时拒绝启动,防止旧代码读错新格式数据
-- **从 0.5.x(SQLite)升级**:停旧服务后执行一次迁移工具(幂等可重跑,完成后打印各表行数对照):
+- 存储是 **PostgreSQL**(`postgres://`,开发与测试基于 18)。连接串、表所在的 schema 与连接池大小见配置表。表结构以带序号的迁移文件随二进制发布(`crates/aikun-store/src/postgres/migrations/`),启动时自动应用并记录在库内的 `schema_migrations` 表。
+- 网关到数据库的连接**不加密**:驱动没有启用 TLS,连接串里的 `sslmode` 不生效。请让数据库与网关同机或在可信网络内;跨不可信网络时在中间加 TLS 代理。
+- 时间戳全部由网关进程的时钟写入,SQL 里不依赖数据库时钟,过期判断与按日聚合同理。
+- 备份与恢复用 `pg_dump` / `pg_restore`:
 
   ```bash
-  AIKUN_DATABASE_URL=sqlite:///data/aikun.db \
-  AIKUN_SURREAL_URL=ws://host:8000?ns=aikun&db=aikun&user=...&pass=... \
-  aikun-migrate
+  pg_dump -Fc -d aikun -f aikun-$(date +%F).dump                  # 备份
+  pg_restore -d aikun --clean --if-exists aikun-YYYY-MM-DD.dump   # 恢复(先停网关)
   ```
 
-  微元余额、密文渠道 key、日志明细等全量搬运;旧 uuid 等 ID 不变(管理面展示与软引用零翻译)。
+- 降级保护:库里的迁移版本比二进制新,或某个已应用的迁移文件被改动过(校验和不一致)时,拒绝启动,防止旧代码读错新格式的数据。
+- **从 0.8.0 及更早(SurrealDB)升级**:迁移工具 `aikun-migrate` 把 SurrealDB 里的存量数据搬到 PostgreSQL。源库只读;搬完逐表、逐行、逐字段对账,全部一致才报成功。先停掉旧网关再搬——旧网关还在写的话,它后来写进去的数据不会出现在新库里。然后:
+
+  ```bash
+  AIKUN_SURREAL_URL=ws://主机:8000?ns=aikun&db=aikun&user=...&pass=... \
+  AIKUN_DATABASE_URL=postgres://用户:口令@主机:5432/aikun \
+  cargo run --release -p aikun-migrate -- copy --out /安全目录/snapshot
+  ```
+
+  (Docker 镜像里自带这个工具:`docker compose run --rm --entrypoint aikun-migrate aikun copy …`,并把 `AIKUN_SURREAL_URL` 一并注入。目标 schema 里已经有数据时要加 `--replace`,它会先清空目标 schema 的全部表。)
+
+  对账通过后,把网关的 `AIKUN_DATABASE_URL` 换成上面的 PostgreSQL 地址、删掉 `AIKUN_SURREAL_URL`,启动新版本。微元余额、密文渠道 key、日志明细等全量搬运,旧 uuid 等 ID 不变(管理面展示与软引用零翻译)。`--out` 留下的快照目录含渠道密文与口令哈希,用完请删除。还在 0.5.x(SQLite)上的:先检出 `v0.8.0`,用当时的迁移工具(`cargo run --release -p aikun-migrate`)搬到 SurrealDB,再按上面的步骤走。细节见 [docs/postgres-migration.md](docs/postgres-migration.md)。
 
 ## 发布
 

@@ -1,18 +1,73 @@
 name: CI
 
+# 额度有限,按分支分档:
+#   dev 推送   —— 只跑 test(单元 / 集成测试)
+#   main 推送  —— test + 格式、clippy、生成物守卫、前端,并构建发布镜像
 on:
   push:
-    branches: [main, dev]
+    branches: [dev, main]
+  # 指向 main 的 PR 跑和 main 同等的检查(镜像只构建不推送);PR 到 dev 不跑
   pull_request:
-    branches: [main, dev]
+    branches: [main]
 
 permissions:
   contents: read
 
+# 同一 ref 连续推送时取消上一轮,别让排队的历史提交白烧额度
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
+  # 唯一的常跑 job。dev 推送只看这个。
+  test:
+    runs-on: ubuntu-latest
+    # 与 release.yml 同一工具链容器,避免环境差异
+    container: ghcr.io/rust-cross/cargo-zigbuild:0.23.0
+    services:
+      postgres:
+        image: postgres:18
+        # 每个用例自建 schema,跑完即弃;口令只在这个一次性容器里有效。
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: aikun_test
+        # 建库完成(容器健康)之前,任务不会开始。
+        options: >-
+          --health-cmd "pg_isready -U postgres -d aikun_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      # 任务跑在容器里,服务主机名是 service 名,不是 127.0.0.1。
+      AIKUN_TEST_DATABASE_URL: postgres://postgres:postgres@postgres:5432/aikun_test
+    steps:
+      - uses: actions/checkout@v5
+
+      # zigbuild 镜像 tag 不含 Rust 版本,0.23.0–0.24.1 全部只捆绑 1.93;
+      # 代码在钉版工具链上开发和验证,CI、发布镜像、本地三者用同一个版本。
+      - name: Pin Rust toolchain (1.100.0)
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal
+          rustup default 1.100.0
+          rustc --version
+
+      - name: Install Node.js
+        run: |
+          arch=$(uname -m)
+          case "$arch" in x86_64) n=x64 ;; aarch64) n=arm64 ;; *) exit 1 ;; esac
+          curl -fsSL "https://nodejs.org/dist/v22.14.0/node-v22.14.0-linux-${n}.tar.xz" | tar -xJ -C /usr/local --strip-components=1
+          node -v && npm -v
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: cargo test
+        run: cargo test --locked --workspace
+
   # lint 与 test 分开:zigbuild 容器没有 rustfmt/clippy 组件,
-  # 标准 runner + stable 工具链自带;fmt 不编译,clippy 走 rustls+bundled sqlite 无系统依赖。
+  # 标准 runner + stable 工具链自带;fmt 不编译,clippy 走 rustls + tokio-postgres(纯 Rust,无系统依赖)。
   lint:
+    if: github.ref == 'refs/heads/main' || github.base_ref == 'main'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -37,55 +92,10 @@ jobs:
       - name: cargo clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-  test:
-    runs-on: ubuntu-latest
-    # 与 release.yml 同一工具链容器,避免环境差异
-    container: ghcr.io/rust-cross/cargo-zigbuild:0.23.0
-    services:
-      surreal:
-        image: surrealdb/surrealdb:v4.0.1
-        # 内存模式即可:每个用例自建命名空间,跑完即弃。
-        command: start --user root --pass root --bind 0.0.0.0:8000
-    env:
-      # 任务跑在容器里,服务主机名是 service 名,不是 127.0.0.1。
-      AIKUN_TEST_DATABASE_URL: ws://surreal:8000?user=root&pass=root
-    steps:
-      - uses: actions/checkout@v5
-
-      # zigbuild 镜像 tag 不含 Rust 版本,0.23.0–0.24.1 全部只捆绑 1.93;
-      # surrealdb 4 的传递依赖 sysinfo 0.39 MSRV 1.95(整条 0.39 线都是,
-      # 不可降级),用镜像内 rustup 装钉版工具链(与本地开发一致)。
-      - name: Pin Rust toolchain (1.100.0)
-        run: |
-          rustup toolchain install 1.100.0 --profile minimal
-          rustup default 1.100.0
-          rustc --version
-
-      - name: Install Node.js
-        run: |
-          arch=$(uname -m)
-          case "$arch" in x86_64) n=x64 ;; aarch64) n=arm64 ;; *) exit 1 ;; esac
-          curl -fsSL "https://nodejs.org/dist/v22.14.0/node-v22.14.0-linux-${n}.tar.xz" | tar -xJ -C /usr/local --strip-components=1
-          node -v && npm -v
-
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
-
-      - name: Wait for SurrealDB
-        run: |
-          for i in $(seq 1 30); do
-            curl -sf http://surreal:8000/version && exit 0
-            sleep 1
-          done
-          echo "SurrealDB did not become ready" >&2
-          exit 1
-
-      - name: cargo test
-        run: cargo test --locked --workspace
-
   # 生成物纯净性守卫(五支柱之五):重跑生成管线,与入库副本逐字节比对,
   # 任何差异(改了 spec 未重生成 / 手改生成物)即失败。无 Java——openapi-to-rust 是 Rust 原生。
   regenerate:
+    if: github.ref == 'refs/heads/main' || github.base_ref == 'main'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -107,6 +117,7 @@ jobs:
 
   # 前端能单独编过即可。dist 不入库,cargo build 时由 build.rs 再编一次。
   frontend-build:
+    if: github.ref == 'refs/heads/main' || github.base_ref == 'main'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -123,30 +134,56 @@ jobs:
           npm ci
           npm run build
 
-  # 只验证 Dockerfile 能编过，不推送镜像。
-  # 真正出镜像（多架构 + 推 GHCR）在 release.yml，仅 tag 触发。
-  # main（含指向 main 的 PR）跑本检查；dev 不跑。
-  docker-build-check:
+  # 镜像:main 推送时构建并发布到 GHCR(latest + sha-<短>)。
+  # 指向 main 的 PR 只构建不推送。版本号镜像与多平台二进制在 release.yml,由 tag 触发。
+  docker:
     if: github.ref == 'refs/heads/main' || github.base_ref == 'main'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@v5
 
       - uses: docker/setup-buildx-action@v4
 
+      - name: Login to GHCR
+        if: github.event_name == 'push'
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
       - name: Image metadata
         id: meta
         uses: docker/metadata-action@v6
         with:
+          # metadata-action 会自动将镜像名转为小写(GHCR 要求)
           images: ghcr.io/${{ github.repository_owner }}/aikun
-          tags: type=raw,value=ci-check
+          tags: |
+            type=raw,value=latest,enable=${{ github.event_name == 'push' }}
+            type=sha,format=short,prefix=sha-
 
-      - name: Build (no push)
+      - name: Build 只校验不推送 (PR)
+        if: github.event_name != 'push'
         uses: docker/build-push-action@v7
         with:
           context: .
           platforms: linux/amd64
           push: false
           tags: ${{ steps.meta.outputs.tags }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Build and push 发布到 GHCR (main)
+        if: github.event_name == 'push'
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max

@@ -40,7 +40,7 @@ use aikun_channels::adapters::kimi_code::{
     CN_BASE, DEFAULT_MODELS, INTL_BASE, KIND, OAUTH_CLIENT_ID,
 };
 use aikun_channels::{Provider, base_url_for, build_api_url};
-use aikun_store::surreal::channels_store::{NewProvider, ProviderPatch};
+use aikun_store::postgres::channels_store::{NewProvider, ProviderPatch};
 
 use crate::AppState;
 use crate::channel::oauth::{
@@ -200,6 +200,7 @@ pub fn oauth_app(provider: &Provider) -> OAuthApp {
         headers: device_headers(),
         force_direct: true,
         extra_form: Vec::new(),
+        grant: crate::channel::oauth::TokenGrant::Form,
     }
 }
 

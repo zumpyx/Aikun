@@ -16,8 +16,8 @@
 //!   malformed_parameter),与 spec 400 示例的差异在用例注释中指出
 //!   (playbook 踩坑 #3 同类,已记 notes 待裁决)。
 //!
-//! 阶段 S 检查通道:库内形态(is_active/token_version/流水微元)不再
-//! 数据库直连(SQLite 时代做法),全部经管理面回读断言(docs/surreal-migration.md §七)。
+//! 检查通道:库内形态(is_active/token_version/流水微元)不再
+//! 数据库直连,全部经管理面回读断言(docs/postgres-migration.md)。
 
 mod common;
 

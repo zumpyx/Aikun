@@ -463,7 +463,7 @@ async fn api_key_daily_quota_returns_429() {
 }
 
 /// 渠道 key 静态加密落库 + 跨重启可用:管理面创建即加密(enc:v1: 形态
-/// 断言在 aikun-store surreal 单测,docs/surreal-migration.md §七第 2 层);
+/// 断言在 aikun-store 单测,docs/postgres-migration.md);
 /// e2e 锚定「密文跨重启可解密使用」——重启后代理链路仍把解密后的明文
 /// Bearer 送到上游,且 api_key 永不出参。
 #[tokio::test]
@@ -1535,18 +1535,24 @@ async fn cross_protocol_keeps_reasoning_and_cache_control() {
 #[tokio::test]
 async fn channel_kinds_listed_validated_and_routed() {
     let mock = MockUpstream::start().await;
-    let app = TestApp::spawn().await;
+    // WorkBuddy 现在是真实协议(凭证托管 + 上游恒 SSE):刷新端点由配置指到模拟服务。
+    // 不设的话,下面的对话会带着假凭证去敲真实的 www.workbuddy.cn。
+    let app = TestApp::spawn_with_env(&[
+        ("AIKUN_WORKBUDDY_API_BASE", mock.base.as_str()),
+        ("AIKUN_WORKBUDDY_AUTH_BASE", mock.base.as_str()),
+    ])
+    .await;
     let user = app.seed_user_funded().await;
     let jwt = app.admin_token().await;
 
-    // 注册表对管理端可见:generic 排第一,占位适配器带 experimental 标记
+    // 注册表对管理端可见:generic 排第一。WorkBuddy / Qoder 已接国内协议,不再标实验。
     // (0.5:/api/admin/channel-kinds → /api/channel-kinds,{items,total} 信封)
     let kinds: Value = app.admin_get("/api/channel-kinds").await;
     let list = kinds["items"].as_array().unwrap();
     assert_eq!(list[0]["kind"], "generic");
     assert!(
         list.iter()
-            .any(|k| k["kind"] == "qoder" && k["experimental"] == true)
+            .any(|k| k["kind"] == "qoder" && k["experimental"] == false)
     );
     assert!(list.iter().any(|k| k["kind"] == "workbuddy"));
 
@@ -1586,13 +1592,46 @@ async fn channel_kinds_listed_validated_and_routed() {
     assert_eq!(created["channel_kind"], "workbuddy");
     let id = created["id"].as_str().unwrap().to_string();
 
-    // 经适配器路由的请求照常成功(health unknown 不排除出选路)
+    // 经适配器路由的请求照常成功(health unknown 不排除出选路)。脚本按先后出队:
+    // 先换 access token,再是对话——上游恒回 SSE,下游要的非流式由网关折叠。
+    mock.push_json(
+        200,
+        json!({"accessToken": "wb_access_1", "refreshToken": "wb_refresh_2", "expiresIn": 3600}),
+    );
+    mock.push_sse(concat!(
+        "data: {\"id\":\"chatcmpl-wb\",\"object\":\"chat.completion\",\"model\":\"gpt-4\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hi\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"id\":\"chatcmpl-wb\",\"object\":\"chat.completion\",\"model\":\"gpt-4\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n",
+    ));
     let resp = chat_completions(&app, &user.api_key).await;
-    assert_eq!(resp.status(), 200);
-    assert!(
-        mock.requests()
+    assert_eq!(resp.status(), 200, "{:?}", resp.text().await);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(
+        body["choices"][0]["message"]["content"], "hi",
+        "SSE 折成了一条补全:{body}"
+    );
+    let requests = mock.requests();
+    let refresh = requests
+        .iter()
+        .find(|r| r.path == "/v2/plugin/auth/token/refresh")
+        .expect("发送前先换发");
+    assert_eq!(
+        refresh
+            .headers
             .iter()
-            .any(|r| r.path == "/v1/chat/completions")
+            .find(|(k, _)| k == "x-refresh-token")
+            .map(|(_, v)| v.as_str()),
+        Some("sk-workbuddy"),
+        "渠道行存的是 refresh token"
+    );
+    let chat = requests
+        .iter()
+        .find(|r| r.path == "/v2/chat/completions")
+        .expect("对话打到 /v2/chat/completions");
+    assert_eq!(
+        chat.authorization.as_deref(),
+        Some("Bearer wb_access_1"),
+        "上游收到的是换来的 access token"
     );
 
     // PATCH 改类型同样受注册表校验(0.5 路径;成功返回更新后资源)
@@ -1724,7 +1763,7 @@ async fn deterministic_cache_hit_skips_upstream_and_still_logs() {
 /// top_models;system-stats 的全系统计数;守护同管理面(匿名 401 / 非
 /// admin 403)。数据全部来自真实 /v1 请求(受控 usage 的 mock 上游);
 /// 历史时间窗(昨日/31 天前)的库内形态检查随检查通道改造移至 store
-/// 单测层(docs/surreal-migration.md §七)。
+/// 单测层(docs/postgres-migration.md)。
 #[tokio::test]
 async fn dashboard_stats_aggregations_new_paths() {
     let mock = MockUpstream::start().await;

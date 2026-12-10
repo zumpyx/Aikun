@@ -1,7 +1,6 @@
-//! 记账:请求日志 + 计费扣款。阶段 S:日志插入、日用量计数器累加、
-//! 余额扣减在**同一个 SurrealDB 事务**里完成(`BillingStore::
-//! record_request` 的单次 `BEGIN…COMMIT` 查询;红线语义不变,
-//! docs/surreal-migration.md §六.2)。价格折算仍在事务外(进程内价格
+//! 记账:请求日志 + 计费扣款。日志插入、日用量计数器累加、
+//! 余额扣减在**同一个数据库事务**里完成(`BillingStore::
+//! record_request`;红线语义不变)。价格折算仍在事务外(进程内价格
 //! 缓存),`cost` 为 0 时不写余额,api_key 为 None 不计计数器。
 //!
 //! 阶段 2:全部落账路径收敛到 [`RequestLogParams`](request_id 贯穿,9.6),
@@ -12,7 +11,7 @@ use std::sync::Arc;
 
 use tracing::warn;
 
-use aikun_store::surreal::billing_store::{BillingStore, RequestLedgerEntry};
+use aikun_store::postgres::billing_store::{BillingStore, RequestLedgerEntry};
 
 use crate::AppState;
 
@@ -149,7 +148,7 @@ pub(crate) async fn record_cache_hit(
 }
 
 /// 记账主体:价格折算(进程内缓存,事务外)→ 单事务落库(日志、计数器
-/// 与余额扣减三者同事务,红线 1;实现见 aikun-store 的 SurrealBilling)。
+/// 与余额扣减三者同事务,红线 1;实现见 aikun-store 的 PgBilling)。
 ///
 /// 失败必须可见:此前静默吞错曾导致迁移中间态下日志全丢。
 async fn insert_request_log(

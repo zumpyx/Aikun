@@ -1,9 +1,9 @@
-//! 二进制 crate 内单测共用的夹具(仅测试构建):大栈运行时、mem:// 库、
+//! 二进制 crate 内单测共用的夹具(仅测试构建):独立 schema 的测试库、
 //! 可脚本化的模拟上游、OAuth token 端点。
 //!
-//! 嵌入式 SurrealKV 的查询在调用任务栈上内联递归,碰库的测试必须在大栈
-//! 线程里跑(同 aikun-store 的 surreal 单测);每个测试自己的 current_thread
-//! 运行时同时驱动模拟服务、reqwest 与被测代码。
+//! 每个测试在自己的线程 + current_thread 运行时里跑(panic 原样上抛),
+//! 同时驱动模拟服务、reqwest 与被测代码。测试库的连接地址来自
+//! `AIKUN_TEST_DATABASE_URL`,见 `aikun-store` 的 `test_support`。
 
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
@@ -20,11 +20,15 @@ use axum::{
 };
 use serde_json::{Value, json};
 
+use aikun_store::postgres::billing_store::PgBilling;
+use aikun_store::postgres::channels_store::{NewProvider, PgChannels};
+use aikun_store::postgres::identity::PgIdentity;
+use aikun_store::postgres::test_support::TestDb;
+
 use crate::store::AppStore;
 use aikun_channels::Provider;
-use aikun_store::surreal::channels_store::NewProvider;
 
-/// 在大栈线程的 current_thread 运行时里跑测试体;panic 原样上抛。
+/// 在独立线程的 current_thread 运行时里跑测试体;panic 原样上抛。
 pub(crate) fn run_big_stack<F>(fut: F)
 where
     F: Future + Send + 'static,
@@ -48,25 +52,19 @@ where
 
 static STORE_SEQ: AtomicU64 = AtomicU64::new(1_000_000);
 
-/// 进程内 mem:// 库 + schema(不播种 admin / 价格;id 每次唯一,凭证缓存按它分桶)。
-pub(crate) async fn mem_store() -> Arc<AppStore> {
-    use aikun_store::surreal::SurrealHandle;
-    use aikun_store::surreal::billing_store::SurrealBilling;
-    use aikun_store::surreal::channels_store::SurrealChannels;
-    use aikun_store::surreal::identity::SurrealIdentity;
-
-    let handle = SurrealHandle::connect(&aikun_store::surreal::endpoint_for_tests("app"))
-        .await
-        .unwrap();
-    handle.ensure_schema().await.unwrap();
+/// 独立 schema 的测试库(不播种 admin / 价格;id 每次唯一,凭证缓存按它
+/// 分桶)。schema 由返回的 store 持有,store 释放时删除。
+pub(crate) async fn test_store() -> Arc<AppStore> {
+    let db = TestDb::new("app").await;
     let cipher = aikun_store::crypto::KeyCipher::from_secret("test-secret");
     Arc::new(AppStore {
-        identity: Arc::new(SurrealIdentity::new(handle.clone())),
-        channels: Arc::new(SurrealChannels::new(handle.clone(), cipher.clone())),
-        billing: Arc::new(SurrealBilling::new(handle.clone())),
+        identity: Arc::new(PgIdentity::new(db.pool().clone())),
+        channels: Arc::new(PgChannels::new(db.pool().clone(), cipher.clone())),
+        billing: Arc::new(PgBilling::new(db.pool().clone())),
         cipher,
-        handle,
+        pool: db.pool().clone(),
         id: STORE_SEQ.fetch_add(1, Ordering::Relaxed),
+        test_db: Some(db),
     })
 }
 
@@ -153,7 +151,7 @@ pub(crate) fn kimi_row(key: &str, base: &str, proxy: &str) -> NewProvider {
     }
 }
 
-/// 最小可用的 `AppState`(mem:// 库 + 默认配置;不带后台循环),供直接调用
+/// 最小可用的 `AppState`(测试库 + 默认配置;不带后台循环),供直接调用
 /// 吃 `State<AppState>` 的管线 / handler 的测试用。
 pub(crate) fn app_state(store: &Arc<AppStore>) -> crate::AppState {
     let config = Arc::new(crate::config::AppConfig::default());
@@ -376,4 +374,20 @@ pub(crate) fn lock_minimax_origin() -> std::sync::MutexGuard<'static, ()> {
     MINIMAX_ORIGIN_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner())
+}
+
+/// 进程级 WorkBuddy 上游根(workbuddy::init 写入的全局)同理。
+static WORKBUDDY_ROOTS_LOCK: Mutex<()> = Mutex::new(());
+
+pub(crate) fn lock_workbuddy_roots() -> std::sync::MutexGuard<'static, ()> {
+    WORKBUDDY_ROOTS_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// 进程级 Qoder 上游根(qoder::init 写入的全局)同理。
+static QODER_ROOTS_LOCK: Mutex<()> = Mutex::new(());
+
+pub(crate) fn lock_qoder_roots() -> std::sync::MutexGuard<'static, ()> {
+    QODER_ROOTS_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }

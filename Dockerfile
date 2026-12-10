@@ -6,8 +6,7 @@ WORKDIR /app
 COPY . .
 
 # 基础镜像只捆绑 Rust 1.93(zigbuild tag 不含 Rust 版本,0.23.0–0.24.1 全是),
-# 而 surrealdb 4 的传递依赖 sysinfo 0.39 MSRV 1.95(整条 0.39 线,不可降级)
-# ——用镜像内 rustup 换钉版工具链(与 CI/本地一致)。独立 RUN 层,
+# 用镜像内 rustup 换钉版工具链:CI、发布镜像、本地三者同一个版本。独立 RUN 层,
 # 不随源码变动,buildx gha 缓存可跨构建复用。
 RUN rustup toolchain install 1.100.0 --profile minimal && rustup default 1.100.0
 
@@ -32,20 +31,20 @@ RUN case "$TARGETPLATFORM" in \
 
 # ---- 运行阶段 --------------------------------------------------------------
 # 二进制全静态(rustls webpki-roots 证书),不依赖任何系统库;
-# alpine 仅提供 shell 便于 exec 排查。数据库是远程 SurrealDB。
+# alpine 仅提供 shell 便于 exec 排查。数据库是 PostgreSQL(纯 Rust 驱动,不依赖 libpq)。
 FROM alpine:3.21
 RUN adduser -D -u 10001 aikun \
     && mkdir -p /data \
     && chown aikun:aikun /data
 
 COPY --from=builder --chown=aikun:aikun /out/aikun /usr/local/bin/aikun
-# 存量迁移工具(SQLite → SurrealDB;源库由 AIKUN_DATABASE_URL 指定)
+# 存量迁移工具(SurrealDB → PostgreSQL;源库 AIKUN_SURREAL_URL,目标 AIKUN_DATABASE_URL)
 COPY --from=builder --chown=aikun:aikun /out/aikun-migrate /usr/local/bin/aikun-migrate
 
 USER aikun
 WORKDIR /data
 # 容器内必须监听 0.0.0.0 才能接受宿主机转发。数据库地址由部署时注入
-# (AIKUN_DATABASE_URL / AIKUN_SURREAL_URL),镜像内不带嵌入式库。
+# (AIKUN_DATABASE_URL),镜像内不带数据库。
 ENV AIKUN_HOST=0.0.0.0:3000
 EXPOSE 3000
 

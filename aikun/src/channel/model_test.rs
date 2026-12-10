@@ -17,7 +17,7 @@ use crate::channel::transport::{MAX_RESP_BODY, read_json_limited, send_request};
 use crate::models::Provider;
 use crate::store::AppStore;
 use aikun_protocol::{Protocol, parse_sse_events};
-use aikun_store::surreal::channels_store::ModelHealthRow;
+use aikun_store::postgres::channels_store::ModelHealthRow;
 
 /// How often the background loop re-tests every (channel, model) pair.
 pub const MODEL_TEST_INTERVAL_SECS: u64 = 1800;
@@ -187,6 +187,52 @@ pub async fn probe_model(
         };
     }
 
+    let upstream_sse = provider.channel_kind.trim() == aikun_channels::adapters::workbuddy::KIND
+        || provider.channel_kind.trim() == aikun_channels::adapters::qoder::KIND;
+    if !stream && upstream_sse {
+        let text = match crate::channel::transport::read_text_limited(resp, BODY_CAP).await {
+            Ok(t) => t,
+            Err(e) => {
+                return ModelProbe {
+                    ok: false,
+                    latency_ms: latency,
+                    status,
+                    error: Some(e.zh()),
+                    snippet: None,
+                    response: None,
+                };
+            }
+        };
+        let v = crate::channel::sse_fold::fold(
+            &text,
+            provider.channel_kind.trim() == aikun_channels::adapters::qoder::KIND,
+        );
+        if !aikun_protocol::valid_response_shape(&v, protocol) || v.get("error").is_some() {
+            return ModelProbe {
+                ok: false,
+                latency_ms: latency,
+                status,
+                error: Some(
+                    v["error"]["message"]
+                        .as_str()
+                        .unwrap_or("上游响应不符合协议格式")
+                        .to_string(),
+                ),
+                snippet: None,
+                response: Some(v),
+            };
+        }
+        let text = extract_text(protocol, &v);
+        return ModelProbe {
+            ok: true,
+            latency_ms: latency,
+            status,
+            error: None,
+            snippet: Some(text.chars().take(120).collect()),
+            response: Some(v),
+        };
+    }
+
     if !stream {
         let v = match read_json_limited(resp, BODY_CAP).await {
             Ok(v) => v,
@@ -273,7 +319,11 @@ pub async fn probe_model(
                 for ev in parse_sse_events(&mut buf) {
                     events += 1;
                     if text.len() < STREAM_TEXT_CAP {
-                        text.push_str(&extract_delta(protocol, &ev.data));
+                        let mut data = ev.data.clone();
+                        if provider.channel_kind.trim() == aikun_channels::adapters::qoder::KIND {
+                            aikun_channels::adapters::qoder::unwrap_envelope(&mut data);
+                        }
+                        text.push_str(&extract_delta(protocol, &data));
                         if text.len() > STREAM_TEXT_CAP {
                             // 截断到 64KB（char 边界安全）
                             let mut end = STREAM_TEXT_CAP;
@@ -321,7 +371,7 @@ pub async fn probe_model(
 /// Persist a probe outcome for one (channel, model) pair.
 /// 模型测试是真实推理请求,延迟有代表性:顺带按代理转发路径同款口径
 /// 更新渠道的 latency_ms / error_rate EMA(失败不会触发自动禁用)。
-/// 阶段 S:model_health UPSERT 与 EMA 写都是 async Surreal 查询。
+/// model_health UPSERT 与 EMA 写都是 async 数据库查询。
 pub async fn record_model_health(
     store: &AppStore,
     provider_id: &str,

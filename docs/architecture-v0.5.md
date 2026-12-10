@@ -74,7 +74,7 @@ aikun/                                # 仓库根
 │   └── tests/                        # e2e(真实二进制 + mock 上游)+ common 基建
 │
 ├── docs/                             # roadmap-v0.5 / architecture-v0.5(本文)/ refactor-plan / adr
-├── .github/workflows/                # ci.yml(lint: fmt+clippy / test / regenerate 守卫)+ release.yml
+├── .github/workflows/                # ci.yml(按分支分档:dev 只跑 test;main 另加 lint / regenerate / 前端 / 镜像)+ release.yml
 │                                     #   regenerate 守卫已上:重生成 + git diff --exit-code,漂移即失败
 ├── Dockerfile  docker-compose.yml  env.example  CHANGELOG.md
 ```

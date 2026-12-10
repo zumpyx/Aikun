@@ -39,12 +39,11 @@ pub(crate) type ConcurrencyGuard = aikun_store::limiter::CounterGuard;
 /// Per-API-key 限流/日额度/并发检查。返回 Err(message) 表示应以 429 拒绝;
 /// Ok(guard) 携带并发槽位(未配置并发上限时为 None),调用方须把 guard
 /// 持有到请求完全结束。
-/// 限额配置与当日已用 token 经 Surreal 计费域一次取回(日用量读
+/// 限额配置与当日已用 token 经计费域一次取回(日用量读
 /// api_key_usage_daily 计数器点查,与记账同事务维护——roadmap 阶段 3,
 /// 替代 request_logs SUM 子查询);RPM 用内存滑动窗口(key 为 api_keys.id)。
 /// 查询失败时放行——key 刚通过认证,行必然存在,瞬时的存储失败不应
-/// 打断流量。阶段 S:async 化翻转后直接 await(docs/surreal-migration.md
-/// §六),不再经 blocking 线程中转。
+/// 打断流量。直接 await,不经 blocking 线程中转。
 pub(crate) async fn enforce_key_limits(
     state: &AppState,
     key_id: &str,

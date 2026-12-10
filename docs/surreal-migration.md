@@ -1,5 +1,9 @@
 # SurrealDB 迁移设计(阶段 S)
 
+> **历史文档。** 运行库已在 2026-12-10 换成 PostgreSQL,设计记录与切换手册见
+> `docs/postgres-migration.md`。本文保留为 SQLite → SurrealDB 那次迁移的设计
+> 与实施记录,其中的连接方式、schema 定义和运维做法都不再是现状。
+>
 > 状态:**已完成**(2026-11-17 阶段 S 全部批次落地,默认已切 SurrealDB;
 > 实施结果与设计偏差见 §十)。
 > 上游依据:`docs/plan-next-steps.md` 阶段 S(2026-11-16 用户决策)、

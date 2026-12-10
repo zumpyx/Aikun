@@ -1,35 +1,33 @@
-//! # aikun-store:仓储层(能力 trait + SurrealDB 实现)
+//! # aikun-store:仓储层(能力 trait + PostgreSQL 实现)
 //!
-//! 阶段 S 默认切换(docs/surreal-migration.md):主二进制只装配
-//! SurrealDB 后端(`surreal/`);SQLite 读能力收口进迁移工具 crate
-//! `aikun-migrate`(读旧库搬运),本 crate 不再含 SQLite 直连依赖。
+//! 主二进制只装配 PostgreSQL 后端(`postgres/`);从 SurrealDB 搬数据的
+//! 工具是独立 crate `aikun-migrate`,本 crate 不含任何旧库驱动。
 //!
 //! ## 纪律:能力 trait 签名零 SQL 方言
 //!
-//! trait 里严禁出现驱动类型(`&Connection` / `Surreal<Any>`)、`?N`
-//! 占位、SQL 片段参数与方言函数(`datetime('now')` / `substr` 等);
-//! 日期一律 `chrono` 类型,幂等累加一律叫 `record_*`/`rebuild_*`。
-//! SurrealQL 只允许出现在 `surreal/` 各 impl 文件内部;SDK 类型
-//! (`Surreal<Any>` / `RecordId`)不出模块公共能力面。
+//! trait 里严禁出现驱动类型(`&Client` / `Row`)、`$N` 占位、SQL 片段
+//! 参数与方言函数(`now()` / `strpos` 等);日期一律 `chrono` 类型,
+//! 幂等累加一律叫 `record_*`/`rebuild_*`。SQL 只允许出现在 `postgres/`
+//! 各 impl 文件内部;驱动类型不出模块公共能力面。
 //!
 //! ## 域类型与实现分册
 //!
 //! * 共享域类型(错误 / 价格条目 / 限额快照 / 缓存令牌):本文件;
-//! * 连接管理 + schemafull schema:`surreal/mod.rs`(SCHEMA_SURQL);
-//! * 身份域(user / api_key):`surreal/identity.rs`;
-//! * 渠道域(provider / model_health):`surreal/channels_store.rs`;
+//! * 连接池 + 版本化迁移:`postgres/mod.rs`(MIGRATIONS);
+//! * 身份域(user / api_key):`postgres/identity.rs`;
+//! * 渠道域(provider / model_health / 代理池 / 运行参数):
+//!   `postgres/channels_store.rs`;
 //! * 计费域(价格 / 日志 / 计数器 / 调账 / 兑换 / 亲和 / 统计):
-//!   `surreal/billing_store.rs`。
+//!   `postgres/billing_store.rs`。
 //!
-//! 历史:SQLite 连接池/迁移/行映射(pool.rs / schema.rs /
-//! provider_row.rs)随默认切换移出本 crate,交由 `aikun-migrate`
-//! 承担"读旧库"的职责(设计文档 §五的迁移工具口径)。
+//! 历史:先后用过 SQLite、SurrealDB;两轮迁移的口径分别见
+//! `docs/surreal-migration.md` 与 `docs/postgres-migration.md`。
 
 pub mod crypto;
 pub mod limiter;
 pub mod password;
+pub mod postgres;
 pub mod pricing;
-pub mod surreal;
 
 // ---------- 错误 ----------
 

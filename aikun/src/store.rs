@@ -1,61 +1,64 @@
-//! SurrealDB 存储装配(阶段 S 默认切换):连接、schema 初始化、三域能力
-//! 句柄与首启播种。SQLite 后端已收口进迁移工具 crate(aikun-migrate),
-//! 本二进制不再含 SQLite 直连依赖(docs/surreal-migration.md §二/§六)。
+//! PostgreSQL 存储装配:连接、迁移、三域能力句柄与首启播种
+//! (docs/postgres-migration.md)。从旧库搬数据的工具是独立 crate
+//! `aikun-migrate`,本二进制不含任何旧库驱动。
 
 use std::sync::Arc;
 
 use aikun_store::crypto::KeyCipher;
-use aikun_store::surreal::SurrealHandle;
-use aikun_store::surreal::billing_store::{BillingStore, SurrealBilling};
-use aikun_store::surreal::channels_store::{ChannelStore, SurrealChannels};
-use aikun_store::surreal::identity::{IdentityStore, SurrealIdentity};
+use aikun_store::postgres::PgPool;
+use aikun_store::postgres::billing_store::{BillingStore, PgBilling};
+use aikun_store::postgres::channels_store::{ChannelStore, PgChannels};
+use aikun_store::postgres::identity::{IdentityStore, PgIdentity};
 
 use crate::config::AppConfig;
 
 /// 进程唯一的存储门面:三域能力(身份 / 渠道 / 计费)各持一份
-/// `Arc<dyn …>`(SDK 句柄 Clone 廉价,内部共享连接),外加渠道 key
-/// 解密器(selector 选中渠道后解一次,快照持有密文)。
+/// `Arc<dyn …>`(连接池 Clone 廉价,内部共享),外加渠道 key 解密器
+/// (selector 选中渠道后解一次,快照持有密文)。
 pub struct AppStore {
     pub identity: Arc<dyn IdentityStore>,
     pub channels: Arc<dyn ChannelStore>,
     pub billing: Arc<dyn BillingStore>,
     pub cipher: KeyCipher,
-    /// 原始 SDK 句柄(优雅关闭用;三域能力共享同一连接)。
-    pub handle: SurrealHandle,
+    /// 连接池(优雅关闭用;三域能力共享同一池)。
+    pub pool: PgPool,
     /// 本实例序号(缓存一致性比对的 owner 维;单实例部署恒定,
     /// 测试多实例时不共享命中)。
     pub id: u64,
+    /// 单测用的独立 schema:store 活着它就在,store 释放时一并删除。
+    #[cfg(test)]
+    pub test_db: Option<aikun_store::postgres::test_support::TestDb>,
 }
 
 static STORE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// 按配置建立 SurrealDB 连接并完成启动期工作:
+/// 按配置建立 PostgreSQL 连接池并完成启动期工作:
 ///
-/// 1. `Endpoint::parse`(config 已在加载时校验过,这里再解析一次拿结构);
-/// 2. `SurrealHandle::connect`:引擎握手 →(远程)root 登录 → 选定
-///    ns/db,**任一步失败即拒绝启动**(不静默回退,配置面口径);
-/// 3. `ensure_schema`:版本闸门(降级拒绝)→ 幂等 DDL → 首启写版本;
-/// 4. 价格表为空时播种内置默认价;
-/// 5. 无 admin 用户时播种默认 admin(随机密码打印一次,SQLite 侧
-///    `seed_default_admin` 同口径);
-/// 6. 当日日用量计数器重建(明细是唯一真相,重启归零对齐——SQLite
-///    池启动路径同款)。
+/// 1. `PgPool::connect`:校验地址 → 建池 → 验证第一条连接,
+///    **任一步失败即拒绝启动**(不静默回退);
+/// 2. `ensure_schema`:缺 schema 先建 → 版本闸门(降级拒绝)→
+///    应用未执行的迁移;
+/// 3. 价格表为空时播种内置默认价;
+/// 4. 无 admin 用户时播种默认 admin(随机密码打印一次);
+/// 5. 当日日用量计数器重建(明细是唯一真相,重启归零对齐)。
 pub async fn init(config: &AppConfig) -> Result<AppStore, String> {
-    let endpoint = aikun_store::surreal::Endpoint::parse(&config.surreal_url)
-        .map_err(|e| format!("surreal-url 非法: {e}"))?;
-    let handle = SurrealHandle::connect(&endpoint)
+    let pool = PgPool::connect(&config.database_url, &config.db_schema, config.db_pool_size)
         .await
-        .map_err(|e| format!("SurrealDB 连接失败({}): {e}", endpoint.address))?;
-    handle
-        .ensure_schema()
+        .map_err(|e| e.to_string())?;
+    pool.ensure_schema()
         .await
-        .map_err(|e| format!("SurrealDB schema 初始化失败: {e}"))?;
-    tracing::info!("SurrealDB 已连接: {}", endpoint.address);
+        .map_err(|e| format!("PostgreSQL schema 初始化失败: {e}"))?;
+    tracing::info!(
+        "PostgreSQL 已连接: {} (schema={}, pool={})",
+        pool.target(),
+        pool.schema(),
+        config.db_pool_size
+    );
 
-    let identity = Arc::new(SurrealIdentity::new(handle.clone()));
+    let identity = Arc::new(PgIdentity::new(pool.clone()));
     let cipher = crate::crypto::cipher_from_config(config);
-    let channels = Arc::new(SurrealChannels::new(handle.clone(), cipher.clone()));
-    let billing = Arc::new(SurrealBilling::new(handle.clone()));
+    let channels = Arc::new(PgChannels::new(pool.clone(), cipher.clone()));
+    let billing = Arc::new(PgBilling::new(pool.clone()));
 
     // 价格表为空时播种内置默认价(空表→非空之间的中断留给下次启动)。
     match billing.seed_default_prices_if_empty().await {
@@ -65,10 +68,10 @@ pub async fn init(config: &AppConfig) -> Result<AppStore, String> {
     }
 
     // 首启种子 admin:无任何 admin 用户时创建(username=admin,随机密码
-    // 打印一次;SQLite seed_default_admin 同款)。
+    // 打印一次)。
     seed_default_admin(&*identity).await;
 
-    // 日用量计数器从明细重建(幂等;重启归零对齐,refactor-plan 9.3)。
+    // 日用量计数器从明细重建(幂等;重启归零对齐)。
     match billing
         .rebuild_usage_counters(chrono::Utc::now().date_naive())
         .await
@@ -83,19 +86,19 @@ pub async fn init(config: &AppConfig) -> Result<AppStore, String> {
         channels,
         billing,
         cipher,
-        handle,
+        pool,
         id: STORE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        #[cfg(test)]
+        test_db: None,
     })
 }
 
 impl AppStore {
-    /// 关闭数据库连接。main 在 HTTP 排空后调用;之后任何写都会被
-    /// SDK 以 Shutdown 拒绝。远程库的落盘由服务端负责。
-    pub async fn shutdown(&self) {
-        match self.handle.shutdown().await {
-            Ok(()) => tracing::info!("SurrealDB 连接已关闭"),
-            Err(e) => tracing::error!("SurrealDB 关闭失败: {e}"),
-        }
+    /// 关闭连接池。main 在 HTTP 排空后调用;在途事务照常跑完,连接
+    /// 归还后即关闭,之后取连接一律报存储不可用。
+    pub fn shutdown(&self) {
+        self.pool.close();
+        tracing::info!("PostgreSQL 连接池已关闭");
     }
 }
 
@@ -113,13 +116,13 @@ async fn seed_default_admin(identity: &dyn IdentityStore) {
     let hash = match crate::auth::hash_password(&password) {
         Ok(h) => h,
         Err(e) => {
-            // 绝不播种带不可用占位哈希的 admin(SQLite 同口径)。
+            // 绝不播种带不可用占位哈希的 admin。
             tracing::error!("默认 admin 密码哈希失败,跳过播种: {e}");
             return;
         }
     };
     match identity
-        .create_user(aikun_store::surreal::identity::NewUser {
+        .create_user(aikun_store::postgres::identity::NewUser {
             id: None,
             username: "admin".to_string(),
             password_hash: hash,

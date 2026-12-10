@@ -602,20 +602,23 @@ pub async fn load_schedule(
     store: &crate::store::AppStore,
     fallback: &crate::config::AppConfig,
 ) -> CheckinSchedule {
-    let mut res = match store
-        .handle
-        .db()
-        .query("SELECT * FROM type::record('setting', $k);")
-        .bind(("k", SETTING_KEY))
+    store
+        .channels
+        .get_setting(SETTING_KEY)
         .await
-    {
-        Ok(r) => r,
-        Err(_) => return CheckinSchedule::from_config(fallback),
-    };
-    let rows: Vec<Value> = res.take(0).unwrap_or_default();
-    rows.first()
-        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .ok()
+        .flatten()
+        .and_then(|v| serde_json::from_value(v).ok())
         .unwrap_or_else(|| CheckinSchedule::from_config(fallback))
+}
+
+fn schedule_value(s: &CheckinSchedule) -> Value {
+    serde_json::json!({
+        "enabled": s.enabled,
+        "hour": s.hour,
+        "minute": s.minute,
+        "jitter_secs": s.jitter_secs,
+    })
 }
 
 pub async fn save_schedule(
@@ -623,19 +626,10 @@ pub async fn save_schedule(
     s: &CheckinSchedule,
 ) -> Result<(), String> {
     store
-        .handle
-        .db()
-        .query(
-            "UPSERT type::record('setting', $k) SET enabled = $enabled, hour = $hour, minute = $minute, jitter_secs = $jitter;",
-        )
-        .bind(("k", SETTING_KEY))
-        .bind(("enabled", s.enabled))
-        .bind(("hour", s.hour))
-        .bind(("minute", s.minute))
-        .bind(("jitter", s.jitter_secs))
+        .channels
+        .set_setting(SETTING_KEY, &schedule_value(s))
         .await
-        .map_err(|e| e.to_string())?;
-    Ok(())
+        .map_err(|e| e.to_string())
 }
 
 /// 每天北京时间 hour:minute 后，随机抖动再签到全部活跃 MiniMax 账号。
@@ -813,6 +807,7 @@ pub fn oauth_app(provider: &aikun_channels::Provider) -> OAuthApp {
             ("scope", SCOPE.to_string()),
             ("audience", AUDIENCE.to_string()),
         ],
+        grant: crate::channel::oauth::TokenGrant::Form,
     }
 }
 

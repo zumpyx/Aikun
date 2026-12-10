@@ -23,9 +23,7 @@
 //!
 //! ## 共享助手
 //!
-//! `problem()` 与 `sqlite_utc()` 是试点(Auth)批引入的全 crate 助手,放在本
-//! 文件;工人需要新助手时先在自己 impl 文件里 `pub fn`,集成阶段再收编,
-//! 避免并行改本文件。
+//! `problem()` 与 `parse_db_time()` 是全 crate 共用的助手,放在本文件。
 
 #![allow(clippy::too_many_arguments)]
 
@@ -351,10 +349,10 @@ pub fn problem(status: u16, code: &str, detail: &str) -> Problem {
     }
 }
 
-/// SQLite `datetime('now')` 字符串(`YYYY-MM-DD HH:MM:SS`,UTC)→
-/// `DateTime<Utc>`;RFC3339 兜底(测试夹具可能直插两种格式);
-/// 均失败回 epoch(出参类型非可选,DB 约束保证不会走到)。
-pub fn sqlite_utc(s: &str) -> chrono::DateTime<chrono::Utc> {
+/// 库内时间原文(RFC3339)→ `DateTime<Utc>`;也认
+/// `YYYY-MM-DD HH:MM:SS`(UTC)。均失败回 epoch(出参类型非可选,
+/// 库里不会存进解析不了的时间)。
+pub fn parse_db_time(s: &str) -> chrono::DateTime<chrono::Utc> {
     chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S")
         .map(|n| n.and_utc())
         .ok()

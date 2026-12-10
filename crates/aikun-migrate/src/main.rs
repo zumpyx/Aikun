@@ -1,880 +1,1003 @@
-//! # aikun-migrate:SQLite → SurrealDB 存量数据迁移工具(阶段 S)
+//! # aikun-migrate:把 SurrealDB 里的存量数据搬到 PostgreSQL
 //!
-//! 读旧 SQLite `aikun.db` 全表 → 按设计文档(docs/surreal-migration.md
-//! §五)的新旧字段映射写入 SurrealDB。**幂等可重跑**(按 record id
-//! UPSERT 全字段覆盖);完成后打印各表行数对照,全部一致才报成功。
+//! 源库(SurrealDB)**只读**:只发登录和 `SELECT`。目标库先跑版本化迁移,
+//! 再整库替换。对账不是比行数,而是逐行、逐字段的摘要比对(见 `spec.rs`),
+//! 全部一致才报成功。
 //!
 //! ## 用法
 //!
 //! ```text
-//! AIKUN_DATABASE_URL=sqlite:///path/aikun.db \
-//! AIKUN_SURREAL_URL=ws://host:8000?ns=aikun&db=aikun&user=...&pass=... \
-//! aikun-migrate
+//! AIKUN_SURREAL_URL=ws://主机:8000?ns=aikun&db=aikun&user=...&pass=...   # 源
+//! AIKUN_DATABASE_URL=postgres://用户:口令@主机:5432/库名                # 目标
+//!
+//! aikun-migrate check                 # 试跑:读源库、算对账;目标库只建表,不写数据
+//! aikun-migrate export --out <目录>   # 源库 → 快照(每表一个 jsonl + manifest.json)
+//! aikun-migrate import --in <目录>    # 快照 → 目标库(整库替换)并对账
+//! aikun-migrate copy [--out <目录>]   # 导出 + 导入一次完成;--out 顺便留一份快照
 //! ```
 //!
-//! 也可用 `--sqlite <url>` / `--surreal <url>` 覆盖(env 优先级同主程序:
-//! env > CLI > 默认)。源库以只读方式打开,迁移绝不写源库。
+//! 也可用 `--source <url>` / `--target <url>` / `--schema <名>` 覆盖
+//! (环境变量优先)。不带子命令等于 `check`,所以误敲一次不会写任何东西。
 //!
-//! ## 闸门(user_version 的替代语义,设计文档 §四/§五)
+//! ## 什么时候跑
 //!
-//! * 源库 `PRAGMA user_version` 必须等于 `EXPECTED_SOURCE_VERSION`(旧
-//!   schema 的最终版本):更低 = 先用旧版二进制把库升满再迁;更高 =
-//!   拒绝(禁止降级读取)。
-//! * 目标库先 `ensure_schema`(版本闸门 + 幂等 DDL + 首启写
-//!   `store_meta:schema.version`)——这就是旧 user_version 闸门的替代。
+//! `import` / `copy` 会**清空目标 schema 里的全部表**再写入,所以必须在连着
+//! 这个库的网关停下之后跑:网关还在写的话,那部分新数据会被覆盖。目标
+//! schema 里已经有数据时,要显式加 `--replace` 才肯覆盖。
 //!
-//! ## 红线(设计文档头)
-//!
-//! 金额(balance/cost/amount/balance_after/面值)**微元整数原样直搬**,
-//! 不乘不除;渠道 api_key **密文原样直搬**(同一 KeyCipher 派生,免重
-//! 加密);数据搬运不改任何计费/兑换语义。
+//! 导入在一个事务里完成,中途失败目标库保持原样。
 
-use rusqlite::Connection;
-use surrealdb::Surreal;
-use surrealdb::engine::any::Any;
-use surrealdb::types::{Array, RecordId, RecordIdKey, SurrealValue as _, Value as Sval};
+mod spec;
+mod surreal;
 
-use aikun_store::surreal::SurrealHandle;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
 
-/// 旧 SQLite schema 的最终版本(旧 schema.rs 的 SCHEMA_VERSION=3;源库
-/// 必须已被旧二进制升到该版,否则列集与映射不符)。
-const EXPECTED_SOURCE_VERSION: i64 = 3;
+use aikun_store::StoreError;
+use aikun_store::postgres::{DEFAULT_SCHEMA, PgPool, redact_url};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use spec::{Batch, TABLES, Val};
+use surreal::Source;
 
-/// 单次提交的最大语句数(嵌入式引擎在调用任务栈上递归执行,分批限制
-/// 单查询的语句量与栈深,docs/surreal-migration.md §一栈配置)。
-const CHUNK_STMTS: usize = 200;
+/// 批量插入每批的行数。
+const BATCH_ROWS: usize = 2_000;
+/// 快照格式的版本号;不一样就拒绝导入。
+const SNAPSHOT_FORMAT: u32 = 1;
+const MANIFEST_FILE: &str = "manifest.json";
+
+/// 带上下文的错误文本:文件、数据库、JSON 各处的错误都汇到它,`?` 才好用了。
+#[derive(Debug)]
+struct Fail(String);
+
+impl From<tokio_postgres::Error> for Fail {
+    fn from(e: tokio_postgres::Error) -> Self {
+        Fail(spec::pg_error(&e))
+    }
+}
+impl From<StoreError> for Fail {
+    fn from(e: StoreError) -> Self {
+        Fail(e.to_string())
+    }
+}
+impl From<serde_json::Error> for Fail {
+    fn from(e: serde_json::Error) -> Self {
+        Fail(e.to_string())
+    }
+}
+impl From<std::io::Error> for Fail {
+    fn from(e: std::io::Error) -> Self {
+        Fail(e.to_string())
+    }
+}
+impl From<String> for Fail {
+    fn from(e: String) -> Self {
+        Fail(e)
+    }
+}
 
 fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "aikun_migrate=info".into()),
-        )
-        .init();
-
-    // 嵌入式引擎查询在调用任务栈上内联递归:大栈运行时(≥10MiB,
-    // 设计文档 §一栈配置,与 store 单测同口径)。
-    let runtime = tokio::runtime::Builder::new_multi_thread()
+    tokio::runtime::Builder::new_multi_thread()
         .enable_all()
-        .thread_stack_size(16 * 1024 * 1024)
         .build()
-        .expect("build tokio runtime");
-    if let Err(e) = runtime.block_on(run()) {
-        eprintln!("迁移失败: {e}");
-        std::process::exit(1);
-    }
+        .expect("build tokio runtime")
+        .block_on(async {
+            if let Err(e) = run().await {
+                eprintln!("\n迁移失败: {}", e.0);
+                std::process::exit(1);
+            }
+        });
 }
 
-/// 简单 CLI:--sqlite <url> / --surreal <url>(可 --k=v);env 覆盖 CLI
-/// (与主程序一致:env > CLI > 默认)。
-fn parse_args() -> Result<(String, String), String> {
-    let mut sqlite: Option<String> = None;
-    let mut surreal: Option<String> = None;
-    let mut it = std::env::args().skip(1);
+#[derive(Debug, PartialEq)]
+enum Command {
+    /// 读源库算对账;目标库只建表。
+    Check,
+    /// 源库 → 快照目录。
+    Export(PathBuf),
+    /// 快照目录 → 目标库。
+    Import(PathBuf),
+    /// 导出 + 导入;目录给了就留快照,否则用临时目录。
+    Copy(Option<PathBuf>),
+}
+
+#[derive(Debug, PartialEq)]
+struct Options {
+    command: Command,
+    source: Option<String>,
+    target: Option<String>,
+    schema: Option<String>,
+    replace: bool,
+}
+
+fn parse_args(args: Vec<String>) -> Result<Options, String> {
+    let mut it = args.into_iter();
+    let (command, dir): (Command, Option<PathBuf>) = match it.next().as_deref() {
+        None | Some("check") => (Command::Check, None),
+        Some("export") => (Command::Export(PathBuf::new()), None),
+        Some("import") => (Command::Import(PathBuf::new()), None),
+        Some("copy") => (Command::Copy(None), None),
+        Some("help" | "--help" | "-h") => {
+            print_usage();
+            std::process::exit(0);
+        }
+        Some(other) => {
+            return Err(format!(
+                "未知子命令 {other:?}(可用:check / export / import / copy;--help 查看用法)"
+            ));
+        }
+    };
+    let mut options = Options {
+        command: Command::Check,
+        source: None,
+        target: None,
+        schema: None,
+        replace: false,
+    };
+    let mut dir = dir;
     while let Some(arg) = it.next() {
-        let (key, inline_val) = match arg.split_once('=') {
-            Some((k, v)) => (k.to_string(), Some(v.to_string())),
-            None => (arg.clone(), None),
+        let (key, inline) = match arg.split_once('=') {
+            Some((k, v)) => (k, Some(v.to_string())),
+            None => (arg.as_str(), None),
         };
-        match key.as_str() {
-            "--sqlite" | "--surreal" => {
-                let v = inline_val
-                    .or_else(|| it.next())
-                    .ok_or_else(|| format!("参数 {key} 缺少值"))?;
-                if key == "--sqlite" {
-                    sqlite = Some(v);
-                } else {
-                    surreal = Some(v);
+        let mut value = || -> Result<String, String> {
+            inline
+                .clone()
+                .or_else(|| it.next())
+                .ok_or_else(|| format!("参数 {key} 缺少值"))
+        };
+        match key {
+            "--source" => options.source = Some(value()?),
+            "--target" => options.target = Some(value()?),
+            "--schema" => options.schema = Some(value()?),
+            "--replace" => options.replace = true,
+            "--out" | "--in" => {
+                if dir.is_some() {
+                    return Err("快照目录只能给一个(--out 或 --in)".to_string());
                 }
+                dir = Some(PathBuf::from(value()?));
             }
-            "--help" | "-h" => {
-                eprintln!("aikun-migrate [--sqlite <url>] [--surreal <url>]");
-                eprintln!(
-                    "env:AIKUN_DATABASE_URL(源,仅 sqlite:// 值)/ AIKUN_SURREAL_URL(目标,必填)> CLI"
-                );
-                std::process::exit(0);
-            }
-            other => return Err(format!("未知参数 {other}(可用:--sqlite/--surreal)")),
+            other => return Err(format!("未知参数 {other}(--help 查看用法)")),
         }
     }
-    // env 源库只接纳 sqlite:// 值——2026-11-18 起 AIKUN_DATABASE_URL 也可
-    // 装 SurrealDB 端点(与服务等价),拿它开 SQLite 会误报"不是合法库"。
-    let sqlite = std::env::var("AIKUN_DATABASE_URL")
-        .ok()
-        .filter(|v| v.starts_with("sqlite://"))
-        .or(sqlite)
-        .unwrap_or_else(|| "sqlite://aikun.db?mode=rw".to_string());
-    let surreal = std::env::var("AIKUN_SURREAL_URL")
-        .ok()
-        .or(surreal)
-        .or_else(|| {
-            std::env::var("AIKUN_DATABASE_URL")
-                .ok()
-                .filter(|v| !v.starts_with("sqlite://"))
-        })
-        .ok_or_else(|| {
-            "未配置迁移目标。设置 AIKUN_SURREAL_URL 或 --surreal 为远程 SurrealDB(ws:// 或 http://)。嵌入式数据库已移除。".to_string()
-        })?;
-    Ok((sqlite, surreal))
+    options.command = match (command, dir) {
+        (Command::Check, None) => Command::Check,
+        (Command::Check, Some(_)) => {
+            return Err("check 不写快照,不接受 --out / --in".to_string());
+        }
+        (Command::Export(_), dir @ Some(_)) => Command::Export(dir.unwrap()),
+        (Command::Import(_), dir @ Some(_)) => Command::Import(dir.unwrap()),
+        (Command::Export(_), None) => return Err("export 需要快照目录:--out <目录>".to_string()),
+        (Command::Import(_), None) => return Err("import 需要快照目录:--in <目录>".to_string()),
+        (Command::Copy(_), dir) => Command::Copy(dir),
+    };
+    Ok(options)
 }
 
-async fn run() -> Result<(), String> {
-    let (sqlite_url, surreal_url) = parse_args()?;
-    println!("源(SQLite,只读): {sqlite_url}");
-    println!("目标(SurrealDB)  : {surreal_url}");
+fn print_usage() {
+    eprintln!(
+        "aikun-migrate — 把 SurrealDB 里的存量数据搬到 PostgreSQL(源库只读)
 
-    let sqlite = open_sqlite_readonly(&sqlite_url)?;
-    gate_source_version(&sqlite)?;
+用法:aikun-migrate <check | export | import | copy> [选项]
 
-    let endpoint = aikun_store::surreal::Endpoint::parse(&surreal_url)
-        .map_err(|e| format!("surreal-url 非法: {e}"))?;
-    let handle = SurrealHandle::connect(&endpoint)
-        .await
-        .map_err(|e| format!("SurrealDB 连接失败: {e}"))?;
-    handle
-        .ensure_schema()
+  check                 试跑:读源库并算对账;目标库只建表,不写数据
+  export --out <目录>   源库 → 快照(每表一个 jsonl + manifest.json)
+  import --in <目录>    快照 → 目标库(清空后整库写入),随后逐行对账
+  copy [--out <目录>]   导出 + 导入一次完成
+
+选项:
+  --source <url>    源库,ws://主机:8000?ns=&db=&user=&pass=    (环境变量 AIKUN_SURREAL_URL 优先)
+  --target <url>    目标库,postgres://用户:口令@主机:5432/库名 (环境变量 AIKUN_DATABASE_URL 优先)
+  --schema <名>     目标 schema(默认 public;环境变量 AIKUN_DB_SCHEMA 优先)
+  --replace         目标 schema 里已有数据时也覆盖(导入会清空目标 schema 的全部表)
+
+import / copy 必须在连着目标库的网关停下之后跑。"
+    );
+}
+
+async fn run() -> Result<(), Fail> {
+    let options = parse_args(std::env::args().skip(1).collect())?;
+    let source = std::env::var("AIKUN_SURREAL_URL")
+        .ok()
+        .or(options.source)
+        .ok_or_else(|| {
+            "未配置源库。设置 AIKUN_SURREAL_URL=ws://主机:8000?ns=aikun&db=aikun&user=...&pass=...(或 --source)"
+                .to_string()
+        })?;
+    let target = std::env::var("AIKUN_DATABASE_URL")
+        .ok()
+        .or(options.target)
+        .ok_or_else(|| {
+            "未配置目标库。设置 AIKUN_DATABASE_URL=postgres://用户:口令@主机:5432/库名(或 --target)"
+                .to_string()
+        })?;
+    let schema = std::env::var("AIKUN_DB_SCHEMA")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or(options.schema)
+        .unwrap_or_else(|| DEFAULT_SCHEMA.to_string());
+
+    println!(
+        "源(SurrealDB,只读): {}",
+        surreal::parse_url(&source)?.describe()
+    );
+    println!(
+        "目标(PostgreSQL)   : {} (schema={schema})",
+        redact_url(&target)
+    );
+
+    match options.command {
+        Command::Check => check(&source, &target, &schema).await,
+        Command::Export(dir) => {
+            let snapshot = export(&source, &dir).await?;
+            println!("\n快照已写入 {}", dir.display());
+            report_source(&snapshot)
+        }
+        Command::Import(dir) => {
+            let snapshot = read_snapshot(&dir)?;
+            import(&snapshot, &target, &schema, options.replace).await
+        }
+        Command::Copy(dir) => copy(&source, dir, &target, &schema, options.replace).await,
+    }
+}
+
+// ---------- 快照 ----------
+
+/// 一份数据:每表每行的规范 JSON 文本。源库读出来、快照文件读出来、
+/// 目标库读回来,都是这个形态,所以三方可以直接比。
+struct Snapshot {
+    /// 导出时刻(`settings.updated_at` 用它)。
+    stamp: DateTime<Utc>,
+    /// 源库描述(不含口令)。
+    source: String,
+    tables: BTreeMap<&'static str, Vec<String>>,
+    /// 因指向已删除的父行而没有搬的行数(表 → 行数),见 `spec::FOREIGN_KEYS`。
+    skipped: BTreeMap<String, usize>,
+}
+
+impl Snapshot {
+    fn empty(stamp: DateTime<Utc>) -> Snapshot {
+        Snapshot {
+            stamp,
+            source: String::new(),
+            tables: TABLES.iter().map(|t| (t.name, Vec::new())).collect(),
+            skipped: BTreeMap::new(),
+        }
+    }
+
+    fn rows(&self) -> usize {
+        self.tables.values().map(Vec::len).sum()
+    }
+
+    fn digest(&self, table: &str) -> String {
+        spec::digest(&self.tables[table])
+    }
+
+    /// 各表行数、合计,以及没有搬的残留行。
+    fn print_summary(&self, elapsed: std::time::Duration) {
+        for table in TABLES {
+            println!(
+                "  {:<24} {:>9} 行",
+                table.name,
+                self.tables[table.name].len()
+            );
+        }
+        println!("  共 {} 行,用时 {:.1}s", self.rows(), elapsed.as_secs_f64());
+        if self.skipped.is_empty() {
+            return;
+        }
+        let total: usize = self.skipped.values().sum();
+        let parts: Vec<String> = TABLES
+            .iter()
+            .filter_map(|t| {
+                self.skipped
+                    .get(t.name)
+                    .map(|n| format!("{} {n} 行", t.name))
+            })
+            .collect();
+        println!(
+            "  另有 {total} 行指向已经删除的父行(旧库没有外键,删父行时留下的;\
+             目标库是级联删除的),没有搬:{}",
+            parts.join(", ")
+        );
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Manifest {
+    format: u32,
+    exported_at: DateTime<Utc>,
+    source: String,
+    tables: BTreeMap<String, TableManifest>,
+    skipped: BTreeMap<String, usize>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct TableManifest {
+    rows: usize,
+    digest: String,
+    columns: Vec<String>,
+}
+
+fn table_file(dir: &Path, table: &str) -> PathBuf {
+    dir.join(format!("{table}.jsonl"))
+}
+
+/// 读源库(只发 `SELECT`)。逐表读,不是一个时刻的快照:正式迁移要等连着
+/// 源库的网关停下之后再跑。
+async fn read_source(source: &mut Source) -> Result<Snapshot, Fail> {
+    let stamp = Utc::now();
+    let mut snapshot = Snapshot::empty(stamp);
+    snapshot.source = source.describe();
+    let mut parents = BTreeMap::new();
+    for table in TABLES {
+        let rows = source
+            .select(&format!("SELECT * FROM {}", table.source))
+            .await?;
+        let (lines, keys) = convert_table(table, &rows, stamp, &parents, &mut snapshot.skipped)?;
+        if let Some(keys) = keys {
+            parents.insert(table.name, keys);
+        }
+        snapshot.tables.insert(table.name, lines);
+    }
+    Ok(snapshot)
+}
+
+/// 一张表的源行 → 规范行。哪一行转不动就报出它的记录 id,不静默跳过;唯一的
+/// 例外是指向已删除父行的残留行(见 `spec::FOREIGN_KEYS`),它们只计数。
+/// 这张表若是别人的父表,同时交出它作为父行的 key 集合。
+fn convert_table(
+    table: &spec::Table,
+    rows: &[Value],
+    stamp: DateTime<Utc>,
+    parents: &BTreeMap<&'static str, BTreeSet<String>>,
+    skipped: &mut BTreeMap<String, usize>,
+) -> Result<(Vec<String>, Option<BTreeSet<String>>), Fail> {
+    let fk = spec::FOREIGN_KEYS
+        .iter()
+        .find(|(name, ..)| *name == table.name);
+    let mut lines = Vec::with_capacity(rows.len());
+    let mut keys = BTreeSet::new();
+    for (index, row) in rows.iter().enumerate() {
+        let id = row
+            .get("id")
+            .map_or_else(|| format!("#{}", index + 1), record_label);
+        let values = spec::map_row(table, row, stamp)
+            .map_err(|e| format!("{}(记录 {id}):{e}", table.source))?;
+        if let Some((_, column, parent)) = fk {
+            let known = parents
+                .get(parent)
+                .ok_or_else(|| format!("{} 引用的父表 {parent} 还没读到", table.name))?;
+            let key = text_key(&values[spec::col_index(table, column)]);
+            if !known.contains(&key) {
+                *skipped.entry(table.name.to_string()).or_insert(0) += 1;
+                continue;
+            }
+        }
+        if spec::is_parent(table) {
+            keys.insert(text_key(&values[spec::col_index(table, "id")]));
+        }
+        lines.push(spec::line(&values)?);
+    }
+    Ok((lines, spec::is_parent(table).then_some(keys)))
+}
+
+fn text_key(value: &Val) -> String {
+    value.canonical().as_str().unwrap_or_default().to_string()
+}
+
+/// 报错时定位行用的记录 id 原文。
+fn record_label(value: &Value) -> String {
+    match value {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// 源库 → 快照目录(目录必须不存在或为空)。
+async fn export(source_url: &str, dir: &Path) -> Result<Snapshot, Fail> {
+    if dir.exists() && std::fs::read_dir(dir)?.next().is_some() {
+        return Err(format!("快照目录不是空的:{}", dir.display()).into());
+    }
+    println!("\n==== 读取源库 ====");
+    let started = Instant::now();
+    let mut source = Source::connect(surreal::parse_url(source_url)?).await?;
+    let snapshot = read_source(&mut source).await?;
+    snapshot.print_summary(started.elapsed());
+
+    std::fs::create_dir_all(dir)?;
+    let mut tables = BTreeMap::new();
+    for table in TABLES {
+        let lines = &snapshot.tables[table.name];
+        let mut text = String::new();
+        for line in lines {
+            text.push_str(line);
+            text.push('\n');
+        }
+        std::fs::write(table_file(dir, table.name), text)?;
+        tables.insert(
+            table.name.to_string(),
+            TableManifest {
+                rows: lines.len(),
+                digest: snapshot.digest(table.name),
+                columns: table.cols.iter().map(|c| c.pg.to_string()).collect(),
+            },
+        );
+    }
+    let manifest = Manifest {
+        format: SNAPSHOT_FORMAT,
+        exported_at: snapshot.stamp,
+        source: snapshot.source.clone(),
+        tables,
+        skipped: snapshot.skipped.clone(),
+    };
+    let mut text = serde_json::to_string_pretty(&manifest)?;
+    text.push('\n');
+    std::fs::write(dir.join(MANIFEST_FILE), text)?;
+    Ok(snapshot)
+}
+
+/// 快照目录 → 内存;顺手核对文件与 manifest 的记录一致(文件损坏、被改动
+/// 或来自别的程序版本都会被拒绝)。
+fn read_snapshot(dir: &Path) -> Result<Snapshot, Fail> {
+    let manifest_path = dir.join(MANIFEST_FILE);
+    let text = std::fs::read_to_string(&manifest_path)
+        .map_err(|e| format!("读不到 {}: {e}", manifest_path.display()))?;
+    let manifest: Manifest = serde_json::from_str(&text)
+        .map_err(|e| format!("{} 无法解析: {e}", manifest_path.display()))?;
+    if manifest.format != SNAPSHOT_FORMAT {
+        return Err(format!(
+            "快照格式版本是 {},本程序认 {}",
+            manifest.format, SNAPSHOT_FORMAT
+        )
+        .into());
+    }
+    let mut snapshot = Snapshot::empty(manifest.exported_at);
+    snapshot.source = manifest.source.clone();
+    snapshot.skipped = manifest.skipped;
+    for table in TABLES {
+        let meta = manifest
+            .tables
+            .get(table.name)
+            .ok_or_else(|| format!("快照里没有表 {}", table.name))?;
+        let columns: Vec<&str> = table.cols.iter().map(|c| c.pg).collect();
+        if meta.columns.iter().map(String::as_str).collect::<Vec<_>>() != columns {
+            return Err(format!(
+                "快照里 {} 的列与当前程序不一致(快照来自别的版本)",
+                table.name
+            )
+            .into());
+        }
+        let path = table_file(dir, table.name);
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| format!("读不到 {}: {e}", path.display()))?;
+        let lines: Vec<String> = text
+            .split('\n')
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect();
+        if lines.len() != meta.rows || spec::digest(&lines) != meta.digest {
+            return Err(format!(
+                "{} 与 manifest 的记录不一致(文件损坏或被改动)",
+                path.display()
+            )
+            .into());
+        }
+        snapshot.tables.insert(table.name, lines);
+    }
+    Ok(snapshot)
+}
+
+// ---------- 目标库 ----------
+
+async fn open_target(url: &str, schema: &str) -> Result<PgPool, Fail> {
+    let pool = PgPool::connect(url, schema, 4).await?;
+    pool.ensure_schema()
         .await
         .map_err(|e| format!("目标库 schema 初始化失败: {e}"))?;
-    println!("目标库 schema 就绪(store_meta:schema.version 闸门已过)");
+    Ok(pool)
+}
 
-    let db = handle.db();
-    // 逐表搬运(顺序无依赖:record 链接不做 EXISTS 预检,dangling 读侧
-    // 降级,设计文档 §四)。计数在搬运后对照。
-    let mut report: Vec<(&'static str, i64, i64)> = Vec::new();
-    macro_rules! migrate {
-        ($old:literal, $new:literal, $f:expr) => {{
-            let src = count_sqlite(&sqlite, $old)?;
-            $f(&sqlite, db).await?;
-            let dst = count_sureal(db, $new).await?;
-            report.push(($new, src, dst));
-            println!("{} 源 {src:>9} 行 → 目标 {dst:>9} 行", $new);
-        }};
+async fn target_counts(pool: &PgPool) -> Result<BTreeMap<&'static str, i64>, Fail> {
+    let client = pool.client().await?;
+    let mut counts = BTreeMap::new();
+    for table in TABLES {
+        let n = client
+            .query_one(&format!("SELECT count(*) FROM {}", table.name), &[])
+            .await?
+            .try_get::<_, i64>(0)?;
+        counts.insert(table.name, n);
     }
-    migrate!("users", "user", migrate_users);
-    migrate!("api_keys", "api_key", migrate_api_keys);
-    migrate!("providers", "provider", migrate_providers);
-    migrate!("request_logs", "request_log", migrate_request_logs);
-    migrate!("model_prices", "model_price", migrate_model_prices);
-    // api_key_usage_daily 特例:v0.5 重构中期(计数器表落地)之前的 v3 库
-    // 没有这张表——user_version 同为 3 但表集不同(仓库根 aikun.db 实测)。
-    // 缺表按 0 行迁移而非中断:计数器本就可由 request_logs 明细重建
-    // (新 schema 注释"明细是唯一真相"),中断反而留下写了一半的库。
-    {
-        let src = count_sqlite_opt(&sqlite, "api_key_usage_daily")?;
-        migrate_api_key_usage_daily(&sqlite, db).await?;
-        let dst = count_sureal(db, "api_key_usage_daily").await?;
-        report.push(("api_key_usage_daily", src, dst));
-        println!("api_key_usage_daily 源 {src:>9} 行 → 目标 {dst:>9} 行");
-    }
-    migrate!("usage_daily", "usage_daily", migrate_usage_daily);
-    migrate!(
-        "channel_affinity",
-        "channel_affinity",
-        migrate_channel_affinity
-    );
-    migrate!(
-        "billing_transactions",
-        "billing_transaction",
-        migrate_billing_transactions
-    );
-    migrate!(
-        "redemption_codes",
-        "redemption_code",
-        migrate_redemption_codes
-    );
-    migrate!("model_health", "model_health", migrate_model_health);
+    Ok(counts)
+}
 
-    println!("\n==== 各表行数对照 ====");
+/// 把目标库的全部表读成规范行。
+async fn read_target(pool: &PgPool) -> Result<Snapshot, Fail> {
+    let client = pool.client().await?;
+    let mut snapshot = Snapshot::empty(Utc::now());
+    for table in TABLES {
+        let columns: Vec<&str> = table.cols.iter().map(|c| c.pg).collect();
+        let rows = client
+            .query(
+                &format!("SELECT {} FROM {}", columns.join(", "), table.name),
+                &[],
+            )
+            .await?;
+        let mut lines = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let values: Result<Vec<Val>, _> = table
+                .cols
+                .iter()
+                .enumerate()
+                .map(|(i, col)| Val::from_pg(col.kind, row, i))
+                .collect();
+            lines.push(spec::line(&values?)?);
+        }
+        snapshot.tables.insert(table.name, lines);
+    }
+    Ok(snapshot)
+}
+
+/// 快照 → 目标库。清空与写入在一个事务里,随后读回逐行对账。
+async fn import(
+    snapshot: &Snapshot,
+    target: &str,
+    schema: &str,
+    replace: bool,
+) -> Result<(), Fail> {
+    println!("\n==== 导入目标库 ====");
+    let pool = open_target(target, schema).await?;
+    let existing = target_counts(&pool).await?;
+    let occupied: i64 = existing.values().sum();
+    if occupied > 0 && !replace {
+        let with_data: Vec<String> = existing
+            .iter()
+            .filter(|(_, n)| **n > 0)
+            .map(|(name, n)| format!("{name} {n}"))
+            .collect();
+        return Err(format!(
+            "目标 schema 里已经有数据({}),没有 --replace 不覆盖。\
+             确认连着它的网关已经停下、这些数据可以丢,再加 --replace 重跑",
+            with_data.join(", ")
+        )
+        .into());
+    }
     println!(
-        "{:<24} {:>12} {:>12} {:>6}",
-        "表", "SQLite", "SurrealDB", "一致"
+        "  目标 schema 原有 {occupied} 行{}",
+        if occupied > 0 { ",将被替换" } else { "" }
     );
+
+    let started = Instant::now();
+    let mut client = pool.client().await?;
+    let tx = client.transaction().await?;
+    let outcome: Result<(), Fail> = async {
+        let names: Vec<&str> = TABLES.iter().map(|t| t.name).collect();
+        tx.batch_execute(&format!(
+            "TRUNCATE {} RESTART IDENTITY CASCADE",
+            names.join(", ")
+        ))
+        .await?;
+        for table in TABLES {
+            let mut batch = Batch::new(table);
+            let mut written = 0usize;
+            for line in &snapshot.tables[table.name] {
+                let values: Vec<Value> = serde_json::from_str(line)?;
+                let typed = table
+                    .cols
+                    .iter()
+                    .zip(&values)
+                    .map(|(col, value)| Val::from_json(col.kind, value))
+                    .collect::<Result<Vec<_>, _>>()?;
+                batch.push(typed)?;
+                if batch.len() == BATCH_ROWS {
+                    tx.execute(&batch.insert_sql(table), &batch.params())
+                        .await?;
+                    written += batch.len();
+                    batch = Batch::new(table);
+                }
+            }
+            if batch.len() > 0 {
+                tx.execute(&batch.insert_sql(table), &batch.params())
+                    .await?;
+                written += batch.len();
+            }
+            println!("  {:<24} 写入 {written:>9} 行", table.name);
+        }
+        Ok(())
+    }
+    .await;
+    match outcome {
+        Ok(()) => tx.commit().await?,
+        Err(e) => {
+            // 出错就立刻回滚,目标库保持导入前的样子
+            let _ = tx.rollback().await;
+            return Err(e);
+        }
+    }
+    println!(
+        "  写入完成,用时 {:.1}s;读回对账…",
+        started.elapsed().as_secs_f64()
+    );
+
+    let actual = read_target(&pool).await?;
+    report("源库快照 vs 目标库读回", snapshot, &actual)
+}
+
+async fn copy(
+    source: &str,
+    dir: Option<PathBuf>,
+    target: &str,
+    schema: &str,
+    replace: bool,
+) -> Result<(), Fail> {
+    let scratch = dir.is_none();
+    let dir = dir.unwrap_or_else(|| {
+        std::env::temp_dir().join(format!(
+            "aikun-migrate-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_micros()
+        ))
+    });
+    let snapshot = export(source, &dir).await?;
+    if scratch {
+        let _ = std::fs::remove_dir_all(&dir);
+    } else {
+        println!("\n快照已写入 {}", dir.display());
+    }
+    report_source(&snapshot)?;
+    import(&snapshot, target, schema, replace).await
+}
+
+// ---------- 试跑 ----------
+
+async fn check(source: &str, target: &str, schema: &str) -> Result<(), Fail> {
+    println!("\n==== 读取源库 ====");
+    let started = Instant::now();
+    let mut src = Source::connect(surreal::parse_url(source)?).await?;
+    let snapshot = read_source(&mut src).await?;
+    snapshot.print_summary(started.elapsed());
+    report_source(&snapshot)?;
+
+    println!("\n==== 目标库现状(只建表,不写数据)====");
+    let pool = open_target(target, schema).await?;
+    let counts = target_counts(&pool).await?;
+    for (name, n) in &counts {
+        println!("  {name:<24} {n:>9} 行");
+    }
+    let occupied: i64 = counts.values().sum();
+    if occupied > 0 {
+        println!("\n目标 schema 里已有 {occupied} 行:正式导入会清空后重写,需要加 --replace。");
+    } else {
+        println!("\n目标 schema 是空的,可以直接导入。");
+    }
+    Ok(())
+}
+
+/// 源库数据的全貌:几项关键合计(试跑和导出时打印)。
+fn report_source(snapshot: &Snapshot) -> Result<(), Fail> {
+    println!("\n==== 源库关键合计 ====");
+    for (label, value) in invariants(snapshot)?.lines() {
+        println!("  {label:<28} {value}");
+    }
+    Ok(())
+}
+
+// ---------- 对账 ----------
+
+/// 金额等最容易出错的合计。两边各算一遍再比,是逐行摘要之外的第二道保险,
+/// 也是给人看的数字。
+#[derive(Debug, PartialEq)]
+struct Invariants {
+    balance_micro: i64,
+    log_cost_micro: i64,
+    /// 流水里的负数合计(扣费)。
+    charged_micro: i64,
+    /// 流水里的非负数合计(充值 / 调账)。
+    credited_micro: i64,
+    /// 兑换码:状态 → (张数, 面值合计)。
+    codes: BTreeMap<String, (i64, i64)>,
+    encrypted_keys: i64,
+    plain_keys: i64,
+}
+
+fn invariants(snapshot: &Snapshot) -> Result<Invariants, Fail> {
+    fn rows(snapshot: &Snapshot, table: &'static str) -> Result<Vec<Vec<Value>>, Fail> {
+        snapshot.tables[table]
+            .iter()
+            .map(|line| Ok(serde_json::from_str(line)?))
+            .collect()
+    }
+    fn column(table: &'static str, name: &str) -> usize {
+        spec::col_index(spec::table(table), name)
+    }
+    fn sum_of(rows: &[Vec<Value>], column: usize) -> i64 {
+        rows.iter()
+            .map(|row| row[column].as_i64().unwrap_or(0))
+            .sum()
+    }
+
+    let users = rows(snapshot, "users")?;
+    let logs = rows(snapshot, "request_logs")?;
+    let (mut charged, mut credited) = (0i64, 0i64);
+    let amount = column("billing_transactions", "amount_micro");
+    for row in &rows(snapshot, "billing_transactions")? {
+        match row[amount].as_i64().unwrap_or(0) {
+            n if n < 0 => charged += n,
+            n => credited += n,
+        }
+    }
+    let mut codes: BTreeMap<String, (i64, i64)> = BTreeMap::new();
+    let (status_at, face_at) = (
+        column("redemption_codes", "status"),
+        column("redemption_codes", "amount_micro"),
+    );
+    for row in &rows(snapshot, "redemption_codes")? {
+        let status = row[status_at].as_str().unwrap_or("").to_string();
+        let face = row[face_at].as_i64().unwrap_or(0);
+        let entry = codes.entry(status).or_insert((0, 0));
+        entry.0 += 1;
+        entry.1 += face;
+    }
+    let key_at = column("providers", "api_key");
+    let (mut encrypted, mut plain) = (0i64, 0i64);
+    for row in &rows(snapshot, "providers")? {
+        match row[key_at].as_str().unwrap_or("") {
+            key if key.starts_with("enc:v1:") => encrypted += 1,
+            key if !key.is_empty() => plain += 1,
+            _ => {}
+        }
+    }
+    Ok(Invariants {
+        balance_micro: sum_of(&users, column("users", "balance_micro")),
+        log_cost_micro: sum_of(&logs, column("request_logs", "cost_micro")),
+        charged_micro: charged,
+        credited_micro: credited,
+        codes,
+        encrypted_keys: encrypted,
+        plain_keys: plain,
+    })
+}
+
+impl Invariants {
+    fn lines(&self) -> Vec<(String, String)> {
+        let mut lines = vec![
+            (
+                "用户余额合计(微元)".to_string(),
+                self.balance_micro.to_string(),
+            ),
+            (
+                "日志扣费合计(微元)".to_string(),
+                self.log_cost_micro.to_string(),
+            ),
+            (
+                "流水:扣减合计(微元)".to_string(),
+                self.charged_micro.to_string(),
+            ),
+            (
+                "流水:入账合计(微元)".to_string(),
+                self.credited_micro.to_string(),
+            ),
+            (
+                "渠道密文 / 明文 key".to_string(),
+                format!("{} / {}", self.encrypted_keys, self.plain_keys),
+            ),
+        ];
+        for (status, (count, face)) in &self.codes {
+            lines.push((
+                format!("兑换码 {status}(张 / 面值微元)"),
+                format!("{count} / {face}"),
+            ));
+        }
+        lines
+    }
+}
+
+/// 两份数据的逐表、逐行、逐字段比对;全部一致才返回 Ok。
+fn report(what: &str, expected: &Snapshot, actual: &Snapshot) -> Result<(), Fail> {
+    println!();
+    println!("==== 对账:{what} ====");
+    println!("{:<24} {:>9} {:>9}  逐行摘要", "表", "源", "目标");
     let mut all_match = true;
-    for (table, src, dst) in &report {
-        let ok = src == dst;
-        all_match &= ok;
+    for table in TABLES {
+        let same = expected.digest(table.name) == actual.digest(table.name);
+        all_match &= same;
         println!(
-            "{table:<24} {src:>12} {dst:>12} {}",
-            if ok { "✓" } else { "✗" }
+            "{:<24} {:>9} {:>9}  {}",
+            table.name,
+            expected.tables[table.name].len(),
+            actual.tables[table.name].len(),
+            if same { "一致" } else { "不一致" }
+        );
+    }
+    println!("\n{:<28} {:>18} {:>18}", "关键合计", "源", "目标");
+    let facts = invariants(expected)?;
+    let actual_facts = invariants(actual)?;
+    for ((label, a), (_, b)) in facts.lines().iter().zip(actual_facts.lines()) {
+        let same = a == &b;
+        all_match &= same;
+        println!(
+            "{label:<28} {a:>18} {b:>18}{}",
+            if same {
+                String::new()
+            } else {
+                "  不一致".to_string()
+            }
         );
     }
     if all_match {
-        println!("\n迁移完成:各表行数一致;幂等可重跑(重跑按 record id 覆盖)。");
+        println!("\n对账通过:{} 张表逐行一致。", TABLES.len());
         Ok(())
     } else {
-        Err("行数不一致:请检查上方差异表后重跑(幂等)".to_string())
+        Err("对账不一致:目标库的数据与源库有差别,请不要切换,先排查"
+            .to_string()
+            .into())
     }
 }
 
-// ---------- SQLite 读取辅助 ----------
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
 
-/// 只读打开源库(`?mode=rw` 等 query 参数剥掉,统一只读——迁移绝不写源库)。
-fn open_sqlite_readonly(url: &str) -> Result<Connection, String> {
-    let without_scheme = url.strip_prefix("sqlite://").unwrap_or(url);
-    let path = without_scheme.split('?').next().unwrap_or("aikun.db");
-    let path = if path.is_empty() { "aikun.db" } else { path };
-    Connection::open_with_flags(
-        path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(|e| format!("打开源库 {path} 失败(应先由旧版二进制建库): {e}"))
-}
-
-/// 版本闸门:源库必须恰在 EXPECTED_SOURCE_VERSION(旧 schema 最终版)。
-fn gate_source_version(conn: &Connection) -> Result<(), String> {
-    let v: i64 = conn
-        .query_row("PRAGMA user_version", [], |r| r.get(0))
-        .map_err(|e| format!("读 user_version 失败: {e}"))?;
-    match v.cmp(&EXPECTED_SOURCE_VERSION) {
-        std::cmp::Ordering::Equal => Ok(()),
-        std::cmp::Ordering::Less => Err(format!(
-            "源库 user_version={v} 低于 {EXPECTED_SOURCE_VERSION}:请先用旧版 aikun 二进制启动一次\
-             把库升满,再执行迁移"
-        )),
-        std::cmp::Ordering::Greater => Err(format!(
-            "源库 user_version={v} 高于本工具支持的 {EXPECTED_SOURCE_VERSION}(禁止降级读取)"
-        )),
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
     }
-}
 
-fn count_sqlite(conn: &Connection, table: &str) -> Result<i64, String> {
-    conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
-        .map_err(|e| format!("统计 {table} 行数失败: {e}"))
-}
-
-/// 表是否存在(sqlite_master 直查;仅 api_key_usage_daily 的缺表容忍用)。
-fn table_exists(conn: &Connection, table: &str) -> Result<bool, String> {
-    conn.query_row(
-        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
-        [table],
-        |r| r.get::<_, i64>(0),
-    )
-    .map(|n| n > 0)
-    .map_err(|e| format!("查 sqlite_master 失败: {e}"))
-}
-
-/// 同 [`count_sqlite`],但表缺失按 0 行(而不是报错)。仅用于
-/// api_key_usage_daily:部分 v3 库没有这张表(见 run 内注释),语义上
-/// 就是"无计数器数据";其余表缺失说明源库不对,仍应报错。
-fn count_sqlite_opt(conn: &Connection, table: &str) -> Result<i64, String> {
-    if !table_exists(conn, table)? {
-        tracing::warn!("源库缺 {table} 表(旧 v3 库形态):按 0 行迁移");
-        return Ok(0);
+    #[test]
+    fn no_subcommand_is_a_read_only_check() {
+        let options = parse_args(args(&[])).unwrap();
+        assert_eq!(options.command, Command::Check);
+        assert!(!options.replace);
+        assert_eq!(
+            parse_args(args(&["check"])).unwrap().command,
+            Command::Check
+        );
     }
-    count_sqlite(conn, table)
-}
 
-async fn count_sureal(db: &Surreal<Any>, table: &str) -> Result<i64, String> {
-    let mut res = db
-        .query(format!("SELECT count() AS c FROM {table} GROUP ALL"))
-        .await
-        .map_err(|e| format!("统计 {table} 行数失败: {e}"))?
-        .check()
-        .map_err(|e| format!("统计 {table} 行数失败: {e}"))?;
-    let rows: Vec<serde_json::Value> = res.take(0).map_err(|e| e.to_string())?;
-    Ok(rows
-        .first()
-        .and_then(|r| r.get("c"))
-        .and_then(serde_json::Value::as_i64)
-        .unwrap_or(0))
-}
+    #[test]
+    fn snapshot_directories_are_required_exactly_where_they_matter() {
+        let export = parse_args(args(&["export", "--out", "snap"])).unwrap();
+        assert_eq!(export.command, Command::Export(PathBuf::from("snap")));
+        let import = parse_args(args(&["import", "--in=snap", "--replace"])).unwrap();
+        assert_eq!(import.command, Command::Import(PathBuf::from("snap")));
+        assert!(import.replace);
+        let copy = parse_args(args(&["copy", "--out", "snap"])).unwrap();
+        assert_eq!(copy.command, Command::Copy(Some(PathBuf::from("snap"))));
+        assert_eq!(
+            parse_args(args(&["copy"])).unwrap().command,
+            Command::Copy(None)
+        );
 
-// ---------- 字段变换辅助(设计文档 §五) ----------
-
-type DT = chrono::DateTime<chrono::Utc>;
-
-/// 时间戳双格式解析:RFC3339(`2026-01-01T00:00:00Z`/`+00:00`)与
-/// SQLite `datetime('now')`(`2026-01-01 00:00:00`,按 UTC);空串/NULL
-/// → None。迁移后统一为原生 datetime。
-fn parse_dt(raw: Option<String>) -> Option<DT> {
-    let s = raw?.trim().to_string();
-    if s.is_empty() {
-        return None;
+        assert!(parse_args(args(&["export"])).unwrap_err().contains("--out"));
+        assert!(parse_args(args(&["import"])).unwrap_err().contains("--in"));
+        assert!(parse_args(args(&["check", "--out", "snap"])).is_err());
+        assert!(parse_args(args(&["copy", "--out", "a", "--in", "b"])).is_err());
+        assert!(
+            parse_args(args(&["copy", "--out"]))
+                .unwrap_err()
+                .contains("缺少值")
+        );
+        assert!(parse_args(args(&["copy", "--force"])).is_err());
+        assert!(
+            parse_args(args(&["migrate"]))
+                .unwrap_err()
+                .contains("未知子命令")
+        );
     }
-    if let Ok(t) = chrono::DateTime::parse_from_rfc3339(&s) {
-        return Some(t.with_timezone(&chrono::Utc));
+
+    #[test]
+    fn endpoints_can_come_from_the_command_line() {
+        let options = parse_args(args(&[
+            "copy",
+            "--source",
+            "ws://a",
+            "--target",
+            "postgres://b",
+            "--schema",
+            "s",
+            "--replace",
+        ]))
+        .unwrap();
+        assert_eq!(options.source.as_deref(), Some("ws://a"));
+        assert_eq!(options.target.as_deref(), Some("postgres://b"));
+        assert_eq!(options.schema.as_deref(), Some("s"));
+        assert!(options.replace);
     }
-    chrono::NaiveDateTime::parse_from_str(&s, "%Y-%m-%d %H:%M:%S")
-        .ok()
-        .map(|n| n.and_utc())
-}
 
-/// 必填时间:解析失败报错(旧行时间戳必须可解析,静默丢弃会破坏对账)。
-fn parse_dt_req(raw: Option<String>, table: &str, id: &str) -> Result<DT, String> {
-    parse_dt(raw).ok_or_else(|| format!("{table} 行 {id} 的时间戳缺失或不可解析"))
-}
-
-/// JSON 文本 → array<string>(''/坏 JSON → [],设计文档 §五)。
-fn parse_json_array(raw: Option<String>) -> Vec<String> {
-    serde_json::from_str::<Vec<String>>(&raw.unwrap_or_default()).unwrap_or_default()
-}
-
-/// JSON 文本 → object(''/坏 JSON → {})。
-fn parse_json_object(raw: Option<String>) -> serde_json::Value {
-    serde_json::from_str::<serde_json::Value>(&raw.unwrap_or_default())
-        .unwrap_or_else(|_| serde_json::json!({}))
-}
-
-fn rid(table: &str, key: &str) -> RecordId {
-    RecordId::new(table, RecordIdKey::from(key))
-}
-
-type Bind = (String, Sval);
-
-fn s_str(v: String) -> Sval {
-    Sval::String(v)
-}
-fn s_opt_str(v: Option<String>) -> Sval {
-    v.map(Sval::String).unwrap_or(Sval::None)
-}
-fn s_i64(v: i64) -> Sval {
-    v.into_value()
-}
-fn s_f64(v: f64) -> Sval {
-    v.into_value()
-}
-fn s_bool(v: i64) -> Sval {
-    Sval::from_bool(v != 0)
-}
-fn s_opt_f64(v: Option<f64>) -> Sval {
-    v.map(s_f64).unwrap_or(Sval::None)
-}
-fn s_dt(v: DT) -> Sval {
-    v.into_value()
-}
-fn s_opt_dt(v: Option<DT>) -> Sval {
-    v.map(s_dt).unwrap_or(Sval::None)
-}
-fn s_arr(v: Vec<String>) -> Sval {
-    let items: Vec<Sval> = v.into_iter().map(Sval::String).collect();
-    Sval::Array(Array::from(items))
-}
-fn s_obj(v: serde_json::Value) -> Sval {
-    v.into_value()
-}
-
-/// 分批执行 `UPSERT <record id> SET …`(幂等全字段覆盖):每 CHUNK_STMTS
-/// 行一个 BEGIN…COMMIT;行内绑定参数重命名为全局唯一,避免跨行撞名。
-async fn upsert_rows(
-    db: &Surreal<Any>,
-    table: &str,
-    rows: Vec<(String, Vec<Bind>)>,
-) -> Result<(), String> {
-    for chunk in rows.chunks(CHUNK_STMTS) {
-        let mut sql = String::from("BEGIN TRANSACTION;");
-        let mut binds: Vec<Bind> = Vec::with_capacity(chunk.len() * 8);
-        for (i, (stmt, bs)) in chunk.iter().enumerate() {
-            let mut renamed = stmt.clone();
-            for (k, v) in bs {
-                let new_key = format!("r{i}_{k}");
-                renamed = renamed.replace(&format!("${k}"), &format!("${new_key}"));
-                binds.push((new_key, v.clone()));
-            }
-            sql.push('\n');
-            sql.push_str(&renamed);
-            sql.push(';');
-        }
-        sql.push('\n');
-        sql.push_str("COMMIT TRANSACTION;");
-        let mut q = db.query(sql);
-        for (k, v) in &binds {
-            q = q.bind((k.as_str(), v.clone()));
-        }
-        q.await
-            .map_err(|e| format!("写入 {table} 失败: {e}"))?
-            .check()
-            .map_err(|e| format!("写入 {table} 失败: {e}"))?;
+    #[test]
+    fn record_labels_quote_the_id_verbatim() {
+        assert_eq!(
+            record_label(&json!("api_key_usage_daily:[api_key:`x`, 'd']")),
+            "api_key_usage_daily:[api_key:`x`, 'd']"
+        );
+        assert_eq!(record_label(&json!(null)), "null");
     }
-    Ok(())
-}
 
-/// 读一行的一组列,统一把 rusqlite 错误转成 String(table 上下文)。
-macro_rules! col {
-    ($row:expr, $idx:literal) => {
-        $row.get($idx).map_err(|e| e.to_string())?
-    };
-}
-
-// ---------- 各表迁移(映射 = docs/surreal-migration.md §五) ----------
-
-async fn migrate_users(sqlite: &Connection, db: &Surreal<Any>) -> Result<(), String> {
-    let mut stmt = sqlite
-        .prepare(
-            "SELECT id, username, password_hash, display_name, role, is_active,
-                    token_version, balance, created_at, updated_at FROM users",
-        )
-        .map_err(|e| e.to_string())?;
-    let mut rows = stmt.query([]).map_err(|e| format!("读 users 失败: {e}"))?;
-    let mut out: Vec<(String, Vec<Bind>)> = Vec::new();
-    while let Some(r) = rows.next().map_err(|e| e.to_string())? {
-        let id: String = col!(r, 0);
-        // balance:微元整数直搬(红线:不经浮点)。
-        out.push((
-            "UPSERT type::record('user', $k) SET username = $username, \
-             password_hash = $password_hash, display_name = $display_name, \
-             role = $role, is_active = $is_active, token_version = $token_version, \
-             balance = $balance, created_at = $created_at, updated_at = $updated_at"
-                .to_string(),
-            vec![
-                ("k".into(), s_str(id.clone())),
-                ("username".into(), s_str(col!(r, 1))),
-                ("password_hash".into(), s_str(col!(r, 2))),
-                ("display_name".into(), s_str(col!(r, 3))),
-                ("role".into(), s_str(col!(r, 4))),
-                ("is_active".into(), s_bool(col!(r, 5))),
-                ("token_version".into(), s_i64(col!(r, 6))),
-                ("balance".into(), s_i64(col!(r, 7))),
-                (
-                    "created_at".into(),
-                    s_dt(parse_dt_req(r.get(8).ok(), "users", &id)?),
-                ),
-                (
-                    "updated_at".into(),
-                    s_dt(parse_dt_req(r.get(9).ok(), "users", &id)?),
-                ),
-            ],
-        ));
-    }
-    upsert_rows(db, "user", out).await
-}
-
-async fn migrate_api_keys(sqlite: &Connection, db: &Surreal<Any>) -> Result<(), String> {
-    let mut stmt = sqlite
-        .prepare(
-            "SELECT id, user_id, key, key_suffix, name, is_active, last_used_at, expires_at,
-                    models, rate_limit_rpm, quota_daily_tokens, max_concurrent, created_at
-             FROM api_keys",
-        )
-        .map_err(|e| e.to_string())?;
-    let mut rows = stmt
-        .query([])
-        .map_err(|e| format!("读 api_keys 失败: {e}"))?;
-    let mut out: Vec<(String, Vec<Bind>)> = Vec::new();
-    while let Some(r) = rows.next().map_err(|e| e.to_string())? {
-        let id: String = col!(r, 0);
-        let user_id: String = col!(r, 1);
-        out.push((
-            "UPSERT type::record('api_key', $k) SET user = type::record('user', $user), \
-             key = $key, key_suffix = $key_suffix, name = $name, is_active = $is_active, \
-             last_used_at = $last_used_at, expires_at = $expires_at, models = $models, \
-             rate_limit_rpm = $rate_limit_rpm, quota_daily_tokens = $quota_daily_tokens, \
-             max_concurrent = $max_concurrent, created_at = $created_at"
-                .to_string(),
-            vec![
-                ("k".into(), s_str(id.clone())),
-                ("user".into(), s_str(user_id)),
-                ("key".into(), s_str(col!(r, 2))),
-                ("key_suffix".into(), s_str(col!(r, 3))),
-                ("name".into(), s_str(col!(r, 4))),
-                ("is_active".into(), s_bool(col!(r, 5))),
-                ("last_used_at".into(), s_opt_dt(parse_dt(r.get(6).ok()))),
-                ("expires_at".into(), s_opt_dt(parse_dt(r.get(7).ok()))),
-                // models:JSON 文本 → array<string>;''/坏 JSON → []
-                ("models".into(), s_arr(parse_json_array(r.get(8).ok()))),
-                ("rate_limit_rpm".into(), s_i64(col!(r, 9))),
-                ("quota_daily_tokens".into(), s_i64(col!(r, 10))),
-                ("max_concurrent".into(), s_i64(col!(r, 11))),
-                (
-                    "created_at".into(),
-                    s_dt(parse_dt_req(r.get(12).ok(), "api_keys", &id)?),
-                ),
-            ],
-        ));
-    }
-    upsert_rows(db, "api_key", out).await
-}
-
-async fn migrate_providers(sqlite: &Connection, db: &Surreal<Any>) -> Result<(), String> {
-    let mut stmt = sqlite
-        .prepare(
-            "SELECT id, name, provider_type, openai_base_url, anthropic_base_url, api_key,
-                    key_hash, models, model_mapping, protocols, default_protocol, priority,
-                    weight, is_active, health_status, latency_ms, error_rate,
-                    last_health_check, max_retries, timeout_secs, proxy_url, note,
-                    website_url, channel_kind, consecutive_failures, disabled_reason,
-                    created_at, updated_at
-             FROM providers",
-        )
-        .map_err(|e| e.to_string())?;
-    let mut rows = stmt
-        .query([])
-        .map_err(|e| format!("读 providers 失败: {e}"))?;
-    let mut out: Vec<(String, Vec<Bind>)> = Vec::new();
-    while let Some(r) = rows.next().map_err(|e| e.to_string())? {
-        let id: String = col!(r, 0);
-        out.push((
-            "UPSERT type::record('provider', $k) SET name = $name, \
-             provider_type = $provider_type, openai_base_url = $openai_base_url, \
-             anthropic_base_url = $anthropic_base_url, api_key = $api_key, \
-             key_hash = $key_hash, models = $models, model_mapping = $model_mapping, \
-             protocols = $protocols, default_protocol = $default_protocol, \
-             priority = $priority, weight = $weight, is_active = $is_active, \
-             health_status = $health_status, latency_ms = $latency_ms, \
-             error_rate = $error_rate, last_health_check = $last_health_check, \
-             consecutive_failures = $consecutive_failures, disabled_reason = $disabled_reason, \
-             max_retries = $max_retries, timeout_secs = $timeout_secs, proxy_url = $proxy_url, \
-             note = $note, website_url = $website_url, channel_kind = $channel_kind, \
-             created_at = $created_at, updated_at = $updated_at"
-                .to_string(),
-            vec![
-                ("k".into(), s_str(id.clone())),
-                ("name".into(), s_str(col!(r, 1))),
-                // provider_type:openapi 契约必留字段,直搬
-                ("provider_type".into(), s_str(col!(r, 2))),
-                ("openai_base_url".into(), s_str(col!(r, 3))),
-                ("anthropic_base_url".into(), s_str(col!(r, 4))),
-                // api_key:enc:v1: 密文原样直搬(同一 KeyCipher,免重加密;红线)
-                ("api_key".into(), s_str(col!(r, 5))),
-                ("key_hash".into(), s_str(col!(r, 6))),
-                ("models".into(), s_arr(parse_json_array(r.get(7).ok()))),
-                (
-                    "model_mapping".into(),
-                    s_obj(parse_json_object(r.get(8).ok())),
-                ),
-                ("protocols".into(), s_arr(parse_json_array(r.get(9).ok()))),
-                ("default_protocol".into(), s_str(col!(r, 10))),
-                ("priority".into(), s_i64(col!(r, 11))),
-                ("weight".into(), s_f64(col!(r, 12))),
-                ("is_active".into(), s_bool(col!(r, 13))),
-                ("health_status".into(), s_str(col!(r, 14))),
-                ("latency_ms".into(), s_f64(col!(r, 15))),
-                ("error_rate".into(), s_f64(col!(r, 16))),
-                (
-                    "last_health_check".into(),
-                    s_opt_dt(parse_dt(r.get(17).ok())),
-                ),
-                ("max_retries".into(), s_i64(col!(r, 18))),
-                ("timeout_secs".into(), s_i64(col!(r, 19))),
-                ("proxy_url".into(), s_str(col!(r, 20))),
-                ("note".into(), s_str(col!(r, 21))),
-                ("website_url".into(), s_str(col!(r, 22))),
-                ("channel_kind".into(), s_str(col!(r, 23))),
-                ("consecutive_failures".into(), s_i64(col!(r, 24))),
-                ("disabled_reason".into(), s_str(col!(r, 25))),
-                (
-                    "created_at".into(),
-                    s_dt(parse_dt_req(r.get(26).ok(), "providers", &id)?),
-                ),
-                (
-                    "updated_at".into(),
-                    s_dt(parse_dt_req(r.get(27).ok(), "providers", &id)?),
-                ),
-            ],
-        ));
-    }
-    upsert_rows(db, "provider", out).await
-}
-
-async fn migrate_request_logs(sqlite: &Connection, db: &Surreal<Any>) -> Result<(), String> {
-    // 本表通常最大:流式读取 + 分批写,内存只持一个 chunk 的行。
-    let mut stmt = sqlite
-        .prepare(
-            "SELECT id, user_id, api_key_id, provider_id, model, request_type, prompt_tokens,
-                    completion_tokens, total_tokens, cached_tokens, latency_ms, status_code,
-                    success, error_message, cost, created_at
-             FROM request_logs",
-        )
-        .map_err(|e| e.to_string())?;
-    let mut rows = stmt
-        .query([])
-        .map_err(|e| format!("读 request_logs 失败: {e}"))?;
-    let mut batch: Vec<(String, Vec<Bind>)> = Vec::with_capacity(CHUNK_STMTS);
-    let mut total: i64 = 0;
-    while let Some(r) = rows.next().map_err(|e| e.to_string())? {
-        let id: String = col!(r, 0);
-        // 关联列:NULL → NONE(record 链接,dangling 读侧降级,设计文档 §四)。
-        let user: Option<String> = r.get(1).map_err(|e| e.to_string())?;
-        let api_key: Option<String> = r.get(2).map_err(|e| e.to_string())?;
-        let provider: Option<String> = r.get(3).map_err(|e| e.to_string())?;
-        let link = |t: &str, id: &Option<String>| -> Sval {
-            id.as_deref()
-                .map(|k| Sval::RecordId(rid(t, k)))
-                .unwrap_or(Sval::None)
+    #[test]
+    fn rows_whose_parent_is_gone_are_left_behind_and_counted() {
+        let stamp = Utc::now();
+        let mut skipped = BTreeMap::new();
+        let oauth = |provider: &str| {
+            json!({
+                "id": format!("zcode_oauth:[provider:{provider}]"),
+                "provider_id": format!("provider:{provider}"),
+                "business_token": "t", "refreshed_at": "2026-01-02T03:04:05Z",
+            })
         };
-        batch.push((
-            "UPSERT type::record('request_log', $k) SET user = $user, api_key = $api_key, \
-             provider = $provider, model = $model, request_type = $request_type, \
-             prompt_tokens = $prompt_tokens, completion_tokens = $completion_tokens, \
-             total_tokens = $total_tokens, cached_tokens = $cached_tokens, \
-             latency_ms = $latency_ms, status_code = $status_code, success = $success, \
-             error_message = $error_message, cost = $cost, created_at = $created_at"
-                .to_string(),
-            vec![
-                ("k".into(), s_str(id.clone())),
-                ("user".into(), link("user", &user)),
-                ("api_key".into(), link("api_key", &api_key)),
-                ("provider".into(), link("provider", &provider)),
-                ("model".into(), s_str(col!(r, 4))),
-                ("request_type".into(), s_str(col!(r, 5))),
-                ("prompt_tokens".into(), s_i64(col!(r, 6))),
-                ("completion_tokens".into(), s_i64(col!(r, 7))),
-                ("total_tokens".into(), s_i64(col!(r, 8))),
-                ("cached_tokens".into(), s_i64(col!(r, 9))),
-                ("latency_ms".into(), s_i64(col!(r, 10))),
-                ("status_code".into(), s_i64(col!(r, 11))),
-                ("success".into(), s_bool(col!(r, 12))),
-                ("error_message".into(), s_opt_str(r.get(13).ok())),
-                // cost:微元整数直搬(红线)
-                ("cost".into(), s_i64(col!(r, 14))),
-                // 双格式解析是本表关键(两种格式混存量最大)
-                (
-                    "created_at".into(),
-                    s_dt(parse_dt_req(r.get(15).ok(), "request_logs", &id)?),
-                ),
-            ],
-        ));
-        total += 1;
-        if batch.len() >= CHUNK_STMTS {
-            upsert_rows(db, "request_log", std::mem::take(&mut batch)).await?;
-            tracing::info!("request_log 已迁移 {total} 行…");
-        }
-    }
-    upsert_rows(db, "request_log", batch).await?;
-    Ok(())
-}
-
-async fn migrate_model_prices(sqlite: &Connection, db: &Surreal<Any>) -> Result<(), String> {
-    let mut stmt = sqlite
-        .prepare(
-            "SELECT id, model, prompt_price, completion_price, cached_price, created_at, updated_at
-             FROM model_prices",
+        let rows = vec![oauth("01JGONE"), oauth("01JALIVE")];
+        let none = BTreeMap::new();
+        let unreadable = convert_table(
+            spec::table("zcode_oauth"),
+            &rows,
+            stamp,
+            &none,
+            &mut skipped,
         )
-        .map_err(|e| e.to_string())?;
-    let mut rows = stmt
-        .query([])
-        .map_err(|e| format!("读 model_prices 失败: {e}"))?;
-    let mut out: Vec<(String, Vec<Bind>)> = Vec::new();
-    while let Some(r) = rows.next().map_err(|e| e.to_string())? {
-        let id: String = col!(r, 0);
-        // 价格是 float 费率(每 1M tokens),非金额,保持浮点口径。
-        out.push((
-            "UPSERT type::record('model_price', $k) SET model = $model, \
-             prompt_price = $prompt_price, completion_price = $completion_price, \
-             cached_price = $cached_price, created_at = $created_at, updated_at = $updated_at"
-                .to_string(),
-            vec![
-                ("k".into(), s_str(id.clone())),
-                ("model".into(), s_str(col!(r, 1))),
-                ("prompt_price".into(), s_f64(col!(r, 2))),
-                ("completion_price".into(), s_f64(col!(r, 3))),
-                ("cached_price".into(), s_opt_f64(r.get(4).ok())),
-                (
-                    "created_at".into(),
-                    s_dt(parse_dt_req(r.get(5).ok(), "model_prices", &id)?),
-                ),
-                (
-                    "updated_at".into(),
-                    s_dt(parse_dt_req(r.get(6).ok(), "model_prices", &id)?),
-                ),
-            ],
-        ));
-    }
-    upsert_rows(db, "model_price", out).await
-}
+        .unwrap_err();
+        assert!(unreadable.0.contains("还没读到"), "{unreadable:?}");
+        assert!(skipped.is_empty(), "父表还没读到不能当成全部悬空");
 
-async fn migrate_api_key_usage_daily(sqlite: &Connection, db: &Surreal<Any>) -> Result<(), String> {
-    // 缺表(旧 v3 库)→ 0 行,直接跳过;与 count_sqlite_opt 同口径。
-    if !table_exists(sqlite, "api_key_usage_daily")? {
-        tracing::warn!("api_key_usage_daily 表不存在:跳过(计数器可由 request_logs 明细重建)");
-        return Ok(());
-    }
-    let mut stmt = sqlite
-        .prepare("SELECT api_key_id, date, tokens_spent FROM api_key_usage_daily")
-        .map_err(|e| e.to_string())?;
-    let mut rows = stmt
-        .query([])
-        .map_err(|e| format!("读 api_key_usage_daily 失败: {e}"))?;
-    let mut out: Vec<(String, Vec<Bind>)> = Vec::new();
-    while let Some(r) = rows.next().map_err(|e| e.to_string())? {
-        let key: String = col!(r, 0);
-        let date: String = col!(r, 1);
-        // id = [api_key:<id>, '<date>'];api_key/date 冗余存(查询面)。
-        out.push((
-            "UPSERT type::record('api_key_usage_daily', [$link, $date]) SET \
-             api_key = $link, date = $date, tokens_spent = $tokens_spent"
-                .to_string(),
-            vec![
-                ("link".into(), Sval::RecordId(rid("api_key", &key))),
-                ("date".into(), s_str(date)),
-                ("tokens_spent".into(), s_i64(col!(r, 2))),
-            ],
-        ));
-    }
-    upsert_rows(db, "api_key_usage_daily", out).await
-}
-
-async fn migrate_usage_daily(sqlite: &Connection, db: &Surreal<Any>) -> Result<(), String> {
-    let mut stmt = sqlite
-        .prepare("SELECT user_id, date, requests, tokens, cost FROM usage_daily")
-        .map_err(|e| e.to_string())?;
-    let mut rows = stmt
-        .query([])
-        .map_err(|e| format!("读 usage_daily 失败: {e}"))?;
-    let mut out: Vec<(String, Vec<Bind>)> = Vec::new();
-    while let Some(r) = rows.next().map_err(|e| e.to_string())? {
-        let user: String = col!(r, 0);
-        let date: String = col!(r, 1);
-        // cost:微元整数直搬(红线)。
-        out.push((
-            "UPSERT type::record('usage_daily', [$link, $date]) SET user = $link, \
-             date = $date, requests = $requests, tokens = $tokens, cost = $cost"
-                .to_string(),
-            vec![
-                ("link".into(), Sval::RecordId(rid("user", &user))),
-                ("date".into(), s_str(date)),
-                ("requests".into(), s_i64(col!(r, 2))),
-                ("tokens".into(), s_i64(col!(r, 3))),
-                ("cost".into(), s_i64(col!(r, 4))),
-            ],
-        ));
-    }
-    upsert_rows(db, "usage_daily", out).await
-}
-
-async fn migrate_channel_affinity(sqlite: &Connection, db: &Surreal<Any>) -> Result<(), String> {
-    let mut stmt = sqlite
-        .prepare("SELECT api_key_id, model, provider_id FROM channel_affinity")
-        .map_err(|e| e.to_string())?;
-    let mut rows = stmt
-        .query([])
-        .map_err(|e| format!("读 channel_affinity 失败: {e}"))?;
-    let mut out: Vec<(String, Vec<Bind>)> = Vec::new();
-    while let Some(r) = rows.next().map_err(|e| e.to_string())? {
-        let key: String = col!(r, 0);
-        let model: String = col!(r, 1);
-        let provider: String = col!(r, 2);
-        // id = [api_key:<id>, '<model>']。
-        out.push((
-            "UPSERT type::record('channel_affinity', [$link, $model]) SET \
-             provider = $provider"
-                .to_string(),
-            vec![
-                ("link".into(), Sval::RecordId(rid("api_key", &key))),
-                ("model".into(), s_str(model)),
-                (
-                    "provider".into(),
-                    Sval::RecordId(rid("provider", &provider)),
-                ),
-            ],
-        ));
-    }
-    upsert_rows(db, "channel_affinity", out).await
-}
-
-async fn migrate_billing_transactions(
-    sqlite: &Connection,
-    db: &Surreal<Any>,
-) -> Result<(), String> {
-    let mut stmt = sqlite
-        .prepare(
-            "SELECT id, user_id, amount, balance_after, kind, note, created_at
-             FROM billing_transactions",
+        let providers = BTreeMap::from([("providers", BTreeSet::from(["01JALIVE".to_string()]))]);
+        let (lines, keys) = convert_table(
+            spec::table("zcode_oauth"),
+            &rows,
+            stamp,
+            &providers,
+            &mut skipped,
         )
-        .map_err(|e| e.to_string())?;
-    let mut rows = stmt
-        .query([])
-        .map_err(|e| format!("读 billing_transactions 失败: {e}"))?;
-    let mut out: Vec<(String, Vec<Bind>)> = Vec::new();
-    while let Some(r) = rows.next().map_err(|e| e.to_string())? {
-        let id: String = col!(r, 0);
-        let user: String = col!(r, 1);
-        // amount/balance_after:微元整数直搬(红线)。
-        out.push((
-            "UPSERT type::record('billing_transaction', $k) SET user = $user, \
-             amount = $amount, balance_after = $balance_after, kind = $kind, \
-             note = $note, created_at = $created_at"
-                .to_string(),
-            vec![
-                ("k".into(), s_str(id.clone())),
-                ("user".into(), Sval::RecordId(rid("user", &user))),
-                ("amount".into(), s_i64(col!(r, 2))),
-                ("balance_after".into(), s_i64(col!(r, 3))),
-                ("kind".into(), s_str(col!(r, 4))),
-                ("note".into(), s_str(col!(r, 5))),
-                (
-                    "created_at".into(),
-                    s_dt(parse_dt_req(r.get(6).ok(), "billing_transactions", &id)?),
-                ),
-            ],
-        ));
-    }
-    upsert_rows(db, "billing_transaction", out).await
-}
+        .unwrap();
+        assert_eq!(
+            lines,
+            vec![r#"["01JALIVE","t","2026-01-02T03:04:05Z"]"#.to_string()]
+        );
+        assert!(keys.is_none(), "zcode_oauth 不是别人的父表");
+        assert_eq!(skipped, BTreeMap::from([("zcode_oauth".to_string(), 1)]));
 
-async fn migrate_redemption_codes(sqlite: &Connection, db: &Surreal<Any>) -> Result<(), String> {
-    let mut stmt = sqlite
-        .prepare(
-            "SELECT id, code_hash, code_suffix, amount, batch, status, used_by, used_at,
-                    expires_at, note, created_at
-             FROM redemption_codes",
-        )
-        .map_err(|e| e.to_string())?;
-    let mut rows = stmt
-        .query([])
-        .map_err(|e| format!("读 redemption_codes 失败: {e}"))?;
-    let mut out: Vec<(String, Vec<Bind>)> = Vec::new();
-    while let Some(r) = rows.next().map_err(|e| e.to_string())? {
-        let id: String = col!(r, 0);
-        let used_by: Option<String> = r.get(6).map_err(|e| e.to_string())?;
-        let used_by_val = used_by
-            .as_deref()
-            .map(|u| Sval::RecordId(rid("user", u)))
-            .unwrap_or(Sval::None);
-        // amount:面值微元整数直搬(红线)。
-        out.push((
-            "UPSERT type::record('redemption_code', $k) SET code_hash = $code_hash, \
-             code_suffix = $code_suffix, amount = $amount, batch = $batch, \
-             status = $status, used_by = $used_by, used_at = $used_at, \
-             expires_at = $expires_at, note = $note, created_at = $created_at"
-                .to_string(),
-            vec![
-                ("k".into(), s_str(id.clone())),
-                ("code_hash".into(), s_str(col!(r, 1))),
-                ("code_suffix".into(), s_str(col!(r, 2))),
-                ("amount".into(), s_i64(col!(r, 3))),
-                ("batch".into(), s_str(col!(r, 4))),
-                ("status".into(), s_str(col!(r, 5))),
-                ("used_by".into(), used_by_val),
-                ("used_at".into(), s_opt_dt(parse_dt(r.get(7).ok()))),
-                ("expires_at".into(), s_opt_dt(parse_dt(r.get(8).ok()))),
-                ("note".into(), s_str(col!(r, 9))),
-                (
-                    "created_at".into(),
-                    s_dt(parse_dt_req(r.get(10).ok(), "redemption_codes", &id)?),
-                ),
-            ],
-        ));
+        // 父表:交出自己作为父行的 key 集合
+        let user = |id: &str| {
+            json!({
+                "id": format!("user:{id}"), "username": "u", "password_hash": "h",
+                "display_name": "", "role": "user", "is_active": true, "token_version": 0,
+                "balance": 0, "created_at": "2026-01-02T03:04:05Z",
+                "updated_at": "2026-01-02T03:04:05Z",
+            })
+        };
+        let rows = vec![user("a"), user("b")];
+        let (lines, keys) =
+            convert_table(spec::table("users"), &rows, stamp, &none, &mut skipped).unwrap();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(
+            keys,
+            Some(BTreeSet::from(["a".to_string(), "b".to_string()]))
+        );
     }
-    upsert_rows(db, "redemption_code", out).await
-}
 
-async fn migrate_model_health(sqlite: &Connection, db: &Surreal<Any>) -> Result<(), String> {
-    let mut stmt = sqlite
-        .prepare(
-            "SELECT provider_id, model, status, latency_ms, error, checked_at FROM model_health",
-        )
-        .map_err(|e| e.to_string())?;
-    let mut rows = stmt
-        .query([])
-        .map_err(|e| format!("读 model_health 失败: {e}"))?;
-    let mut out: Vec<(String, Vec<Bind>)> = Vec::new();
-    while let Some(r) = rows.next().map_err(|e| e.to_string())? {
-        let provider: String = col!(r, 0);
-        let model: String = col!(r, 1);
-        // id = [provider:<id>, '<model>'];provider 冗余存(列表查询)。
-        out.push((
-            "UPSERT type::record('model_health', [$link, $model]) SET provider = $link, \
-             status = $status, latency_ms = $latency_ms, error = $error, checked_at = $checked_at"
-                .to_string(),
-            vec![
-                ("link".into(), Sval::RecordId(rid("provider", &provider))),
-                ("model".into(), s_str(model)),
-                ("status".into(), s_str(col!(r, 2))),
-                ("latency_ms".into(), s_f64(col!(r, 3))),
-                ("error".into(), s_str(col!(r, 4))),
-                ("checked_at".into(), s_opt_dt(parse_dt(r.get(5).ok()))),
-            ],
-        ));
+    #[test]
+    fn key_totals_split_money_by_sign() {
+        let table = spec::table("billing_transactions");
+        let row = |id: &str, amount: i64| {
+            spec::line(&[
+                Val::Text(id.to_string()),
+                Val::Text("u1".into()),
+                Val::I64(amount),
+                Val::I64(0),
+                Val::Text("kind".into()),
+                Val::Text(String::new()),
+                Val::Ts(Utc::now()),
+            ])
+            .unwrap()
+        };
+        assert_eq!(table.cols.len(), 7);
+        let mut snapshot = Snapshot::empty(Utc::now());
+        snapshot.tables.insert(
+            "billing_transactions",
+            vec![row("a", -30), row("b", 100), row("c", 0)],
+        );
+        let facts = invariants(&snapshot).unwrap();
+        assert_eq!(facts.charged_micro, -30);
+        assert_eq!(facts.credited_micro, 100);
+        assert!(facts.codes.is_empty());
     }
-    upsert_rows(db, "model_health", out).await
 }

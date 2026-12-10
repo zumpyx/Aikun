@@ -134,10 +134,10 @@ pub fn parse_expiry(s: &str) -> Option<chrono::DateTime<chrono::Utc>> {
 
 /// Look up an API key and build claims for its owner.
 /// Returns (claims, auth_context) on success.
-/// 入库的是 sha256 哈希;Surreal 侧唯一索引点查,属主用户状态与模型
+/// 入库的是 sha256 哈希;唯一索引点查,属主用户状态与模型
 /// 白名单一次投影带回(单往返,语义同旧 JOIN 查询)。
 async fn authenticate_api_key(
-    identity: &dyn aikun_store::surreal::identity::IdentityStore,
+    identity: &dyn aikun_store::postgres::identity::IdentityStore,
     key: &str,
 ) -> Option<(Claims, AuthContext)> {
     if key.is_empty() {
@@ -192,7 +192,7 @@ async fn authenticate_api_key(
 /// rejected, and the live role from the DB overrides the (possibly stale) role
 /// embedded in the token.
 async fn authenticate_jwt(
-    identity: &dyn aikun_store::surreal::identity::IdentityStore,
+    identity: &dyn aikun_store::postgres::identity::IdentityStore,
     mut claims: Claims,
 ) -> Option<(Claims, AuthContext)> {
     let login = identity.find_login_user_by_id(&claims.sub).await.ok()??;

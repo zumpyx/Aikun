@@ -472,38 +472,85 @@ async fn non_stream_success(
     attempts: &mut AttemptState,
 ) -> AttemptOutcome {
     let secrets = provider_secrets(provider);
-    // 读取并解析响应体(带 8MB 上限);上游 200 但 body 不可用时按失败
-    // 处理并故障转移,绝不把错误形状 JSON 当 200 返回。
-    let read = super::read_json_limited(resp).await.map(|mut b| {
-        if !ctx.is_passthrough() {
-            adapter.normalize_response(provider_protocol, &mut b);
-        }
-        b
-    });
-    let resp_body = match read {
-        Ok(b) if ctx.is_passthrough() || valid_response_shape(&b, provider_protocol) => b,
-        result => {
-            // 审计/服务端日志带截断的上游响应体(便于排查 MiniMax 这类
-            // 200+错误信封的上游),客户端只收通用文案(标准模式)。
-            let (client_msg, detail) = match &result {
-                Err(msg) => (msg.clone(), msg.clone()),
-                Ok(resp_body) => (
-                    "upstream returned a response body that does not match its protocol"
-                        .to_string(),
-                    format!(
-                        "upstream returned a response body that does not match its protocol: {}",
-                        super::truncate_json(resp_body)
-                    ),
-                ),
-            };
-            warn!(
-                request_id = %ctx.request_id,
-                "Upstream 200 from provider {} but body unusable: {} — failing over",
-                provider.name, detail
+    let kind = provider.channel_kind.trim();
+    // WorkBuddy / Qoder 上游始终回 SSE（即使下游要的是非流式 JSON）。
+    let resp_body = if kind == aikun_channels::adapters::workbuddy::KIND
+        || kind == aikun_channels::adapters::qoder::KIND
+    {
+        let text = match crate::channel::transport::read_text_limited(
+            resp,
+            crate::channel::transport::MAX_RESP_BODY,
+        )
+        .await
+        {
+            Ok(t) => t,
+            Err(e) => {
+                return bad_body_failure(
+                    state,
+                    ctx,
+                    provider,
+                    latency,
+                    attempts,
+                    e.zh(),
+                    e.zh(),
+                    &secrets,
+                );
+            }
+        };
+        let mut folded =
+            crate::channel::sse_fold::fold(&text, kind == aikun_channels::adapters::qoder::KIND);
+        adapter.normalize_response(provider_protocol, &mut folded);
+        if !valid_response_shape(&folded, provider_protocol) || folded.get("error").is_some() {
+            let detail = format!(
+                "upstream returned a response body that does not match its protocol: {}",
+                super::truncate_json(&folded)
             );
             return bad_body_failure(
-                state, ctx, provider, latency, attempts, client_msg, detail, &secrets,
+                state,
+                ctx,
+                provider,
+                latency,
+                attempts,
+                "upstream returned a response body that does not match its protocol".into(),
+                detail,
+                &secrets,
             );
+        }
+        folded
+    } else {
+        // 读取并解析响应体(带 8MB 上限);上游 200 但 body 不可用时按失败
+        // 处理并故障转移,绝不把错误形状 JSON 当 200 返回。
+        let read = super::read_json_limited(resp).await.map(|mut b| {
+            if !ctx.is_passthrough() {
+                adapter.normalize_response(provider_protocol, &mut b);
+            }
+            b
+        });
+        match read {
+            Ok(b) if ctx.is_passthrough() || valid_response_shape(&b, provider_protocol) => b,
+            result => {
+                // 审计/服务端日志带截断的上游响应体(便于排查 MiniMax 这类
+                // 200+错误信封的上游),客户端只收通用文案(标准模式)。
+                let (client_msg, detail) = match &result {
+                    Err(msg) => (msg.clone(), msg.clone()),
+                    Ok(resp_body) => (
+                        "upstream returned a response body that does not match its protocol"
+                            .to_string(),
+                        format!(
+                            "upstream returned a response body that does not match its protocol: {}",
+                            super::truncate_json(resp_body)
+                        ),
+                    ),
+                };
+                warn!(
+                    request_id = %ctx.request_id,
+                    "Upstream 200 from provider {} but body unusable: {} — failing over",
+                    provider.name, detail
+                );
+                return bad_body_failure(
+                    state, ctx, provider, latency, attempts, client_msg, detail, &secrets,
+                );
+            }
         }
     };
 

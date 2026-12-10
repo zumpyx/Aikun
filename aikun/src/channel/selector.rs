@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use rand::Rng;
 
-use aikun_store::surreal::channels_store::{AttemptRecorded, AttemptResult, ChannelStore};
+use aikun_store::postgres::channels_store::{AttemptRecorded, AttemptResult, ChannelStore};
 
 use crate::channel::breaker;
 use crate::channel::registry::{self, ChannelEntry};
@@ -94,8 +94,8 @@ fn pinned_usable(p: &Provider, exclude: &HashSet<String>, cipher: &KeyCipher) ->
 /// 吃渠道拓扑快照(`channel/registry`),选路路径零全表扫描、零逐行解密、
 /// 零重复 JSON 解析:快照持有启用渠道(密文密钥 + 预解析模型清单),
 /// 命中渠道后解一次密。每请求仅剩两次点查:快照失效检测的表令牌
-/// (注册表内部)与渠道亲和点查(事实走 DB,roadmap 决策 4)——阶段 S
-/// 起两者都是 async Surreal 查询(docs/surreal-migration.md §六)。
+/// (注册表内部)与渠道亲和点查(事实走 DB,roadmap 决策 4),两者都是
+/// async 数据库查询。
 ///
 /// 有 API Key 时先看渠道亲和:同一把密钥、同一个模型尽量一直走上次成功
 /// 的渠道(上游提示缓存按渠道分开,中途换渠道等于缓存作废)。钉住的渠道
@@ -261,7 +261,7 @@ pub async fn record_request_result(
     breaker::record_success(provider_id);
 }
 
-// ---- 失败分类守卫(单测锁定,语义自旧 SQLite selector 迁移)----
+// ---- 失败分类守卫(单测锁定)----
 /// 0(传输)/408/429/5xx 属上游侧;其余 4xx 是客户端请求的错,不伤渠道健康。
 pub(crate) fn is_upstream_failure(status: u16) -> bool {
     status == 0 || status == 408 || status == 429 || status >= 500
@@ -496,7 +496,7 @@ mod tests {
         }
     }
 
-    // ---- 失败记账落库(真实 mem:// 库;行为见 record_outcome 的模块注释) ----
+    // ---- 失败记账落库(真实测试库;行为见 record_outcome 的模块注释) ----
 
     async fn fresh_channel(store: &crate::store::AppStore) -> Provider {
         crate::channel::test_support::seed_provider(store, "generic", "k", "http://127.0.0.1:1", "")
@@ -509,7 +509,7 @@ mod tests {
     #[test]
     fn client_4xx_does_not_resurrect_unhealthy_channel() {
         crate::channel::test_support::run_big_stack(async {
-            let store = crate::channel::test_support::mem_store().await;
+            let store = crate::channel::test_support::test_store().await;
             let p = fresh_channel(&store).await;
             store
                 .channels
@@ -556,7 +556,7 @@ mod tests {
     #[test]
     fn consecutive_failures_disable_at_threshold_only_when_counted() {
         crate::channel::test_support::run_big_stack(async {
-            let store = crate::channel::test_support::mem_store().await;
+            let store = crate::channel::test_support::test_store().await;
             let p = fresh_channel(&store).await;
             record_failure_with_reason(&store, &p.id, 1.0, 500, 3, true, None).await;
             // 429 不计;重试的后续尝试(count=false)不计
@@ -583,7 +583,7 @@ mod tests {
     #[test]
     fn concurrent_failures_reach_threshold_and_disable() {
         crate::channel::test_support::run_big_stack(async {
-            let store = std::sync::Arc::new(crate::channel::test_support::mem_store().await);
+            let store = std::sync::Arc::new(crate::channel::test_support::test_store().await);
             let p = fresh_channel(&store).await;
             let mut tasks = Vec::new();
             for _ in 0..6 {
@@ -679,7 +679,6 @@ mod tests {
         assert!(!pinned_usable(&p, &exclude, &cipher));
     }
 
-    // 阶段 S 切换:DB 行为断言(EMA 写库、亲和钉住、快照失效)移至
-    // aikun-store 的 surreal 单测(mem:// 进程内直连,docs/surreal-migration.md
-    // §七第 2 层);本文件保留纯函数测试,端到端行为由下一批恢复 e2e。
+    // DB 行为断言(EMA 写库、亲和钉住、快照失效)在 aikun-store 的单测里;
+    // 本文件保留纯函数测试,端到端行为由 e2e 覆盖。
 }

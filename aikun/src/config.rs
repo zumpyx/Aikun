@@ -8,14 +8,13 @@ pub struct AppConfig {
     /// 渠道 key 静态加密密钥;缺省时派生自 jwt_secret(见 crypto.rs)。
     pub encryption_key: Option<String>,
     pub jwt_expires_in: i64, // seconds
-    /// 旧 SQLite 源库位置(只给迁移工具用)。非 `sqlite://` 的值就是
-    /// SurrealDB 端点,等价于 surreal_url,见 [`resolve_surreal_endpoint`]。
+    /// PostgreSQL 连接地址:`postgres://用户:口令@主机:5432/库名`。
+    /// 未设置则拒绝启动;校验见 `aikun_store::postgres::parse_config`。
     pub database_url: String,
-    /// SurrealDB 连接端点:远程 `ws://`/`wss://`/`http://`/`https://`,
-    /// 只接受 `ws://` `wss://` `http://` `https://`,可带 `?ns=&db=&user=&pass=`。
-    /// 未设置则拒绝启动。`mem://` 与 `surrealkv://` 已移除。
-    /// 解析与校验见 `aikun_store::surreal::Endpoint::parse`。
-    pub surreal_url: String,
+    /// 表所在的 schema(默认 `public`)。
+    pub db_schema: String,
+    /// 连接池大小(默认 16)。
+    pub db_pool_size: usize,
     pub health_check_interval: u64, // seconds
     pub max_retries: u32,
     pub auto_disable_threshold: u32, // consecutive failures before auto-disable
@@ -53,6 +52,18 @@ pub struct AppConfig {
     /// API 根:默认空 = 各渠道官方根;端到端测试指向模拟服务封住外网(渠道行
     /// 的地址不受影响,仍是官方根)。
     pub login_initial_fetch_base: String,
+    /// WorkBuddy 国内站的 API 根（对话、活动、模型目录、token 刷新）：默认空 = 官方
+    /// https://www.workbuddy.cn；端到端测试指向模拟服务。
+    pub workbuddy_api_base: String,
+    /// WorkBuddy 在线登录的授权服务根：默认空 = 官方 https://copilot.tencent.com。
+    pub workbuddy_auth_base: String,
+    /// Qoder 国内站的对话网关：默认空 = 官方 https://gateway.qoder.com.cn。
+    pub qoder_gateway: String,
+    /// Qoder 的 openapi 根（登录、token 刷新、账号、活动）：默认空 = 官方
+    /// https://openapi.qoder.com.cn。
+    pub qoder_openapi: String,
+    /// Qoder 的站点根（授权页链接、Origin / Referer）：默认空 = 官方 https://qoder.com.cn。
+    pub qoder_site: String,
     pub request_timeout_secs: u64,
     /// TCP/TLS 连接超时(9.2 三类超时之一;原 15s 硬编码改为可配)。
     pub connect_timeout_secs: u64,
@@ -104,9 +115,10 @@ impl Default for AppConfig {
             jwt_secret: "aikun-secret-change-me".to_string(),
             encryption_key: None,
             jwt_expires_in: 86400 * 7, // 7 days
-            database_url: "sqlite://aikun.db?mode=rwc".to_string(),
-            // load() 在没有显式端点时拒绝启动;这里的占位不会被连上。
-            surreal_url: "ws://127.0.0.1:8000".to_string(),
+            // load() 在没有显式配置时拒绝启动;这里的占位不会被连上。
+            database_url: String::new(),
+            db_schema: aikun_store::postgres::DEFAULT_SCHEMA.to_string(),
+            db_pool_size: aikun_store::postgres::DEFAULT_POOL_SIZE,
             health_check_interval: 30,
             max_retries: 3,
             auto_disable_threshold: 5,
@@ -123,6 +135,11 @@ impl Default for AppConfig {
             kimi_oauth_host: "https://auth.kimi.com".to_string(),
             minimax_oauth_origin: String::new(),
             login_initial_fetch_base: String::new(),
+            workbuddy_api_base: String::new(),
+            workbuddy_auth_base: String::new(),
+            qoder_gateway: String::new(),
+            qoder_openapi: String::new(),
+            qoder_site: String::new(),
             request_timeout_secs: 120,
             connect_timeout_secs: 15,
             ttfb_timeout_secs: 60,
@@ -158,12 +175,17 @@ const SETTINGS: &[(&str, &str, &str)] = &[
     (
         "database-url",
         "AIKUN_DATABASE_URL",
-        "数据库端点(与 surreal-url 等价,surreal-url 优先):只接受 ws:// 或 http://(含 wss/https),可带 ?ns=&db=&user=&pass=;sqlite:// 旧值只给迁移工具",
+        "PostgreSQL 连接地址(必填):postgres://用户:口令@主机:5432/库名",
     ),
     (
-        "surreal-url",
-        "AIKUN_SURREAL_URL",
-        "SurrealDB 端点(必填):只接受 ws:// 或 http://(含 wss/https),可带 ?ns=&db=&user=&pass=",
+        "db-schema",
+        "AIKUN_DB_SCHEMA",
+        "表所在的 schema(默认 public;小写字母、数字、下划线)",
+    ),
+    (
+        "db-pool-size",
+        "AIKUN_DB_POOL_SIZE",
+        "数据库连接池大小(≥1,默认 16)",
     ),
     (
         "health-check-interval",
@@ -244,6 +266,31 @@ const SETTINGS: &[(&str, &str, &str)] = &[
         "login-initial-fetch-base",
         "AIKUN_LOGIN_INITIAL_FETCH_BASE",
         "订阅渠道在线登录成功后首拉昵称 / 模型目录的 API 根(默认空 = 官方根;测试可指 mock 封住外网)",
+    ),
+    (
+        "workbuddy-api-base",
+        "AIKUN_WORKBUDDY_API_BASE",
+        "WorkBuddy 国内站 API 根(对话、活动、模型目录、token 刷新;默认空 = 官方;测试可指 mock)",
+    ),
+    (
+        "workbuddy-auth-base",
+        "AIKUN_WORKBUDDY_AUTH_BASE",
+        "WorkBuddy 在线登录的授权服务根(默认空 = 官方;测试可指 mock)",
+    ),
+    (
+        "qoder-gateway",
+        "AIKUN_QODER_GATEWAY",
+        "Qoder 国内站对话网关(默认空 = 官方;测试可指 mock)",
+    ),
+    (
+        "qoder-openapi",
+        "AIKUN_QODER_OPENAPI",
+        "Qoder 国内站账号 / 活动 / token 端点根(默认空 = 官方;测试可指 mock)",
+    ),
+    (
+        "qoder-site",
+        "AIKUN_QODER_SITE",
+        "Qoder 国内站站点根(授权页链接与 Origin / Referer;默认空 = 官方;测试可指 mock)",
     ),
     (
         "request-timeout-secs",
@@ -345,37 +392,21 @@ impl AppConfig {
                 config.jwt_expires_in,
             );
         }
-        let database_env = get("database-url", "AIKUN_DATABASE_URL");
-        // sqlite:// 开头的旧值只承载"源库位置"语义(随迁),不是 Surreal 端点;
-        // 其余值(non-sqlite)按 SurrealDB 端点接纳——AIKUN_DATABASE_URL 与
-        // AIKUN_SURREAL_URL 等价(2026-11-18 用户裁决:数据库连接一个名字
-        // 就够),细名优先。
-        if let Some(val) = &database_env {
-            config.database_url = val.clone();
-            if val.starts_with("sqlite://") {
-                tracing::info!(
-                    "AIKUN_DATABASE_URL 为 sqlite:// 旧值,只作为迁移工具的源库;\
-                     运行中的网关请另设 SurrealDB 端点(本变量的非 sqlite 值,或 AIKUN_SURREAL_URL)"
-                );
-            }
+        config.database_url = resolve_database_url(
+            get("database-url", "AIKUN_DATABASE_URL").as_deref(),
+            std::env::var("AIKUN_SURREAL_URL").ok().as_deref(),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        // 启动校验:非法地址直接拒绝启动(与 host 解析同口径,不静默回退
+        // ——连错库比拒启更难排查)。报错里只出现去掉口令的地址。
+        if let Err(e) = aikun_store::postgres::parse_config(&config.database_url) {
+            panic!("{e}");
         }
-        match resolve_surreal_endpoint(
-            get("surreal-url", "AIKUN_SURREAL_URL").as_deref(),
-            database_env.as_deref(),
-        ) {
-            EndpointChoice::Surreal(url) => config.surreal_url = url,
-            EndpointChoice::FollowSqlite | EndpointChoice::Default => {
-                panic!(
-                    "未配置 SurrealDB 端点。请设置 AIKUN_DATABASE_URL 或 AIKUN_SURREAL_URL,\
-                     例如 ws://host:8000?ns=aikun&db=aikun&user=...&pass=...。\
-                     数据库只接受 ws:// 或 http://(含 wss/https)。"
-                );
-            }
+        if let Some(schema) = get("db-schema", "AIKUN_DB_SCHEMA").filter(|s| !s.trim().is_empty()) {
+            config.db_schema = schema.trim().to_string();
         }
-        // 启动校验:非法端点直接拒绝启动(与 host 解析同口径,不静默回退
-        // ——存错引擎/错库比拒启更难排查)。默认值同样过校验。
-        if let Err(e) = aikun_store::surreal::Endpoint::parse(&config.surreal_url) {
-            panic!("surreal-url {:?} 非法:{}", config.surreal_url, e);
+        if let Some(val) = get("db-pool-size", "AIKUN_DB_POOL_SIZE") {
+            config.db_pool_size = parse_min(&val, "db-pool-size", 1, config.db_pool_size);
         }
         if let Some(val) = get("health-check-interval", "AIKUN_HEALTH_CHECK_INTERVAL") {
             config.health_check_interval = parse_min(
@@ -481,6 +512,22 @@ impl AppConfig {
         if let Some(val) = get("login-initial-fetch-base", "AIKUN_LOGIN_INITIAL_FETCH_BASE") {
             config.login_initial_fetch_base = val.trim().trim_end_matches('/').to_string();
         }
+        // WorkBuddy / Qoder 国内站的上游根:空白 = 官方。
+        if let Some(val) = get("workbuddy-api-base", "AIKUN_WORKBUDDY_API_BASE") {
+            config.workbuddy_api_base = val.trim().trim_end_matches('/').to_string();
+        }
+        if let Some(val) = get("workbuddy-auth-base", "AIKUN_WORKBUDDY_AUTH_BASE") {
+            config.workbuddy_auth_base = val.trim().trim_end_matches('/').to_string();
+        }
+        if let Some(val) = get("qoder-gateway", "AIKUN_QODER_GATEWAY") {
+            config.qoder_gateway = val.trim().trim_end_matches('/').to_string();
+        }
+        if let Some(val) = get("qoder-openapi", "AIKUN_QODER_OPENAPI") {
+            config.qoder_openapi = val.trim().trim_end_matches('/').to_string();
+        }
+        if let Some(val) = get("qoder-site", "AIKUN_QODER_SITE") {
+            config.qoder_site = val.trim().trim_end_matches('/').to_string();
+        }
         if let Some(val) = get("request-timeout-secs", "AIKUN_REQUEST_TIMEOUT_SECS") {
             config.request_timeout_secs =
                 parse_min(&val, "request-timeout-secs", 1, config.request_timeout_secs);
@@ -562,32 +609,30 @@ impl AppConfig {
     }
 }
 
-/// [`resolve_surreal_endpoint`] 的判定结果。
-#[derive(Debug, PartialEq, Eq)]
-enum EndpointChoice {
-    /// 显式端点(来自 AIKUN_SURREAL_URL,或 AIKUN_DATABASE_URL 的非 sqlite 值)。
-    Surreal(String),
-    /// 无显式端点,database_url 是 sqlite:// 旧值。运行中的网关拒绝启动。
-    FollowSqlite,
-    /// 无任何显式配置。运行中的网关拒绝启动。
-    Default,
-}
+const DATABASE_URL_HINT: &str = "postgres://用户:口令@主机:5432/库名";
 
-/// 两个变量名等价接纳 SurrealDB 端点(2026-11-18):
-/// `AIKUN_SURREAL_URL` 优先;`AIKUN_DATABASE_URL` 的 **非 sqlite:// 值**
-/// 等价于它(sqlite:// 开头的是旧源库位置,只触发随迁,不当端点解析)。
-fn resolve_surreal_endpoint(
-    surreal_env: Option<&str>,
+/// 数据库地址只认 `AIKUN_DATABASE_URL`。还留着旧的 `AIKUN_SURREAL_URL` 时
+/// 明说它已废弃,免得以为配置了数据库却起不来。
+fn resolve_database_url(
     database_env: Option<&str>,
-) -> EndpointChoice {
-    if let Some(url) = surreal_env {
-        return EndpointChoice::Surreal(url.to_string());
+    legacy_surreal_env: Option<&str>,
+) -> Result<String, String> {
+    // 空白值视同未设置(环境里留个空行不该让网关起不来)
+    fn present(value: Option<&str>) -> Option<&str> {
+        value.filter(|v| !v.trim().is_empty())
     }
-    match database_env {
-        Some(v) if !v.starts_with("sqlite://") => EndpointChoice::Surreal(v.to_string()),
-        Some(_) => EndpointChoice::FollowSqlite,
-        None => EndpointChoice::Default,
+    if let Some(url) = present(database_env) {
+        return Ok(url.trim().to_string());
     }
+    if present(legacy_surreal_env).is_some() {
+        return Err(format!(
+            "AIKUN_SURREAL_URL 已废弃:网关的数据库从 SurrealDB 迁到了 PostgreSQL。\
+             请删除它并设置 AIKUN_DATABASE_URL={DATABASE_URL_HINT}"
+        ));
+    }
+    Err(format!(
+        "未配置数据库地址。请设置 AIKUN_DATABASE_URL={DATABASE_URL_HINT}"
+    ))
 }
 
 /// 解析 --key value / --key=value 形式的命令行参数。
@@ -708,30 +753,43 @@ mod tests {
         assert!(std::panic::catch_unwind(|| parse_range("101", "t", 1u64, 100, 9)).is_err());
     }
 
-    /// 两个变量名等价接纳 SurrealDB 端点;sqlite:// 旧值只触发随迁。
+    /// 数据库地址只认 AIKUN_DATABASE_URL;旧的 SurrealDB 变量给出改法。
     #[test]
-    fn surreal_endpoint_accepts_both_variable_names() {
-        use EndpointChoice::*;
-        // 细名优先
-        assert_eq!(
-            resolve_surreal_endpoint(Some("ws://h:8000"), Some("http://db:8000")),
-            Surreal("ws://h:8000".to_string())
+    fn database_url_has_one_name_and_explains_the_legacy_variable() {
+        let ok = resolve_database_url(Some(" postgres://u@h/aikun "), None).unwrap();
+        assert_eq!(ok, "postgres://u@h/aikun");
+
+        // 新变量已设时,旧变量不再过问
+        let both = resolve_database_url(Some("postgres://u@h/aikun"), Some("ws://h:8000"));
+        assert_eq!(both, Ok("postgres://u@h/aikun".to_string()));
+
+        let legacy = resolve_database_url(None, Some("ws://h:8000")).unwrap_err();
+        assert!(
+            legacy.contains("AIKUN_SURREAL_URL") && legacy.contains("AIKUN_DATABASE_URL"),
+            "{legacy}"
         );
-        // 通用名的非 sqlite 值 = 端点(等价)
-        assert_eq!(
-            resolve_surreal_endpoint(None, Some("ws://db:8000?ns=aikun&db=aikun")),
-            Surreal("ws://db:8000?ns=aikun&db=aikun".to_string())
+        // 空白视同未设置
+        let missing = resolve_database_url(None, Some("  ")).unwrap_err();
+        assert!(missing.contains("未配置"), "{missing}");
+        assert!(
+            resolve_database_url(None, None)
+                .unwrap_err()
+                .contains("未配置")
         );
-        assert_eq!(
-            resolve_surreal_endpoint(None, Some("wss://db.example.com?ns=p")),
-            Surreal("wss://db.example.com?ns=p".to_string())
+    }
+
+    /// 旧数据库的地址报错里写明改法,且不带出口令。
+    #[test]
+    fn old_database_addresses_are_rejected_with_a_hint() {
+        let surreal =
+            aikun_store::postgres::parse_config("ws://h:8000?user=root&pass=s3cret").unwrap_err();
+        assert!(surreal.contains("PostgreSQL"), "{surreal}");
+        assert!(!surreal.contains("s3cret"), "{surreal}");
+        assert!(
+            aikun_store::postgres::parse_config("sqlite://aikun.db")
+                .unwrap_err()
+                .contains("PostgreSQL")
         );
-        // sqlite:// 旧值:随迁,不当端点
-        assert_eq!(
-            resolve_surreal_endpoint(None, Some("sqlite:///data/aikun.db?mode=rwc")),
-            FollowSqlite
-        );
-        // 全空:默认
-        assert_eq!(resolve_surreal_endpoint(None, None), Default);
+        assert!(aikun_store::postgres::parse_config("postgres://u:p@h/aikun").is_ok());
     }
 }

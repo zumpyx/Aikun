@@ -1,11 +1,12 @@
 //! E2E 测试基建:axum mock 上游 + 拉起真实 aikun 二进制 + 管理面 API 检查通道。
 //! 不改生产代码结构:测试通过 CARGO_BIN_EXE 启动完整应用。
 //!
-//! 检查通道:每个用例用远程库上的独立命名空间,测试进程不直连库——全部改经管理面 API:
-//! spawn 时注入已知 admin 密码(AIKUN_RESET_ADMIN_PASSWORD,启动即重置)
-//! → 登录 /api/auth/login 拿 JWT → seed(建用户/渠道/价格)与断言(日志/
-//! 余额/渠道状态)全走管理面端点。库内形态检查(密文落库、哈希存储、微元
-//! 整数)由 aikun-store 的 surreal 单测承担(设计文档 §七第 2 层)。
+//! 检查通道:每个用例用测试库上的独立 schema(用例开始时建、结束时删),
+//! 断言一律经管理面 API,测试进程自己不查库——spawn 时注入已知 admin
+//! 密码(AIKUN_RESET_ADMIN_PASSWORD,启动即重置)→ 登录 /api/auth/login 拿
+//! JWT → seed(建用户/渠道/价格)与断言(日志/余额/渠道状态)全走管理面
+//! 端点。库内形态检查(密文落库、哈希存储、微元整数)由 aikun-store 的
+//! 单测承担。测试库地址来自 `AIKUN_TEST_DATABASE_URL`。
 #![allow(dead_code)]
 
 use std::collections::VecDeque;
@@ -14,6 +15,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use aikun_store::postgres::test_support::TestSchema;
 use serde_json::{Value, json};
 
 /// 检查通道的已知 admin 密码(spawn 注入 AIKUN_RESET_ADMIN_PASSWORD;
@@ -223,29 +225,19 @@ pub struct TestApp {
     child: Child,
     dir: tempfile::TempDir,
     extra_env: Vec<(String, String)>,
-    /// 这个用例全程共用的库地址。restart 必须连回同一命名空间,
-    /// 否则跨重启的密文和余额都还在旧库里。
-    db_url: String,
+    /// 这个用例独占的 schema。restart 必须连回同一个,否则跨重启的密文
+    /// 和余额都留在旧 schema 里;析构时删除。
+    db: TestSchema,
     /// 缓存的 admin JWT;restart 后启动期会重置 admin 密码(token_version+1),
     /// 缓存随之作废。
     admin_token: tokio::sync::Mutex<Option<String>>,
-}
-
-/// 把测试基址换成这个用例独占的命名空间。只在 spawn 时取一次。
-fn e2e_database_url() -> String {
-    let ep = aikun_store::surreal::endpoint_for_tests("e2e");
-    let mut url = format!("{}?ns={}&db={}", ep.address, ep.ns, ep.db);
-    if let Some((user, pass)) = ep.auth {
-        url.push_str(&format!("&user={user}&pass={pass}"));
-    }
-    url
 }
 
 fn spawn_child(
     dir: &std::path::Path,
     port: u16,
     extra_env: &[(String, String)],
-    db_url: &str,
+    db: &TestSchema,
 ) -> Child {
     Command::new(env!("CARGO_BIN_EXE_aikun"))
         // 先丢掉运行测试的机器自己的代理,再套用例显式给的环境变量。
@@ -260,7 +252,10 @@ fn spawn_child(
         .current_dir(dir)
         .env("AIKUN_HOST", format!("127.0.0.1:{}", port))
         .env("AIKUN_JWT_SECRET", "e2e-test-secret-not-for-production")
-        .env("AIKUN_SURREAL_URL", db_url)
+        .env("AIKUN_DATABASE_URL", db.url())
+        .env("AIKUN_DB_SCHEMA", db.name())
+        // 全量并行时多个被测进程同时跑:每进程的池收小,总连接数留在服务端上限内
+        .env("AIKUN_DB_POOL_SIZE", "8")
         // 检查通道:已知密码重置 admin,登录 /api/auth/login 拿 JWT
         .env("AIKUN_RESET_ADMIN_PASSWORD", E2E_ADMIN_PASSWORD)
         .env("AIKUN_HEALTH_CHECK_INTERVAL", "3600")
@@ -353,7 +348,7 @@ impl Default for ProviderSeed<'_> {
 
 impl TestApp {
     /// 拉起真实 aikun 二进制:独立临时目录作为 cwd(避免读到仓库的
-    /// .env)、远程库上的独立命名空间、随机端口、超长健康检查间隔
+    /// .env)、测试库上的独立 schema、随机端口、超长健康检查间隔
     /// (不干扰断言);就绪后经管理面 API 清空默认价格保证用例隔离。
     pub async fn spawn() -> Self {
         Self::spawn_with_env(&[]).await
@@ -366,14 +361,14 @@ impl TestApp {
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
         let dir = tempfile::tempdir().unwrap();
-        // 库地址只生成一次。换端口重拉和 restart 都连回这个命名空间。
-        let db_url = e2e_database_url();
+        // schema 只建一次。换端口重拉和 restart 都连回它。
+        let db = TestSchema::create("e2e").await;
         // 端口竞态根治:free_port() 释放端口后、子进程 bind 前的窗口里,端口可能
         // 被并行测试抢注,子进程 bind 失败秒退。表现为偶发 readiness 超时
         // (全量套件并行时可复现)。对策:探测到子进程早退或超时,换端口
         // 重拉,至多 3 次——正常路径零额外开销。
         let mut port = free_port();
-        let mut child = spawn_child(dir.path(), port, &extra_env, &db_url);
+        let mut child = spawn_child(dir.path(), port, &extra_env, &db);
         let mut ready = false;
         for attempt in 0..3 {
             if probe_ready(&mut child, &format!("http://127.0.0.1:{}", port)).await {
@@ -387,7 +382,7 @@ impl TestApp {
             let _ = child.kill();
             let _ = child.wait();
             port = free_port();
-            child = spawn_child(dir.path(), port, &extra_env, &db_url);
+            child = spawn_child(dir.path(), port, &extra_env, &db);
         }
         assert!(ready);
         let mut app = Self {
@@ -396,7 +391,7 @@ impl TestApp {
             child,
             dir,
             extra_env,
-            db_url,
+            db,
             admin_token: tokio::sync::Mutex::new(None),
         };
         app.wait_ready().await;
@@ -406,12 +401,12 @@ impl TestApp {
         app
     }
 
-    /// 杀掉进程并在同一库、同一端口上重新拉起——用于验证重启语义
+    /// 杀掉进程并在同一 schema、同一端口上重新拉起——用于验证重启语义
     /// (如默认价格重播种、渠道密钥跨重启可用)。
     pub async fn restart(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        self.child = spawn_child(self.dir.path(), self.port, &self.extra_env, &self.db_url);
+        self.child = spawn_child(self.dir.path(), self.port, &self.extra_env, &self.db);
         // 启动期 AIKUN_RESET_ADMIN_PASSWORD 再次重置(token_version+1),
         // 旧 admin JWT 全部失效:丢弃缓存,下次按需重新登录。
         *self.admin_token.lock().await = None;
@@ -585,7 +580,7 @@ impl TestApp {
     }
 
     /// 默认测试用户:username=e2e、role=admin、无限额、余额 0。
-    /// (旧 SQLite 直连夹具 seed_api_key 的 API 等价;调账流水计数
+    /// (seed_api_key 的 API 等价;调账流水计数
     /// 的用例用本形态保持纯净,余额按需 adjust。)
     pub async fn seed_user(&self) -> TestUser {
         self.create_user_with_key("e2e", "admin", KeyLimits::default())
@@ -593,7 +588,7 @@ impl TestApp {
     }
 
     /// 同 seed_user,但预充 1 元(/v1 余额预检要求 balance > 0;
-    /// 与旧 SQLite 种子行带 1_000_000 微元对齐)。会多一条充值流水。
+    /// 种子余额 1_000_000 微元)。会多一条充值流水。
     pub async fn seed_user_funded(&self) -> TestUser {
         let user = self.seed_user().await;
         assert_eq!(self.adjust_balance(&user.id, 1.0).await, 1.0);
@@ -774,6 +769,7 @@ impl TestApp {
 }
 
 impl Drop for TestApp {
+    /// 先结束子进程(它的连接随之断开),字段随后才析构,schema 这时才删。
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();

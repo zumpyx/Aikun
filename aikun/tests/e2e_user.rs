@@ -18,7 +18,7 @@
 //!   过滤参数(model/success/user_id)与统计口径一致、非 admin 强制只看自己;
 //!   (数据经真实 /v1 请求 + 受控 usage 的 mock 上游产生;历史时间窗的
 //!   库内形态检查随检查通道改造移至 store 单测层,
-//!   docs/surreal-migration.md §七)
+//!   docs/postgres-migration.md)
 //! * 生成器实际行为锚定:success 非 0/1 → 400 `malformed_parameter`
 //!   (spec 示例 invalid_success 不可达,缺口见 playbook/notes)、
 //!   空 body PATCH → 422 request_validation_failed。
@@ -147,8 +147,8 @@ async fn me_and_version_new_paths() {
 /// 创建 201 明文仅一次 → 列表 {items,total} 恒掩码 → PATCH 返回资源 →
 /// DELETE 204;admin ?user_id= 跨用户;普通用户 user_id 参数被忽略、
 /// 操作他人 key 一律 404;非法 expires_at / 无字段 400。
-/// (key 库内只存 sha256 哈希的形态断言由 aikun-store surreal 单测承担,
-/// docs/surreal-migration.md §七第 2 层;e2e 锚定掩码/明文一次/属主语义。)
+/// (key 库内只存 sha256 哈希的形态断言由 aikun-store 单测承担,
+/// docs/postgres-migration.md;e2e 锚定掩码/明文一次/属主语义。)
 #[tokio::test]
 async fn api_key_crud_and_cross_user_permissions() {
     let app = TestApp::spawn().await;

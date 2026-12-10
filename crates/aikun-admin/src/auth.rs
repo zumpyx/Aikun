@@ -75,20 +75,15 @@ pub struct LoginUserRecord {
     pub display_name: String,
     pub role: String,
     pub is_active: bool,
-    /// SQLite datetime 原文(`YYYY-MM-DD HH:MM:SS`),出参时经 `sqlite_utc` 转换。
+    /// 库内时间原文(RFC3339),出参时经 `parse_db_time` 规范化。
     pub created_at: String,
     pub updated_at: String,
     pub token_version: i64,
 }
 
-/// 过渡期登录端口(装配层实现,复用二进制 crate 的 db/auth 模块)。
+/// 登录端口(由 main.rs 的适配器实现,复用二进制 crate 的 db/auth 模块)。
 /// unit Err 是刻意的:错误细节不进登录路径(防泄漏),可观测性走
-/// `tracing::error!`。
-///
-/// 阶段 S async 化(docs/surreal-migration.md §六):端口随装配适配器
-/// 翻转为 `#[async_trait]`(SurrealDB SDK 全 async;sync 端口内部
-/// block_on 在 async 上下文 panic/死锁,否)。`dummy_password_hash`
-/// 是纯静态值,保持 sync。
+/// `tracing::error!`。`dummy_password_hash` 是纯静态值,保持 sync。
 #[allow(clippy::result_unit_err)]
 #[async_trait::async_trait]
 pub trait AuthStore: Send + Sync + 'static {
@@ -315,8 +310,8 @@ fn to_api_user(rec: &LoginUserRecord) -> User {
             _ => UserRole::User,
         },
         is_active: rec.is_active,
-        created_at: crate::sqlite_utc(&rec.created_at),
-        updated_at: crate::sqlite_utc(&rec.updated_at),
+        created_at: crate::parse_db_time(&rec.created_at),
+        updated_at: crate::parse_db_time(&rec.updated_at),
     }
 }
 

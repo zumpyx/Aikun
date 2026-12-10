@@ -13,9 +13,12 @@ pub mod kimi_code;
 pub mod minimax_code;
 pub mod model_test;
 pub mod oauth;
+pub mod qoder;
 pub mod registry;
 pub mod selector;
+pub mod sse_fold;
 pub mod transport;
+pub mod workbuddy;
 
 #[cfg(test)]
 pub(crate) mod test_support;

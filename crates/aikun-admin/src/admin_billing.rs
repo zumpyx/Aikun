@@ -90,7 +90,7 @@ pub enum BillingStoreError {
     Constraint,
 }
 
-/// 价格条目行(库存原文;时间仍是 SQLite datetime 字符串,出参转换)。
+/// 价格条目行(库内原文;时间出参时转换)。
 pub struct PriceRecord {
     pub id: String,
     pub model: String,
@@ -152,9 +152,8 @@ pub enum DisableOutcome {
     NotFound,
 }
 
-/// billing 方法组过渡期端口(装配层实现,复用二进制的 DbPool/rand/sha2)。
-/// 阶段 S async 化(docs/surreal-migration.md §六):端口随装配适配器
-/// 翻转 `#[async_trait]`;纯计算方法(generate_code / hash_code)保持 sync。
+/// billing 方法组端口(由 main.rs 的适配器实现)。纯计算方法
+/// (generate_code / hash_code)保持 sync,其余都是 async。
 #[async_trait::async_trait]
 pub trait BillingStore: Send + Sync + 'static {
     /// 全量价格条目,ORDER BY model(旧 list_prices 的 SQL 序)。
@@ -337,7 +336,7 @@ impl AdminBillingService {
 
     /// 规范化过期时间(迁自旧 normalize_expires_at):只收
     /// `YYYY-MM-DD`(补 23:59:59)或 `YYYY-MM-DD HH:MM:SS`(UTC),
-    /// 拒绝 RFC3339 'T'(与 SQLite datetime 字符串比较语义错乱);
+    /// 拒绝 RFC3339 'T'(输入契约只收日期 / 日期时间);
     /// 空/缺省 → None(永不过期)。形状之外还校验月/日/时/分/秒取值。
     fn normalize_expires_at(
         raw: Option<&str>,
@@ -393,8 +392,8 @@ impl AdminBillingService {
             prompt_price: r.prompt_price,
             completion_price: r.completion_price,
             cached_price: Some(r.cached_price),
-            created_at: crate::sqlite_utc(&r.created_at),
-            updated_at: crate::sqlite_utc(&r.updated_at),
+            created_at: crate::parse_db_time(&r.created_at),
+            updated_at: crate::parse_db_time(&r.updated_at),
         }
     }
 
@@ -412,7 +411,7 @@ impl AdminBillingService {
                 _ => BalanceTransactionKind::Recharge,
             },
             note: (!r.note.is_empty()).then(|| r.note.clone()),
-            created_at: crate::sqlite_utc(&r.created_at),
+            created_at: crate::parse_db_time(&r.created_at),
         }
     }
 
@@ -430,10 +429,10 @@ impl AdminBillingService {
                 _ => RedemptionCodeStatus::Unused,
             },
             used_by: Some(r.used_by_username.clone()),
-            used_at: Some(r.used_at.as_deref().map(crate::sqlite_utc)),
-            expires_at: Some(r.expires_at.as_deref().map(crate::sqlite_utc)),
+            used_at: Some(r.used_at.as_deref().map(crate::parse_db_time)),
+            expires_at: Some(r.expires_at.as_deref().map(crate::parse_db_time)),
             note: (!r.note.is_empty()).then(|| r.note.clone()),
-            created_at: crate::sqlite_utc(&r.created_at),
+            created_at: crate::parse_db_time(&r.created_at),
             expired: r.expired,
         }
     }

@@ -11,7 +11,7 @@ use aikun_openapi::openapi::server::errors::{
 use aikun_openapi::openapi::types::{
     CreateProxyRequest, ProxyPoolItem, ProxyPoolPage, ProxyTestResult, UpdateProxyRequest,
 };
-use aikun_store::surreal::channels_store::{NewProxyRow, ProxyUpdate};
+use aikun_store::postgres::channels_store::{NewProxyRow, ProxyUpdate};
 
 use super::AdminProvidersService;
 use crate::problem;

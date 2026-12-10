@@ -23,8 +23,7 @@
 //!
 //! # 语义口径(与旧实现逐条对齐,api/logs.rs::usage_stats / admin_stats)
 //!
-//! * 日期窗口按 `substr(created_at, 1, 10)`(库内 SQLite datetime 与
-//!   RFC3339 两种格式通用)对齐 UTC 日期;today / week / month 三组计数
+//! * 日期窗口对齐 UTC 日期;today / week / month 三组计数
 //!   由同一查询条件求和拆出;
 //! * 30 天日序列缺日补零(图表完整序列);top_models 按请求数排序
 //!   LIMIT 8;
@@ -70,11 +69,8 @@ pub struct GlobalCounts {
     pub requests_today: i64,
 }
 
-/// stats 方法组端口(过渡期由 main.rs 适配器实现,aikun-store 就位后收编)。
-/// 方法是同步的:纯查询 + 进程内互斥锁,单条开销极小(与 AdminUsersStore
-/// 同口径);`Err(())` = 存储不可用(连接锁中毒 / SQL 失败)。
-/// 阶段 S async 化(docs/surreal-migration.md §六):端口随装配适配器
-/// 翻转 `#[async_trait]`。
+/// stats 方法组端口(由 main.rs 的适配器实现)。
+/// `Err(())` = 存储不可用(连不上库 / 查询失败)。
 #[allow(clippy::result_unit_err)] // 与 crate 内其他端口 trait 同约定
 #[async_trait::async_trait]
 pub trait StatsStore: Send + Sync + 'static {

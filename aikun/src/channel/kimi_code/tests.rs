@@ -11,8 +11,8 @@ use serde_json::json;
 
 use super::*;
 use crate::channel::test_support::{
-    MockServer, Reply, app_state, kimi_row, lock_kimi_host, mem_store, row_key, run_big_stack,
-    seed_provider, seed_row,
+    MockServer, Reply, app_state, kimi_row, lock_kimi_host, row_key, run_big_stack, seed_provider,
+    seed_row, test_store,
 };
 
 const DEVICE_AUTH: &str = "/api/oauth/device_authorization";
@@ -884,7 +884,7 @@ fn device_login_init_poll_ready_creates_channel() {
                 })),
             ],
         );
-        let store = mem_store().await;
+        let store = test_store().await;
         let state = app_state(&store);
         hermetic_login_client(&state);
 
@@ -989,7 +989,7 @@ fn device_login_ignores_proxy_and_rejects_bad_region() {
         super::init(oauth.base.clone());
         let _restore = RestoreHost;
         oauth.on(DEVICE_AUTH, vec![device_reply(), device_reply()]);
-        let store = mem_store().await;
+        let store = test_store().await;
         let state = app_state(&store);
 
         let Json(init) = login_init(
@@ -1048,7 +1048,7 @@ fn device_poll_terminal_outcomes() {
         let oauth = MockServer::start().await;
         super::init(oauth.base.clone());
         let _restore = RestoreHost;
-        let store = mem_store().await;
+        let store = test_store().await;
         let state = app_state(&store);
 
         // 五条登录流各轮询一次(第五条轮询两次),按发起顺序出队
@@ -1124,7 +1124,7 @@ fn account_info_handler_sections_revoked_and_models_writeback() {
         let upstream = MockServer::start().await;
         super::init(upstream.base.clone());
         let _restore = RestoreHost;
-        let store = mem_store().await;
+        let store = test_store().await;
         let state = app_state(&store);
         upstream.on(
             TOKEN,

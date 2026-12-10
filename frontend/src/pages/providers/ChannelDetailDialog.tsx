@@ -104,6 +104,8 @@ export function ChannelDetailDialog({ target, onClose, onDone, onClaim, claiming
   // OAuth 托管的订阅渠道:账号信息接口的前缀(grok / kimi)
   const isGrok = kind === 'grok-build'
   const isKimi = kind === 'kimi-code'
+  const isWorkBuddy = kind === 'workbuddy'
+  const isQoder = kind === 'qoder'
   const [mmInfo, setMmInfo] = useState<Record<string, unknown> | null>(null)
   const [mmBusy, setMmBusy] = useState(false)
   const [oauthInfo, setOauthInfo] = useState<Record<string, unknown> | null>(null)
@@ -384,6 +386,12 @@ export function ChannelDetailDialog({ target, onClose, onDone, onClaim, claiming
               onRefresh={() => void refreshOAuthAccount()}
             />
           )}
+          {(isWorkBuddy || isQoder) && (
+            <CnActivityPanel
+              kind={isWorkBuddy ? 'workbuddy' : 'qoder'}
+              id={target.id}
+            />
+          )}
 
           {/* 逐模型测试(zcode 另标注闲时 / 订阅) */}
           <section className="space-y-1.5">
@@ -428,6 +436,125 @@ export function ChannelDetailDialog({ target, onClose, onDone, onClaim, claiming
         </div>
       </DialogContent>
     </Dialog>
+  )
+}
+
+// 活动接口都是 200 + 结果体:成败写在 ok / failed / *_error 里,提示语照实说。
+const str = (v: unknown): string => (typeof v === 'string' ? v : '')
+const obj = (v: unknown): Record<string, unknown> =>
+  v !== null && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : {}
+const arr = (v: unknown): unknown[] => (Array.isArray(v) ? v : [])
+
+function accountNote(d: Record<string, unknown>): string {
+  if (d.personal === false) return '企业号或静态 Key,没有个人账号信息'
+  const missed = Object.keys(d).filter((k) => k.endsWith('_error')).map((k) => k.slice(0, -'_error'.length))
+  if (missed.length === 0) return '已获取账号信息'
+  const got = Object.keys(d).filter((k) => !k.endsWith('_error') && k !== 'uid' && k !== 'personal').length
+  return got === 0 ? `账号信息没取到(${missed.join(' / ')})` : `已获取账号信息,${missed.join(' / ')} 没取到`
+}
+
+function benefitsNote(d: Record<string, unknown>): string {
+  if (str(d.skipped)) return `已跳过:${d.skipped}`
+  const steps = arr(d.steps).map(obj)
+  if (steps.length === 0) return '上游没有返回任何步骤结果'
+  const failed = steps.flatMap((s) => {
+    if (s.ok === false) return [str(s.step) || '未知步骤']
+    const missed = arr(s.redeemed).map(obj).filter((r) => r.ok === false).length
+    return missed > 0 ? [`${missed} 次连登兑换`] : []
+  })
+  return failed.length === 0
+    ? `签到 / 连登 / 旅行已跑完(${steps.length} 步)`
+    : `签到 / 连登 / 旅行跑完,失败:${failed.join(', ')}`
+}
+
+function tasksNote(d: Record<string, unknown>): string {
+  const report = obj(d.report)
+  const tasks = obj(d.tasks)
+  const parts = [report.ok === true ? '活跃已上报' : `活跃上报失败:${str(report.detail) || '原因未知'}`]
+  if (tasks.skipped === true) parts.push('成长任务已跳过')
+  else if (tasks.ok === false) {
+    const failed = arr(tasks.failed).length
+    parts.push(failed > 0 ? `成长任务 ${failed} 项领取失败` : `成长任务处理失败:${str(tasks.detail) || '原因未知'}`)
+  } else {
+    const claimed = arr(tasks.claimed).length
+    parts.push(claimed > 0 ? `已领取 ${claimed} 个达标任务` : '没有达标可领的任务')
+  }
+  return parts.join(';')
+}
+
+function claimPart(d: Record<string, unknown>): string {
+  if (str(d.error)) return `领取失败:${d.error}`
+  const failed = arr(d.failed).map(obj)
+  if (failed.length > 0) {
+    const reasons = failed
+      .map((f) => str(f.failure) || str(f.error) || (typeof f.status === 'number' ? `HTTP ${f.status}` : ''))
+      .filter(Boolean)
+    return `${failed.length} 项领取失败:${reasons.join(', ') || '原因未知'}`
+  }
+  if (str(d.skipped)) return `已跳过:${d.skipped}`
+  if (d.blocked === true) return '同一身份已领过,6 小时内不再领'
+  return arr(d.claimed).length > 0 ? `已领取 ${arr(d.claimed).length} 项` : '当前没有可领的'
+}
+
+function proPart(pro: unknown): string {
+  const p = obj(pro)
+  if (Object.keys(p).length === 0) return ''
+  if (p.ok === false) {
+    return `Pro 包领取失败:${str(p.error) || (typeof p.status === 'number' ? `HTTP ${p.status}` : '') || '原因未知'}`
+  }
+  return str(p.detail) || '已领取 Pro 包'
+}
+
+function CnActivityPanel({ kind, id }: { kind: 'workbuddy' | 'qoder'; id: string }) {
+  const [info, setInfo] = useState<Record<string, unknown> | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [note, setNote] = useState('')
+  const run = async (path: string, summarize: (d: Record<string, unknown>) => string, body?: unknown) => {
+    setBusy(true)
+    try {
+      const r = await api<Record<string, unknown>>('POST', path, body, 60000)
+      if (r.ok) {
+        setInfo(r.data)
+        setNote(summarize(r.data))
+      } else setNote(errMsg(r))
+    } finally { setBusy(false) }
+  }
+  const claim = (mode: 'daily' | 'all' | 'pro') => {
+    const summarize = (d: Record<string, unknown>) => {
+      const pro = proPart(d.pro)
+      if (mode === 'daily') return claimPart(d)
+      if (mode === 'pro') return pro || claimPart(d)
+      return [claimPart(d), pro].filter(Boolean).join(';')
+    }
+    void run(`/api/providers/${id}/qoder/claim`, summarize, { mode })
+  }
+  return (
+    <section className="space-y-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h4 className="font-medium">账号与活动</h4>
+        <div className="flex flex-wrap gap-2">
+          <Button size="sm" variant="outline" disabled={busy} onClick={() => void run(`/api/providers/${id}/${kind}/account-info`, accountNote)}>
+            账号信息
+          </Button>
+          {kind === 'workbuddy' ? (
+            <>
+              <Button size="sm" variant="outline" disabled={busy} onClick={() => void run(`/api/providers/${id}/workbuddy/benefits`, benefitsNote)}>签到与旅行</Button>
+              <Button size="sm" variant="outline" disabled={busy} onClick={() => void run(`/api/providers/${id}/workbuddy/tasks`, tasksNote)}>成长任务</Button>
+            </>
+          ) : (
+            <>
+              <Button size="sm" variant="outline" disabled={busy} onClick={() => claim('daily')}>每日积分</Button>
+              <Button size="sm" variant="outline" disabled={busy} onClick={() => claim('all')}>全部可领</Button>
+              <Button size="sm" variant="outline" disabled={busy} onClick={() => claim('pro')}>Pro 包</Button>
+            </>
+          )}
+        </div>
+      </div>
+      {note && <p className="text-xs text-muted-foreground">{note}</p>}
+      {info && (
+        <pre className="max-h-48 overflow-auto rounded-md border bg-muted/40 p-2 text-[11px]">{JSON.stringify(info, null, 2)}</pre>
+      )}
+    </section>
   )
 }
 

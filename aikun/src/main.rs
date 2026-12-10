@@ -33,7 +33,7 @@ use crate::zcode::{ZcodeClaimImpl, ZcodeOAuthImpl};
 /// Shared application state — all handlers receive this via `State<AppState>`.
 #[derive(Clone)]
 pub struct AppState {
-    /// SurrealDB 存储门面(阶段 S 默认切换:三域能力 + 渠道 key 解密器)。
+    /// 存储门面(三域能力 + 渠道 key 解密器)。
     pub store: Arc<AppStore>,
     pub config: Arc<AppConfig>,
     /// Cached reqwest clients keyed by "proxy_url|timeout_secs" — building a
@@ -52,15 +52,9 @@ pub struct AppState {
     pub cache: Arc<cache::GatewayCache>,
 }
 
-fn main() {
-    // 显式建运行时,替换 #[tokio::main] 的默认栈。远程查询不在本地引擎上
-    // 递归,栈保持 10MiB 以免 schema 初始化在边界情况下不够。
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .thread_stack_size(10 * 1024 * 1024)
-        .build()
-        .expect("failed to build tokio runtime");
-    runtime.block_on(async_main());
+#[tokio::main]
+async fn main() {
+    async_main().await;
 }
 
 async fn async_main() {
@@ -94,14 +88,14 @@ async fn async_main() {
         );
     }
 
-    // SurrealDB 装配:连接远程库(ws/http)→ schema 初始化
+    // PostgreSQL 装配:建连接池 → 版本化迁移
     // (幂等)→ 默认价格/admin 播种 → 计数器重建。任一步失败拒绝启动。
     let store = Arc::new(
         store::init(&config)
             .await
-            .expect("Failed to initialize SurrealDB"),
+            .expect("Failed to initialize PostgreSQL"),
     );
-    info!("Database initialized (SurrealDB)");
+    info!("Database initialized (PostgreSQL)");
 
     // 渠道熔断参数(9.5):选路层短周期冷却,进程内全局单例。
     channel::breaker::configure(
@@ -116,6 +110,16 @@ async fn async_main() {
     // MiniMax Code 同款:渠道行存 refresh token,access token 发送前换(官方客户端
     // 也是靠 refresh token 续期;只存 access token 的渠道过一阵就失效)。
     channel::minimax_code::init(config.minimax_oauth_origin.clone());
+    // WorkBuddy / Qoder 国内版同款：注入上游根的覆盖值（空 = 官方），登记应用。
+    channel::workbuddy::init(
+        config.workbuddy_api_base.clone(),
+        config.workbuddy_auth_base.clone(),
+    );
+    channel::qoder::init(
+        config.qoder_gateway.clone(),
+        config.qoder_openapi.clone(),
+        config.qoder_site.clone(),
+    );
     // 在线登录成功后的首拉(昵称 / 模型目录)默认打官方根;端到端测试经配置
     // 改指模拟服务,封住外网。
     channel::oauth::set_login_initial_fetch_base(config.login_initial_fetch_base.clone());
@@ -153,7 +157,7 @@ async fn async_main() {
     // 签名只有 body,拿不到对端地址,也表达不了自定义头(详见
     // crates/aikun-admin/src/auth.rs 文件头的装配契约)。
     let auth_service = aikun_admin::auth::AuthService::new(
-        std::sync::Arc::new(SurrealAuthStore {
+        std::sync::Arc::new(PgAuthStore {
             store: store.clone(),
             config: config.clone(),
         }),
@@ -174,7 +178,7 @@ async fn async_main() {
     // JWT → claims_to_user_auth 把二进制 Claims 映射为 user::UserAuth 塞回
     // extensions → user_auth_scope 转入 task-local 供 impl 读取。 ---
     let user_service = aikun_admin::user::UserService::new(
-        Arc::new(SurrealUserStore {
+        Arc::new(PgUserStore {
             store: store.clone(),
         }),
         state.limiters.redeem_attempts.clone(),
@@ -195,7 +199,7 @@ async fn async_main() {
     // require_admin;401/403 错误体已归一 problem+json(auth/mod.rs)。 ---
     let admin_service = aikun_admin::AdminService {
         providers: aikun_admin::admin_providers::AdminProvidersService::new(
-            Arc::new(SurrealProviderStore {
+            Arc::new(PgProviderStore {
                 store: store.clone(),
             }),
             Arc::new(GatewayProbes {
@@ -208,15 +212,13 @@ async fn async_main() {
             }),
             Arc::new(ZcodeClaimImpl),
         ),
-        users: aikun_admin::admin_users::AdminUsersService::new(Arc::new(SurrealAdminUsersStore {
+        users: aikun_admin::admin_users::AdminUsersService::new(Arc::new(PgAdminUsersStore {
             store: store.clone(),
         })),
-        billing: aikun_admin::admin_billing::AdminBillingService::new(Arc::new(
-            SurrealBillingStore {
-                store: store.clone(),
-            },
-        )),
-        stats: aikun_admin::admin_stats::AdminStatsService::new(Arc::new(SurrealStatsStore {
+        billing: aikun_admin::admin_billing::AdminBillingService::new(Arc::new(PgBillingStore {
+            store: store.clone(),
+        })),
+        stats: aikun_admin::admin_stats::AdminStatsService::new(Arc::new(PgStatsStore {
             store: store.clone(),
         })),
     };
@@ -225,6 +227,8 @@ async fn async_main() {
     crate::zcode::scheduler::spawn_auto_claim(store.clone(), admin_service.clone(), &config);
     // MiniMax 每日自动签到(时刻和抖动可在页面改)
     crate::channel::minimax_code::spawn_auto_checkin(store.clone(), (*config).clone());
+    crate::channel::workbuddy::spawn_scheduler(store.clone());
+    crate::channel::qoder::spawn_scheduler(store.clone());
     let admin_routes =
         aikun_openapi::openapi::server::router::admin_api_router(admin_service.clone())
             .layer(middleware::from_fn(require_admin))
@@ -271,6 +275,22 @@ async fn async_main() {
 
     // Kimi Code:在线登录 / 账号信息(手写路由,两层中间件与上面同款;全程直连)
     let kimi_routes = channel::kimi_code::routes()
+        .layer(middleware::from_fn(require_admin))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth_middleware,
+        ))
+        .with_state(state.clone());
+
+    let workbuddy_routes = channel::workbuddy::routes()
+        .layer(middleware::from_fn(require_admin))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth_middleware,
+        ))
+        .with_state(state.clone());
+
+    let qoder_routes = channel::qoder::routes()
         .layer(middleware::from_fn(require_admin))
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -370,6 +390,8 @@ async fn async_main() {
         .merge(minimax_routes)
         .merge(grok_routes)
         .merge(kimi_routes)
+        .merge(workbuddy_routes)
+        .merge(qoder_routes)
         .merge(user_routes.with_state(()))
         .merge(auth_routes.with_state(()))
         .fallback(move |req: axum::extract::Request| {
@@ -411,12 +433,8 @@ async fn async_main() {
     .await
     .expect("Server failed");
 
-    // HTTP 排空后关闭数据库连接。不调用则依赖 Drop,进程退出路径上
-    // 不可靠。再兜 15s,避免关连接拖死退出。
-    match tokio::time::timeout(std::time::Duration::from_secs(15), store.shutdown()).await {
-        Ok(()) => {}
-        Err(_) => tracing::error!("SurrealDB 关闭超时(15s)"),
-    }
+    // HTTP 排空后关闭连接池:在途事务跑完、连接归还即关;不依赖 Drop。
+    store.shutdown();
 }
 
 /// Resolve when a shutdown signal arrives: Ctrl-C (SIGINT) or SIGTERM (the
@@ -485,18 +503,18 @@ async fn claims_to_user_auth(
     next.run(req).await
 }
 
-// ---------- Auth tag 适配器(SurrealDB;阶段 S 默认切换) ----------
+// ---------- Auth tag 适配器(PostgreSQL) ----------
 
-/// aikun-admin 的登录端口由 Surreal 身份域实现;哈希/签发复用二进制
+/// aikun-admin 的登录端口由身份域实现;哈希/签发复用二进制
 /// crate::auth(aikun-store 的 password 模块)。时间出参统一 RFC3339
-/// (aikun-admin 的 sqlite_utc 助手兼容两种格式)。
-struct SurrealAuthStore {
+/// (aikun-admin 的 parse_db_time 助手)。
+struct PgAuthStore {
     store: Arc<AppStore>,
     config: Arc<AppConfig>,
 }
 
 #[async_trait::async_trait]
-impl aikun_admin::auth::AuthStore for SurrealAuthStore {
+impl aikun_admin::auth::AuthStore for PgAuthStore {
     /// 查询错误与"用户不存在"一律 Ok(None)(旧实现 `.ok()` 语义,统一
     /// 401 防枚举)。
     async fn find_login_user(
@@ -558,17 +576,17 @@ impl aikun_admin::auth::AuthStore for SurrealAuthStore {
     }
 }
 
-// ---------- User tag 适配器(SurrealUserStore;身份域 + 计费域) ----------
+// ---------- User tag 适配器(PgUserStore;身份域 + 计费域) ----------
 
 use aikun_admin::user as user_port;
-use aikun_store::surreal::billing_store as sbilling;
-use aikun_store::surreal::identity as sidentity;
+use aikun_store::postgres::billing_store as sbilling;
+use aikun_store::postgres::identity as sidentity;
 
-struct SurrealUserStore {
+struct PgUserStore {
     store: Arc<AppStore>,
 }
 
-/// Surreal api_key 行 → 端口记录(models 数组 → JSON 文本)。
+/// api_keys 行 → 端口记录(models 数组 → JSON 文本)。
 fn api_key_record(row: &sidentity::ApiKeyRow) -> user_port::ApiKeyRecord {
     user_port::ApiKeyRecord {
         id: row.id.clone(),
@@ -586,9 +604,9 @@ fn api_key_record(row: &sidentity::ApiKeyRow) -> user_port::ApiKeyRecord {
     }
 }
 
-/// 端口日志过滤 → Surreal 计费域过滤(success 0/1 → bool;since 原文
+/// 端口日志过滤 → 计费域过滤(success 0/1 → bool;since 原文
 /// 宽松解析为 datetime,不可解析忽略该条件)。
-fn surreal_log_filters(f: &user_port::LogFilters) -> sbilling::LogFilters {
+fn pg_log_filters(f: &user_port::LogFilters) -> sbilling::LogFilters {
     sbilling::LogFilters {
         user_id: f.user_id.clone(),
         api_key_id: f.api_key_id.clone(),
@@ -601,7 +619,7 @@ fn surreal_log_filters(f: &user_port::LogFilters) -> sbilling::LogFilters {
 }
 
 #[async_trait::async_trait]
-impl user_port::UserStore for SurrealUserStore {
+impl user_port::UserStore for PgUserStore {
     async fn find_user_with_balance(
         &self,
         user_id: &str,
@@ -654,7 +672,7 @@ impl user_port::UserStore for SurrealUserStore {
                 models,
             })
             .await
-            .map_err(|e| tracing::error!("SurrealUserStore::insert_api_key: {e}"))?;
+            .map_err(|e| tracing::error!("PgUserStore::insert_api_key: {e}"))?;
         let expires = row
             .expires_at
             .as_deref()
@@ -671,7 +689,7 @@ impl user_port::UserStore for SurrealUserStore {
             .identity
             .update_api_key(&created.id, None, patch)
             .await
-            .map_err(|e| tracing::error!("SurrealUserStore::insert_api_key(patch): {e}"))?
+            .map_err(|e| tracing::error!("PgUserStore::insert_api_key(patch): {e}"))?
             .unwrap_or(created);
         Ok(api_key_record(&row))
     }
@@ -719,7 +737,7 @@ impl user_port::UserStore for SurrealUserStore {
             .identity
             .update_api_key(key_id, owner, patch)
             .await
-            .map_err(|e| tracing::error!("SurrealUserStore::update_api_key: {e}"))?
+            .map_err(|e| tracing::error!("PgUserStore::update_api_key: {e}"))?
             .as_ref()
             .map(api_key_record))
     }
@@ -730,7 +748,7 @@ impl user_port::UserStore for SurrealUserStore {
             .identity
             .delete_api_key(key_id, owner)
             .await
-            .map_err(|e| tracing::error!("SurrealUserStore::delete_api_key: {e}"))?;
+            .map_err(|e| tracing::error!("PgUserStore::delete_api_key: {e}"))?;
         Ok(i64::from(deleted))
     }
 
@@ -743,9 +761,9 @@ impl user_port::UserStore for SurrealUserStore {
         let (total, rows) = self
             .store
             .billing
-            .query_logs(&surreal_log_filters(filters), limit, offset)
+            .query_logs(&pg_log_filters(filters), limit, offset)
             .await
-            .map_err(|e| tracing::error!("SurrealUserStore::query_logs: {e}"))?;
+            .map_err(|e| tracing::error!("PgUserStore::query_logs: {e}"))?;
         Ok((
             total,
             rows.into_iter()
@@ -779,7 +797,7 @@ impl user_port::UserStore for SurrealUserStore {
     ) -> Result<user_port::LogStatsRaw, ()> {
         self.store
             .billing
-            .log_stats(&surreal_log_filters(filters))
+            .log_stats(&pg_log_filters(filters))
             .await
             .map(|s| user_port::LogStatsRaw {
                 total_requests: s.total_requests,
@@ -789,7 +807,7 @@ impl user_port::UserStore for SurrealUserStore {
                 total_cost_micro: s.total_cost_micro,
             })
             .map_err(|e| {
-                tracing::error!("SurrealUserStore::query_log_stats: {e}");
+                tracing::error!("PgUserStore::query_log_stats: {e}");
             })
     }
 
@@ -849,19 +867,19 @@ impl user_port::UserStore for SurrealUserStore {
             }) => Ok(Some((amount_micro, balance_after_micro))),
             Ok(sbilling::RedeemOutcome::Invalid) => Ok(None),
             Err(e) => {
-                tracing::error!("SurrealUserStore::redeem: {e}");
+                tracing::error!("PgUserStore::redeem: {e}");
                 Err(())
             }
         }
     }
 }
 
-// ---------- Admin·Users 适配器(SurrealAdminUsersStore) ----------
+// ---------- Admin·Users 适配器(PgAdminUsersStore) ----------
 
 use aikun_admin::admin_users as users_port;
-use aikun_store::surreal::identity::UserRow;
+use aikun_store::postgres::identity::UserRow;
 
-struct SurrealAdminUsersStore {
+struct PgAdminUsersStore {
     store: Arc<AppStore>,
 }
 
@@ -879,7 +897,7 @@ fn admin_user_record(u: &UserRow) -> users_port::AdminUserRecord {
 }
 
 /// 是否为唯一活跃 admin(last_admin 409 守卫;旧 SQL 在同一把写锁内
-/// 判定,Surreal 侧读-判定两查,窗口内并发的降级/禁用可能同时通过——
+/// 判定,存储侧读-判定两查,窗口内并发的降级/禁用可能同时通过——
 /// 管理端 PATCH 已被服务级 patch_lock 串行化,残余竞态仅剩绕过本服务
 /// 的直写,语义可接受)。
 async fn last_active_admin(store: &AppStore, user_id: &str) -> bool {
@@ -893,7 +911,7 @@ async fn last_active_admin(store: &AppStore, user_id: &str) -> bool {
 }
 
 #[async_trait::async_trait]
-impl users_port::AdminUsersStore for SurrealAdminUsersStore {
+impl users_port::AdminUsersStore for PgAdminUsersStore {
     async fn list_users(
         &self,
         limit: i64,
@@ -943,7 +961,7 @@ impl users_port::AdminUsersStore for SurrealAdminUsersStore {
                 Ok(users_port::InsertOutcome::UsernameExists)
             }
             Err(e) => {
-                tracing::error!("SurrealAdminUsersStore::insert_user: {e}");
+                tracing::error!("PgAdminUsersStore::insert_user: {e}");
                 Err(users_port::UsersStoreError::Failed)
             }
         }
@@ -973,10 +991,7 @@ impl users_port::AdminUsersStore for SurrealAdminUsersStore {
                     users_port::BatchInsertItem::UsernameExists
                 }
                 Err(e) => {
-                    tracing::error!(
-                        "SurrealAdminUsersStore::insert_users_batch {}: {e}",
-                        p.username
-                    );
+                    tracing::error!("PgAdminUsersStore::insert_users_batch {}: {e}", p.username);
                     users_port::BatchInsertItem::Failed
                 }
             };
@@ -1011,7 +1026,7 @@ impl users_port::AdminUsersStore for SurrealAdminUsersStore {
             ))),
             Ok(None) => Ok(users_port::UpdateOutcome::NotFound),
             Err(e) => {
-                tracing::error!("SurrealAdminUsersStore::update_user: {e}");
+                tracing::error!("PgAdminUsersStore::update_user: {e}");
                 Err(users_port::UsersStoreError::Failed)
             }
         }
@@ -1033,7 +1048,7 @@ impl users_port::AdminUsersStore for SurrealAdminUsersStore {
             Ok(Some(_)) => Ok(users_port::DisableOutcome::Disabled),
             Ok(None) => Ok(users_port::DisableOutcome::NotFound),
             Err(e) => {
-                tracing::error!("SurrealAdminUsersStore::disable_user: {e}");
+                tracing::error!("PgAdminUsersStore::disable_user: {e}");
                 Err(users_port::UsersStoreError::Failed)
             }
         }
@@ -1052,11 +1067,11 @@ impl users_port::AdminUsersStore for SurrealAdminUsersStore {
     }
 }
 
-// ---------- Admin·Billing 适配器(SurrealBillingStore) ----------
+// ---------- Admin·Billing 适配器(PgBillingStore) ----------
 
 use aikun_admin::admin_billing as billing_port;
 
-struct SurrealBillingStore {
+struct PgBillingStore {
     store: Arc<AppStore>,
 }
 
@@ -1068,7 +1083,7 @@ fn price_err(e: aikun_store::StoreError) -> billing_port::BillingStoreError {
     if e.to_string().contains("unique_model_price_model") {
         billing_port::BillingStoreError::Constraint
     } else {
-        tracing::error!("SurrealBillingStore price op failed: {e}");
+        tracing::error!("PgBillingStore price op failed: {e}");
         billing_port::BillingStoreError::Failed(e.to_string())
     }
 }
@@ -1086,7 +1101,7 @@ fn price_record(r: &sbilling::PriceRecordRow) -> billing_port::PriceRecord {
 }
 
 #[async_trait::async_trait]
-impl billing_port::BillingStore for SurrealBillingStore {
+impl billing_port::BillingStore for PgBillingStore {
     async fn all_prices(
         &self,
     ) -> Result<Vec<billing_port::PriceRecord>, billing_port::BillingStoreError> {
@@ -1158,7 +1173,7 @@ impl billing_port::BillingStore for SurrealBillingStore {
             Ok(Some(_)) => {}
             Ok(None) => return Ok(None),
             Err(e) => {
-                tracing::error!("SurrealBillingStore::adjust_balance lookup: {e}");
+                tracing::error!("PgBillingStore::adjust_balance lookup: {e}");
                 return Err(billing_port::BillingStoreError::Failed(e.to_string()));
             }
         }
@@ -1168,7 +1183,7 @@ impl billing_port::BillingStore for SurrealBillingStore {
             .await
             .map(Some)
             .map_err(|e| {
-                tracing::error!("SurrealBillingStore::adjust_balance: {e}");
+                tracing::error!("PgBillingStore::adjust_balance: {e}");
                 billing_port::BillingStoreError::Failed(e.to_string())
             })
     }
@@ -1266,7 +1281,7 @@ impl billing_port::BillingStore for SurrealBillingStore {
                 if e.to_string().contains("unique_redemption_code_hash") {
                     billing_port::BillingStoreError::Constraint
                 } else {
-                    tracing::error!("SurrealBillingStore::insert_redemption_codes: {e}");
+                    tracing::error!("PgBillingStore::insert_redemption_codes: {e}");
                     billing_port::BillingStoreError::Failed(e.to_string())
                 }
             })
@@ -1319,13 +1334,13 @@ impl billing_port::BillingStore for SurrealBillingStore {
     }
 }
 
-// ---------- Admin·Providers 适配器(SurrealProviderStore + GatewayProbes;
+// ---------- Admin·Providers 适配器(PgProviderStore + GatewayProbes;
 // 渠道域经 aikun-store 的 ChannelStore) ----------
 
 use aikun_admin::admin_providers as providers_port;
-use aikun_store::surreal::channels_store as schannels;
+use aikun_store::postgres::channels_store as schannels;
 
-struct SurrealProviderStore {
+struct PgProviderStore {
     store: Arc<AppStore>,
 }
 
@@ -1404,6 +1419,12 @@ impl GatewayProbes {
             if kind == aikun_channels::adapters::minimax_code::KIND {
                 return Ok(crate::channel::minimax_code::fallback_models());
             }
+            if kind == aikun_channels::adapters::workbuddy::KIND {
+                return Ok(crate::channel::workbuddy::default_models());
+            }
+            if kind == aikun_channels::adapters::qoder::KIND {
+                return Ok(crate::channel::qoder::default_models());
+            }
             return Err(providers_port::FetchModelsError::NoModels);
         };
         let token = match self.with_access_token(&row).await {
@@ -1466,12 +1487,28 @@ impl GatewayProbes {
             .await
             .map_err(|m| providers_port::FetchModelsError::Connect { message: m });
         }
+        if kind == aikun_channels::adapters::workbuddy::KIND {
+            // 地址留空时按配置的 API 根。
+            return crate::channel::workbuddy::fetch_models(
+                &client,
+                &probe.base_url,
+                &token,
+                &crate::channel::workbuddy::note_uid(&row.note),
+            )
+            .await
+            .map_err(|m| providers_port::FetchModelsError::Connect { message: m });
+        }
+        if kind == aikun_channels::adapters::qoder::KIND {
+            return crate::channel::qoder::fetch_models(&client, &row, &token)
+                .await
+                .map_err(|m| providers_port::FetchModelsError::Connect { message: m });
+        }
         Err(providers_port::FetchModelsError::NoModels)
     }
 }
 
 #[async_trait::async_trait]
-impl providers_port::ProviderStore for SurrealProviderStore {
+impl providers_port::ProviderStore for PgProviderStore {
     fn new_provider_id(&self) -> String {
         // 新建记录用 ULID(时间可排序;迁移旧行沿用旧 uuid,设计文档 §三)。
         ulid::Ulid::new().to_string()
@@ -1501,41 +1538,41 @@ impl providers_port::ProviderStore for SurrealProviderStore {
             .channels
             .list_providers_by_priority(category, kinds, limit, offset)
             .await
-            .map_err(|e| tracing::error!("SurrealProviderStore::list_providers: {e}"))?;
+            .map_err(|e| tracing::error!("PgProviderStore::list_providers: {e}"))?;
         Ok((rows, total))
     }
 
     async fn upsert_proxy_task(
         &self,
-        row: aikun_store::surreal::channels_store::ProxyTaskRow,
+        row: aikun_store::postgres::channels_store::ProxyTaskRow,
     ) -> Result<(), ()> {
         self.store
             .channels
             .upsert_proxy_task(row)
             .await
-            .map_err(|e| tracing::error!("SurrealProviderStore::upsert_proxy_task: {e}"))
+            .map_err(|e| tracing::error!("PgProviderStore::upsert_proxy_task: {e}"))
     }
 
     async fn list_proxy_tasks(
         &self,
         task_type: Option<&str>,
-    ) -> Result<Vec<aikun_store::surreal::channels_store::ProxyTaskRow>, ()> {
+    ) -> Result<Vec<aikun_store::postgres::channels_store::ProxyTaskRow>, ()> {
         self.store
             .channels
             .list_proxy_tasks(task_type)
             .await
-            .map_err(|e| tracing::error!("SurrealProviderStore::list_proxy_tasks: {e}"))
+            .map_err(|e| tracing::error!("PgProviderStore::list_proxy_tasks: {e}"))
     }
 
     async fn create_proxy(
         &self,
-        row: aikun_store::surreal::channels_store::NewProxyRow,
-    ) -> Result<aikun_store::surreal::channels_store::ProxyRow, ()> {
+        row: aikun_store::postgres::channels_store::NewProxyRow,
+    ) -> Result<aikun_store::postgres::channels_store::ProxyRow, ()> {
         self.store
             .channels
             .create_proxy(row)
             .await
-            .map_err(|e| tracing::error!("SurrealProviderStore::create_proxy: {e}"))
+            .map_err(|e| tracing::error!("PgProviderStore::create_proxy: {e}"))
     }
 
     async fn delete_proxy(&self, id: &str) -> Result<bool, ()> {
@@ -1543,29 +1580,29 @@ impl providers_port::ProviderStore for SurrealProviderStore {
             .channels
             .delete_proxy(id)
             .await
-            .map_err(|e| tracing::error!("SurrealProviderStore::delete_proxy: {e}"))
+            .map_err(|e| tracing::error!("PgProviderStore::delete_proxy: {e}"))
     }
 
     async fn update_proxy(
         &self,
         id: &str,
-        patch: &aikun_store::surreal::channels_store::ProxyUpdate,
-    ) -> Result<Option<aikun_store::surreal::channels_store::ProxyRow>, ()> {
+        patch: &aikun_store::postgres::channels_store::ProxyUpdate,
+    ) -> Result<Option<aikun_store::postgres::channels_store::ProxyRow>, ()> {
         self.store
             .channels
             .update_proxy(id, patch)
             .await
-            .map_err(|e| tracing::error!("SurrealProviderStore::update_proxy: {e}"))
+            .map_err(|e| tracing::error!("PgProviderStore::update_proxy: {e}"))
     }
 
     async fn list_proxies(
         &self,
-    ) -> Result<Vec<aikun_store::surreal::channels_store::ProxyRow>, ()> {
+    ) -> Result<Vec<aikun_store::postgres::channels_store::ProxyRow>, ()> {
         self.store
             .channels
             .list_proxies()
             .await
-            .map_err(|e| tracing::error!("SurrealProviderStore::list_proxies: {e}"))
+            .map_err(|e| tracing::error!("PgProviderStore::list_proxies: {e}"))
     }
 
     async fn find_provider(&self, id: &str) -> Result<Option<aikun_channels::Provider>, ()> {
@@ -1573,7 +1610,7 @@ impl providers_port::ProviderStore for SurrealProviderStore {
             .channels
             .get_provider(id)
             .await
-            .map_err(|e| tracing::error!("SurrealProviderStore::find_provider: {e}"))
+            .map_err(|e| tracing::error!("PgProviderStore::find_provider: {e}"))
     }
 
     async fn read_provider_config(
@@ -1585,7 +1622,7 @@ impl providers_port::ProviderStore for SurrealProviderStore {
             .channels
             .read_provider_stored(id)
             .await
-            .map_err(|e| tracing::error!("SurrealProviderStore::read_provider_config: {e}"))?
+            .map_err(|e| tracing::error!("PgProviderStore::read_provider_config: {e}"))?
             .map(|c| providers_port::ProviderConfig {
                 name: c.name,
                 provider_type: c.provider_type,
@@ -1643,7 +1680,7 @@ impl providers_port::ProviderStore for SurrealProviderStore {
             )
             .await
             .map(|_| ())
-            .map_err(|e| tracing::error!("SurrealProviderStore::insert_provider: {e}"))
+            .map_err(|e| tracing::error!("PgProviderStore::insert_provider: {e}"))
     }
 
     async fn find_key_owner(&self, key_hash: &str, exclude_id: &str) -> Result<Option<String>, ()> {
@@ -1651,7 +1688,7 @@ impl providers_port::ProviderStore for SurrealProviderStore {
             .channels
             .find_key_owner(key_hash, exclude_id)
             .await
-            .map_err(|e| tracing::error!("SurrealProviderStore::find_key_owner: {e}"))
+            .map_err(|e| tracing::error!("PgProviderStore::find_key_owner: {e}"))
     }
 
     async fn update_provider(
@@ -1685,7 +1722,7 @@ impl providers_port::ProviderStore for SurrealProviderStore {
             Ok(Some(_)) => Ok(1),
             Ok(None) => Ok(0),
             Err(e) => {
-                tracing::error!("SurrealProviderStore::update_provider: {e}");
+                tracing::error!("PgProviderStore::update_provider: {e}");
                 Err(())
             }
         }
@@ -1697,7 +1734,7 @@ impl providers_port::ProviderStore for SurrealProviderStore {
             .channels
             .delete_provider(id)
             .await
-            .map_err(|e| tracing::error!("SurrealProviderStore::delete_provider: {e}"))?;
+            .map_err(|e| tracing::error!("PgProviderStore::delete_provider: {e}"))?;
         Ok(u64::from(deleted))
     }
 
@@ -1708,7 +1745,7 @@ impl providers_port::ProviderStore for SurrealProviderStore {
             .channels
             .record_health_ping(id, status)
             .await
-            .map_err(|e| tracing::error!("SurrealProviderStore::update_health: {e}"))
+            .map_err(|e| tracing::error!("PgProviderStore::update_health: {e}"))
     }
 
     async fn record_model_health(
@@ -1743,7 +1780,7 @@ impl providers_port::ProviderStore for SurrealProviderStore {
             .channels
             .list_model_health_scoped(provider_id, limit, offset)
             .await
-            .map_err(|e| tracing::error!("SurrealProviderStore::list_model_health: {e}"))?;
+            .map_err(|e| tracing::error!("PgProviderStore::list_model_health: {e}"))?;
         Ok((
             rows.into_iter()
                 .map(|r| providers_port::ModelHealthRow {
@@ -1766,7 +1803,7 @@ impl providers_port::ProviderStore for SurrealProviderStore {
             .channels
             .read_provider_stored(id)
             .await
-            .map_err(|e| tracing::error!("SurrealProviderStore::find_provider_credentials: {e}"))?
+            .map_err(|e| tracing::error!("PgProviderStore::find_provider_credentials: {e}"))?
             .map(|c| {
                 (
                     crate::crypto::decrypt_or_plain(&self.store.cipher, &c.api_key_stored),
@@ -1778,13 +1815,13 @@ impl providers_port::ProviderStore for SurrealProviderStore {
     async fn upsert_zcode_oauth(&self, provider_id: &str, token_enc: &str) -> Result<(), ()> {
         self.store
             .channels
-            .upsert_zcode_oauth(aikun_store::surreal::channels_store::ZcodeOauthRow {
+            .upsert_zcode_oauth(aikun_store::postgres::channels_store::ZcodeOauthRow {
                 provider_id: provider_id.to_string(),
                 business_token: token_enc.to_string(),
                 refreshed_at: String::new(),
             })
             .await
-            .map_err(|e| tracing::error!("SurrealProviderStore::upsert_zcode_oauth: {e}"))
+            .map_err(|e| tracing::error!("PgProviderStore::upsert_zcode_oauth: {e}"))
     }
 
     async fn find_zcode_oauth(&self, provider_id: &str) -> Result<Option<String>, ()> {
@@ -1793,7 +1830,7 @@ impl providers_port::ProviderStore for SurrealProviderStore {
             .channels
             .find_zcode_oauth(provider_id)
             .await
-            .map_err(|e| tracing::error!("SurrealProviderStore::find_zcode_oauth: {e}"))?
+            .map_err(|e| tracing::error!("PgProviderStore::find_zcode_oauth: {e}"))?
             .map(|r| r.business_token))
     }
 
@@ -1802,19 +1839,19 @@ impl providers_port::ProviderStore for SurrealProviderStore {
             .channels
             .find_provider_id_by_key_hash(key_hash)
             .await
-            .map_err(|e| tracing::error!("SurrealProviderStore::find_provider_id_by_key_hash: {e}"))
+            .map_err(|e| tracing::error!("PgProviderStore::find_provider_id_by_key_hash: {e}"))
     }
 
     async fn upsert_zcode_account(&self, provider_id: &str, info_json: &str) -> Result<(), ()> {
         self.store
             .channels
-            .upsert_zcode_account(aikun_store::surreal::channels_store::ZcodeAccountRow {
+            .upsert_zcode_account(aikun_store::postgres::channels_store::ZcodeAccountRow {
                 provider_id: provider_id.to_string(),
                 info: info_json.to_string(),
                 fetched_at: String::new(),
             })
             .await
-            .map_err(|e| tracing::error!("SurrealProviderStore::upsert_zcode_account: {e}"))
+            .map_err(|e| tracing::error!("PgProviderStore::upsert_zcode_account: {e}"))
     }
 
     async fn find_zcode_account(&self, provider_id: &str) -> Result<Option<(String, String)>, ()> {
@@ -1823,7 +1860,7 @@ impl providers_port::ProviderStore for SurrealProviderStore {
             .channels
             .find_zcode_account(provider_id)
             .await
-            .map_err(|e| tracing::error!("SurrealProviderStore::find_zcode_account: {e}"))?
+            .map_err(|e| tracing::error!("PgProviderStore::find_zcode_account: {e}"))?
             .map(|r| (r.info, r.fetched_at)))
     }
 }
@@ -2342,23 +2379,23 @@ impl providers_port::ProviderProbes for GatewayProbes {
     }
 }
 
-// ---------- Admin·Stats 适配器(SurrealStatsStore) ----------
+// ---------- Admin·Stats 适配器(PgStatsStore) ----------
 
 use aikun_admin::admin_stats as stats_port;
 
-struct SurrealStatsStore {
+struct PgStatsStore {
     store: Arc<AppStore>,
 }
 
 #[async_trait::async_trait]
-impl stats_port::StatsStore for SurrealStatsStore {
+impl stats_port::StatsStore for PgStatsStore {
     async fn usage_snapshot(&self) -> Result<stats_port::UsageSnapshot, ()> {
         let s = self
             .store
             .billing
             .usage_snapshot()
             .await
-            .map_err(|e| tracing::error!("SurrealStatsStore::usage_snapshot: {e}"))?;
+            .map_err(|e| tracing::error!("PgStatsStore::usage_snapshot: {e}"))?;
         Ok(stats_port::UsageSnapshot {
             today: s.today,
             week: s.week,
@@ -2384,7 +2421,7 @@ impl stats_port::StatsStore for SurrealStatsStore {
             .billing
             .system_stats()
             .await
-            .map_err(|e| tracing::error!("SurrealStatsStore::global_counts: {e}"))?;
+            .map_err(|e| tracing::error!("PgStatsStore::global_counts: {e}"))?;
         let requests_today = self.store.billing.requests_today().await.unwrap_or(0);
         Ok(stats_port::GlobalCounts {
             api_keys: stats.api_keys,
@@ -2492,7 +2529,7 @@ async fn minimax_account_info(
             .filter_map(|v| v.as_str().map(|s| s.to_string()))
             .collect();
         if !names.is_empty() {
-            let patch = aikun_store::surreal::channels_store::ProviderPatch {
+            let patch = aikun_store::postgres::channels_store::ProviderPatch {
                 name: None,
                 provider_type: None,
                 channel_kind: None,
@@ -2634,7 +2671,7 @@ async fn minimax_login_poll(
     } else {
         "国际 MiniMax Code 在线登录"
     };
-    let row = aikun_store::surreal::channels_store::NewProvider {
+    let row = aikun_store::postgres::channels_store::NewProvider {
         id: None,
         name,
         provider_type: "anthropic".into(),
@@ -2750,7 +2787,7 @@ async fn fetch_balance(
 mod kimi_fetch_models_tests {
     use super::*;
     use crate::channel::test_support::{
-        MockServer, Reply, kimi_row, lock_kimi_host, mem_store, run_big_stack, seed_row,
+        MockServer, Reply, kimi_row, lock_kimi_host, run_big_stack, seed_row, test_store,
     };
     use serde_json::json;
 
@@ -2801,7 +2838,7 @@ mod kimi_fetch_models_tests {
                     json!({"data": [{"id": "k3"}, {"id": "k3.1-pro"}]}),
                 )],
             );
-            let store = mem_store().await;
+            let store = test_store().await;
             let clients = Arc::new(Mutex::new(HashMap::new()));
             let probes = GatewayProbes {
                 store: store.clone(),

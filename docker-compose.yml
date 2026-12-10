@@ -1,6 +1,7 @@
 # Aikun — 轻量 AI 网关
 # 用法:
-#   1. 复制 env.example 为 .env,设置 AIKUN_JWT_SECRET(必须)
+#   1. 复制 env.example 为 .env,设置 AIKUN_JWT_SECRET(必须)和
+#      AIKUN_DATABASE_URL(指向你的 PostgreSQL,必须)
 #   2. docker compose up -d
 #   3. 首次启动日志会打印随机生成的 admin 密码:docker logs aikun
 services:
@@ -24,7 +25,7 @@ services:
       # 容器内网络/存储拓扑固定,不能沿用 .env 里的本地开发值
       # (environment 优先级高于 env_file,这里强制覆盖):
       # 必须监听 0.0.0.0 才能接受宿主机端口转发。
-      # 数据库地址用 .env 里的 AIKUN_DATABASE_URL(远程 SurrealDB),这里不覆盖。
+      # 数据库地址用 .env 里的 AIKUN_DATABASE_URL(PostgreSQL),这里不覆盖。
       AIKUN_HOST: 0.0.0.0:3000
       # 其余配置项见 env.example(全部 AIKUN_ 前缀),写进 .env 即生效,
       # 也可在这里直接取消注释覆盖:

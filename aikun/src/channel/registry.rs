@@ -280,8 +280,7 @@ impl ChannelRegistry {
     /// (可能为空——等价于旧实现"DB 读失败 ⇒ 选路 None ⇒ 503")并留痕,
     /// 不缓存失败的令牌(下一请求重试)。
     ///
-    /// 阶段 S:令牌点查与全量拉取都是 Surreal 查询(async 化翻转,
-    /// docs/surreal-migration.md §六),不再需要 blocking 线程上下文。
+    /// 令牌点查与全量拉取都是 async 数据库查询,不需要 blocking 线程。
     pub async fn current(&self, store: &crate::store::AppStore) -> Arc<TopologySnapshot> {
         let epoch = aikun_admin::admin_providers::topology_epoch();
         let token = match store.channels.topology_token().await {

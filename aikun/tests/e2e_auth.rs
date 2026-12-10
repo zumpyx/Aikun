@@ -11,8 +11,8 @@
 //! * 前端壳与内嵌静态资产:CSP/no-cache 头、嵌套 js 路径(生成路由
 //!   `/static/{path}` 匹配不到,由装配 fallback 兜底)、白名单外 404 纯文本。
 //!
-//! 阶段 S 检查通道:夹具用户经管理面 API 创建(id 从创建响应取,
-//! docs/surreal-migration.md §七)。
+//! 检查通道:夹具用户经管理面 API 创建(id 从创建响应取,
+//! docs/postgres-migration.md)。
 
 mod common;
 

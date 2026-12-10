@@ -13,7 +13,7 @@
 //! * 生成器实际校验行为(422 request_validation_failed / 400
 //!   malformed_request,与 spec 示例的差异是已记录的生成器口径,锚实测)。
 //!
-//! 阶段 S 检查通道:seed/断言全走管理面 API(见 tests/common);计费断言
+//! 检查通道:seed/断言全走管理面 API(见 tests/common);计费断言
 //! 经 /api/logs(stats)与 /api/users 回读,微元口径换算成元后比对。
 //!
 //! `seed_openai_provider` / `chat_completions` 是 e2e.rs 同名助手的本地

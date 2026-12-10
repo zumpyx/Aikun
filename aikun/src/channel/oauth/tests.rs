@@ -1,4 +1,4 @@
-//! 凭证管理器单测:测试内起本地 axum 当 token 端点,库用 mem:// SurrealDB
+//! 凭证管理器单测:测试内起本地 axum 当 token 端点,库用独立 schema 的测试库
 //! (夹具见 `channel::test_support`)。
 
 use std::sync::{Arc, Mutex};
@@ -8,7 +8,7 @@ use serde_json::json;
 
 use super::*;
 use crate::channel::test_support::{
-    MockServer, Recorded, Reply, TokenServer, mem_store, row_key, run_big_stack, seed_provider,
+    MockServer, Recorded, Reply, TokenServer, row_key, run_big_stack, seed_provider, test_store,
 };
 
 /// 测试专用渠道类型:token 端点从渠道行的 openai_base_url 取(每个测试起
@@ -30,6 +30,7 @@ fn test_app(p: &Provider) -> OAuthApp {
         headers: vec![("x-test-surface", "ui".to_string())],
         force_direct: true,
         extra_form: Vec::new(),
+        grant: super::TokenGrant::Form,
     }
 }
 
@@ -70,7 +71,7 @@ fn cache_hit_sends_no_request() {
     run_big_stack(async {
         let server = TokenServer::start().await;
         server.script(vec![ok("access-1", 3600)]);
-        let store = mem_store().await;
+        let store = test_store().await;
         let p = seed(&store, &server, TEST_KIND, "refresh-0").await;
         let tm = manager();
         let clients = no_clients();
@@ -113,7 +114,7 @@ fn refreshes_only_when_threshold_reached() {
             ok("access-short", 300),
             ok("access-short-2", 300),
         ]);
-        let store = mem_store().await;
+        let store = test_store().await;
         let p = seed(&store, &server, TEST_KIND, "refresh-0").await;
         let tm = manager();
         let clients = no_clients();
@@ -172,7 +173,7 @@ fn concurrent_calls_exchange_once() {
             delay: Duration::from_millis(300),
             ..ok("access-1", 3600)
         }]);
-        let store = mem_store().await;
+        let store = test_store().await;
         let p = seed(&store, &server, TEST_KIND, "refresh-0").await;
         let tm = manager();
         let clients = Arc::new(no_clients());
@@ -203,7 +204,7 @@ fn rotated_refresh_token_is_persisted() {
             Reply::ok(json!({"access_token": "access-1", "refresh_token": "refresh-1", "expires_in": 3600})),
             Reply::ok(json!({"access_token": "access-2", "refresh_token": "refresh-2", "expires_in": 3600})),
         ]);
-        let store = mem_store().await;
+        let store = test_store().await;
         let p = seed(&store, &server, TEST_KIND, "refresh-0").await;
         let tm = manager();
         let clients = no_clients();
@@ -245,7 +246,7 @@ fn unrotated_response_keeps_row() {
             ok("access-1", 3600),
             Reply::ok(json!({"access_token": "access-2", "refresh_token": "refresh-0", "expires_in": 3600})),
         ]);
-        let store = mem_store().await;
+        let store = test_store().await;
         let p = seed(&store, &server, TEST_KIND, "refresh-0").await;
         let tm = manager();
         let clients = no_clients();
@@ -271,7 +272,7 @@ fn invalid_grant_is_permanent_and_clears_cache() {
             Reply::json(400, json!({"error": "invalid_grant", "error_description": "refresh token refresh-0 was rotated"})),
             Reply::json(401, json!({"error": "invalid_client"})),
         ]);
-        let store = mem_store().await;
+        let store = test_store().await;
         let p = seed(&store, &server, TEST_KIND, "refresh-0").await;
         let tm = manager();
         let clients = no_clients();
@@ -312,6 +313,7 @@ fn http_status_classification() {
             headers: vec![],
             force_direct: true,
             extra_form: Vec::new(),
+            grant: TokenGrant::Form,
         };
         let tm = TokenManager::new();
         let short = reqwest::Client::builder()
@@ -347,7 +349,10 @@ fn http_status_classification() {
                 token_url: format!("{}/oauth2/token", server.base),
                 ..base_app.clone()
             };
-            let err = tm.exchange(&app, "refresh-0", &short).await.unwrap_err();
+            let err = tm
+                .exchange(&app, "refresh-0", None, &short)
+                .await
+                .unwrap_err();
             assert_eq!(err.is_permanent(), permanent, "status={status} → {err:?}");
             if permanent {
                 assert!(err.message().contains(RELOGIN_HINT), "{err:?}");
@@ -358,7 +363,10 @@ fn http_status_classification() {
             token_url: "http://127.0.0.1:9/oauth2/token".to_string(),
             ..base_app.clone()
         };
-        let err = tm.exchange(&dead, "refresh-0", &short).await.unwrap_err();
+        let err = tm
+            .exchange(&dead, "refresh-0", None, &short)
+            .await
+            .unwrap_err();
         assert!(!err.is_permanent(), "{err:?}");
     });
 }
@@ -379,6 +387,7 @@ fn timeout_is_transient() {
             headers: vec![],
             force_direct: true,
             extra_form: Vec::new(),
+            grant: TokenGrant::Form,
         };
         let short = reqwest::Client::builder()
             .no_proxy()
@@ -386,7 +395,7 @@ fn timeout_is_transient() {
             .build()
             .unwrap();
         let err = TokenManager::new()
-            .exchange(&app, "refresh-0", &short)
+            .exchange(&app, "refresh-0", None, &short)
             .await
             .unwrap_err();
         assert!(!err.is_permanent(), "{err:?}");
@@ -404,7 +413,7 @@ fn force_refresh_ignores_cache() {
     run_big_stack(async {
         let server = TokenServer::start().await;
         server.script(vec![ok("access-1", 3600), ok("access-2", 3600)]);
-        let store = mem_store().await;
+        let store = test_store().await;
         let p = seed(&store, &server, TEST_KIND, "refresh-0").await;
         let tm = manager();
         let clients = no_clients();
@@ -435,7 +444,7 @@ fn external_credential_change_drops_cache() {
             Reply::ok(json!({"access_token": "access-1", "refresh_token": "refresh-1", "expires_in": 3600})),
             ok("access-manual", 3600),
         ]);
-        let store = mem_store().await;
+        let store = test_store().await;
         let p = seed(&store, &server, TEST_KIND, "refresh-0").await;
         let tm = manager();
         let clients = no_clients();
@@ -477,7 +486,7 @@ fn external_credential_change_drops_cache() {
 fn unmanaged_or_empty_credentials_are_permanent() {
     run_big_stack(async {
         let server = TokenServer::start().await;
-        let store = mem_store().await;
+        let store = test_store().await;
         let tm = manager();
         let clients = no_clients();
 
@@ -508,7 +517,7 @@ fn proxy_client_path_works_without_proxy() {
     run_big_stack(async {
         let server = TokenServer::start().await;
         server.script(vec![ok("access-1", 3600)]);
-        let store = mem_store().await;
+        let store = test_store().await;
         let p = seed(&store, &server, TEST_KIND_PROXY, "refresh-0").await;
         let tm = manager();
         let clients = no_clients();
@@ -542,7 +551,7 @@ fn stale_mid_chain_row_keeps_cache() {
             // 修复后不该有第 4 次换发;万一有,让它是 invalid_grant(暴露拿旧值去换)
             Reply::json(400, json!({"error": "invalid_grant"})),
         ]);
-        let store = mem_store().await;
+        let store = test_store().await;
         let p = seed(&store, &server, TEST_KIND, "refresh-0").await;
         let tm = manager();
         let clients = no_clients();
@@ -604,7 +613,7 @@ fn stale_mid_chain_row_refreshes_with_latest() {
             short("access-3", "refresh-3"),
             rotated("access-4", "refresh-4"),
         ]);
-        let store = mem_store().await;
+        let store = test_store().await;
         let p = seed(&store, &server, TEST_KIND, "refresh-0").await;
         let tm = manager();
         let clients = no_clients();
@@ -649,7 +658,7 @@ fn concurrent_force_refresh_exchanges_once() {
                 ..rotated("access-2", "refresh-2")
             },
         ]);
-        let store = mem_store().await;
+        let store = test_store().await;
         let p = seed(&store, &server, TEST_KIND, "refresh-0").await;
         let tm = manager();
         let clients = Arc::new(no_clients());
@@ -695,4 +704,218 @@ fn concurrent_force_refresh_exchanges_once() {
         );
         assert_eq!(server.hits().len(), 3);
     });
+}
+
+// ---------- 订阅渠道的非表单换发（WorkBuddy / Qoder） ----------
+
+fn workbuddy_app(base: &str) -> OAuthApp {
+    OAuthApp {
+        kind: "workbuddy",
+        token_url: format!("{base}/v2/plugin/auth/token/refresh"),
+        client_id: "workbuddy",
+        headers: vec![],
+        force_direct: true,
+        extra_form: Vec::new(),
+        grant: TokenGrant::WorkBuddy,
+    }
+}
+
+fn qoder_app(base: &str) -> OAuthApp {
+    OAuthApp {
+        kind: "qoder",
+        token_url: format!("{base}/api/v1/deviceToken/refresh"),
+        client_id: "qoder-test",
+        headers: vec![],
+        force_direct: true,
+        extra_form: Vec::new(),
+        grant: TokenGrant::Qoder,
+    }
+}
+
+fn direct() -> reqwest::Client {
+    reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .unwrap()
+}
+
+/// WorkBuddy 换发：refresh 放 `X-Refresh-Token`、体是 `{}`；进程里记得的 access token
+/// 作 Bearer 一起带，没有就声明 `X-No-Authorization`；camelCase 字段与包在 `data` 里
+/// 的形态都认。业务码 12153（会话作废）是 Permanent，HTTP 500 是 Transient。
+#[test]
+fn workbuddy_exchange_sends_refresh_header_and_parses_camel() {
+    run_big_stack(async {
+        let server = MockServer::start().await;
+        let path = "/v2/plugin/auth/token/refresh";
+        server.on(
+            path,
+            vec![
+                Reply::ok(json!({
+                    "accessToken": "access-1", "refreshToken": "refresh-1", "expiresIn": 7200
+                })),
+                Reply::ok(
+                    json!({"code": 0, "data": {"accessToken": "access-2", "expiresIn": 3600}}),
+                ),
+            ],
+        );
+        let app = workbuddy_app(&server.base);
+        let tm = TokenManager::new();
+
+        let first = tm
+            .exchange(&app, "refresh-0", None, &direct())
+            .await
+            .unwrap();
+        assert_eq!(
+            first,
+            Tokens {
+                access_token: "access-1".into(),
+                refresh_token: Some("refresh-1".into()),
+                expires_in: 7200,
+            }
+        );
+        let second = tm
+            .exchange(&app, "refresh-1", Some("access-1"), &direct())
+            .await
+            .unwrap();
+        assert_eq!(second.access_token, "access-2");
+        assert_eq!(
+            second.refresh_token, None,
+            "上游没给新 refresh token = 未轮换"
+        );
+
+        let hits = server.requests_to(path);
+        assert_eq!(hits.len(), 2);
+        for (i, hit) in hits.iter().enumerate() {
+            assert_eq!(hit.method, "POST");
+            assert_eq!(hit.body, b"{}".as_slice(), "体是空的 JSON 对象");
+            assert_eq!(
+                hit.header("x-refresh-token").as_deref(),
+                Some(if i == 0 { "refresh-0" } else { "refresh-1" })
+            );
+            assert_eq!(
+                hit.header("x-auth-refresh-source").as_deref(),
+                Some("plugin")
+            );
+        }
+        assert!(
+            hits[0].header("x-no-authorization").is_some(),
+            "首次换发没有 access token 可带"
+        );
+        assert!(hits[0].header("authorization").is_none());
+        assert_eq!(
+            hits[1].header("authorization").as_deref(),
+            Some("Bearer access-1"),
+            "刷新时带上旧 access token"
+        );
+
+        server.on(
+            path,
+            vec![
+                Reply::json(200, json!({"code": 12153, "msg": "session expired"})),
+                Reply::json(500, json!({})),
+            ],
+        );
+        let dead = tm
+            .exchange(&app, "refresh-1", None, &direct())
+            .await
+            .unwrap_err();
+        assert!(dead.is_permanent(), "业务码 12153 = 会话作废:{dead:?}");
+        let flaky = tm
+            .exchange(&app, "refresh-1", None, &direct())
+            .await
+            .unwrap_err();
+        assert!(!flaky.is_permanent(), "{flaky:?}");
+    });
+}
+
+/// Qoder 换发按 refresh 前缀选端点；`expires_in` 是毫秒，没给时按 30 天算。
+#[test]
+fn qoder_exchange_routes_by_refresh_prefix() {
+    run_big_stack(async {
+        let server = MockServer::start().await;
+        server.on(
+            "/api/v1/deviceToken/refresh",
+            vec![Reply::ok(json!({
+                "deviceToken": "access-d", "refresh_token": "drt-2", "expires_in": 3_600_000
+            }))],
+        );
+        server.on(
+            "/api/v1/jobToken/refresh",
+            vec![Reply::ok(
+                json!({"token": "access-j", "expires_in": 7_200_000}),
+            )],
+        );
+        server.on(
+            "/api/v1/jobToken/exchange",
+            vec![Reply::ok(json!({"accessToken": "access-p"}))],
+        );
+        let app = qoder_app(&server.base);
+        let tm = TokenManager::new();
+
+        let device = tm.exchange(&app, "drt-1", None, &direct()).await.unwrap();
+        assert_eq!(
+            device,
+            Tokens {
+                access_token: "access-d".into(),
+                refresh_token: Some("drt-2".into()),
+                expires_in: 3600,
+            }
+        );
+        let job = tm.exchange(&app, "jrt-1", None, &direct()).await.unwrap();
+        assert_eq!(
+            job,
+            Tokens {
+                access_token: "access-j".into(),
+                refresh_token: None,
+                expires_in: 7200,
+            }
+        );
+        let pat = tm
+            .exchange(&app, "pt-personal", None, &direct())
+            .await
+            .unwrap();
+        assert_eq!(
+            pat.expires_in,
+            30 * 24 * 3600,
+            "没给 expires_in：个人令牌按 30 天"
+        );
+
+        let all = server.requests();
+        assert_eq!(all.len(), 3, "各走各的端点:{all:?}");
+        assert!(all.iter().all(|r| r.method == "POST"));
+        assert_eq!(
+            server.requests_to("/api/v1/deviceToken/refresh")[0].json(),
+            json!({"refresh_token": "drt-1"})
+        );
+        assert_eq!(
+            server.requests_to("/api/v1/jobToken/refresh")[0].json(),
+            json!({"refresh_token": "jrt-1"})
+        );
+        assert_eq!(
+            server.requests_to("/api/v1/jobToken/exchange")[0].json(),
+            json!({"personal_token": "pt-personal"})
+        );
+    });
+}
+
+/// 「登录态作废」只认 `code` 字段：响应体别处出现同样的数字（时间戳、请求 id）不算。
+#[test]
+fn session_dead_reads_code_field_only() {
+    assert!(session_dead(&json!({"code": 12153})));
+    assert!(session_dead(&json!({"code": "12153"})));
+    assert!(session_dead(&json!({"data": {"code": 12153}})));
+    assert!(session_dead(&json!({"msg": "TOKEN_EXPIRE"})));
+    assert!(session_dead(&json!({"error": "invalid_grant"})));
+    assert!(session_dead(
+        &json!({"error_description": "Offline user session not found"})
+    ));
+    assert!(!session_dead(&json!({"code": 500, "msg": "try again"})));
+    assert!(!session_dead(&json!({
+        "code": 0,
+        "request_id": "req-12153-x",
+        "ts": 12153,
+        "data": {"server_time": "171212153000"}
+    })));
+    assert!(!session_dead(&Value::Null));
 }

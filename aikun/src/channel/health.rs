@@ -25,6 +25,28 @@ pub async fn check_provider_health(
 ) -> (String, f64) {
     // MiniMax Code:llm 网关没有 /models(实测 401),按它探测会把好渠道判成
     // 故障;改打账号网关的模型目录描述符(与账号信息拉模型是同一个请求)。
+    if channel_kind.trim() == aikun_channels::adapters::workbuddy::KIND {
+        return crate::channel::workbuddy::probe_health(
+            clients,
+            base_url,
+            api_key,
+            timeout_secs,
+            proxy_url,
+            connect_timeout_secs,
+        )
+        .await;
+    }
+    if channel_kind.trim() == aikun_channels::adapters::qoder::KIND {
+        return crate::channel::qoder::probe_health(
+            clients,
+            base_url,
+            api_key,
+            timeout_secs,
+            proxy_url,
+            connect_timeout_secs,
+        )
+        .await;
+    }
     if channel_kind.trim() == aikun_channels::adapters::minimax_code::KIND {
         return crate::channel::minimax_code::probe_health(
             clients,
@@ -120,9 +142,8 @@ pub async fn check_provider_health(
     }
 }
 
-/// 清理保留期外的请求日志(实现已收口进 Surreal 计费域
-/// `purge_expired_logs`:按 (user, 日) 聚合进 usage_daily 再删,对账依据
-/// 永久保留;分批/幂等同口径,docs/surreal-migration.md §五)。
+/// 清理保留期外的请求日志(实现见计费域 `purge_expired_logs`:按
+/// (user, 日) 聚合进 usage_daily 再删,对账依据永久保留;分批、幂等)。
 async fn purge_old_request_logs(store: &Arc<AppStore>, retention_days: u32) {
     match store.billing.purge_expired_logs(retention_days).await {
         Ok(n) if n > 0 => {
@@ -136,8 +157,8 @@ async fn purge_old_request_logs(store: &Arc<AppStore>, retention_days: u32) {
 }
 
 /// Run periodic health checks on all active providers.
-/// This runs in a background tokio task. 阶段 S:读写都是 async Surreal
-/// 查询(启用渠道快照密文出库,探测前解一次)。
+/// This runs in a background tokio task. 读写都是 async 数据库查询
+/// (启用渠道快照密文出库,探测前解一次)。
 pub async fn run_health_check_loop(
     store: Arc<AppStore>,
     config: Arc<AppConfig>,
@@ -290,8 +311,7 @@ async fn run_health_check_round(
 
 #[cfg(test)]
 mod tests {
-    // 阶段 S 切换:purge 的库内行为(聚合→删除、幂等、分批一致)已由
-    // aikun-store 的 surreal::billing_store 单测覆盖(mem:// 直连);
-    // 端到端由下一批恢复 e2e。健康探测的纯 HTTP 行为由 e2e_admin_providers
+    // purge 的库内行为(聚合→删除、幂等、分批一致)由 aikun-store 的
+    // billing_store 单测覆盖;端到端由 e2e 覆盖。健康探测的纯 HTTP 行为由 e2e_admin_providers
     // 的 mock 上游覆盖。
 }

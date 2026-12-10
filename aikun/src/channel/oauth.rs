@@ -39,7 +39,7 @@ use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use aikun_channels::Provider;
-use aikun_store::surreal::channels_store::ProviderPatch;
+use aikun_store::postgres::channels_store::ProviderPatch;
 use serde_json::Value;
 use tracing::{info, warn};
 
@@ -84,6 +84,19 @@ pub struct OAuthApp {
     /// 换发表单里 `grant_type` / `refresh_token` / `client_id` 之外还要带的
     /// 字段(MiniMax Code 的刷新与设备码授权一样要带 `scope` 与 `audience`)。
     pub extra_form: Vec<(&'static str, String)>,
+    /// 换发形态。默认是 OAuth 表单；WorkBuddy / Qoder 不是这套表单。
+    pub grant: TokenGrant,
+}
+
+/// 订阅渠道的换发协议。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TokenGrant {
+    /// `grant_type=refresh_token` 表单，响应 `access_token` / `refresh_token` / `expires_in`(秒)。
+    Form,
+    /// `POST /v2/plugin/auth/token/refresh`，body `{}`，refresh 放在 `X-Refresh-Token`。
+    WorkBuddy,
+    /// 按 refresh 前缀走 deviceToken / jobToken；`expires_in` 是毫秒。
+    Qoder,
 }
 
 /// 一次换发的结果。
@@ -200,6 +213,149 @@ fn oauth_error_code(body: &Value) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
+fn hex32() -> String {
+    let n = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{n:032x}")
+}
+
+fn text_of(body: &Value) -> String {
+    body.to_string()
+}
+
+/// 订阅渠道 token 端点「登录态已作废」的判定。业务码只认名为 `code` 的字段
+/// （不对整个响应体做数字子串匹配——token、时间戳里都可能撞上同样的数字）；
+/// 文案类标记在任意字符串字段里找。
+fn session_dead(body: &Value) -> bool {
+    fn walk(v: &Value, key: &str, dead: &mut bool) {
+        match v {
+            Value::Number(n) if key.eq_ignore_ascii_case("code") => {
+                *dead |= n.as_i64() == Some(12153);
+            }
+            Value::String(s) if key.eq_ignore_ascii_case("code") => {
+                *dead |= s.trim() == "12153";
+            }
+            Value::String(s) => {
+                let lower = s.to_ascii_lowercase();
+                *dead |= s.contains("TOKEN_EXPIRE")
+                    || s.contains("Offline user session not found")
+                    || lower.contains("invalid_grant")
+                    || s.contains("no accessToken");
+            }
+            Value::Object(map) => {
+                for (k, val) in map {
+                    walk(val, k, dead);
+                }
+            }
+            Value::Array(items) => {
+                for val in items {
+                    walk(val, key, dead);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut dead = false;
+    walk(body, "", &mut dead);
+    dead
+}
+
+async fn post_token(req: reqwest::RequestBuilder) -> Result<(u16, Value), CredentialError> {
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| CredentialError::Transient(format!("token 端点请求失败: {}", describe(e))))?;
+    let status = resp.status().as_u16();
+    let body = crate::channel::transport::read_json_limited(
+        resp,
+        crate::channel::transport::MAX_RESP_BODY,
+    )
+    .await
+    .unwrap_or(Value::Null);
+    Ok((status, body))
+}
+
+/// Qoder 的三个换发端点都挂在 openapi 根下；`OAuthApp::token_url` 记的是 deviceToken
+/// 刷新这一个，从这里截出根。
+fn openapi_root(token_url: &str) -> &str {
+    token_url
+        .rsplit_once("/api/v1/")
+        .map(|(root, _)| root)
+        .unwrap_or("")
+}
+
+/// `millis` 为真时 `expires_in` 按毫秒换算。字段兼容 camelCase 与 snake_case，
+/// 以及 `{code, data}` 信封。
+fn parse_camel_tokens(
+    status: u16,
+    body: &Value,
+    refresh_token: &str,
+    millis: bool,
+) -> Result<Tokens, CredentialError> {
+    let raw = text_of(body);
+    let redacted = crate::channel::transport::redact_secrets(&raw, &[refresh_token]);
+    let brief: String = redacted.chars().take(180).collect();
+    if status == 401 || status == 403 || session_dead(body) {
+        return Err(CredentialError::Permanent(format!(
+            "{RELOGIN_HINT}(token 端点 HTTP {status} {brief})"
+        )));
+    }
+    if !(200..300).contains(&status) {
+        return Err(CredentialError::Transient(format!(
+            "token 端点返回 HTTP {status} {brief}"
+        )));
+    }
+    let data = body.get("data").filter(|d| d.is_object()).unwrap_or(body);
+    if let Some(code) = body.get("code").and_then(|c| c.as_i64())
+        && code != 0
+    {
+        return Err(CredentialError::Transient(format!(
+            "token 端点业务码 {code} {brief}"
+        )));
+    }
+    // access token 的字段名各家不同：camelCase 与 snake_case 都认（Qoder 的
+    // deviceToken / jobToken 两个端点各自回各自的字段名）。
+    let access = [
+        "accessToken",
+        "access_token",
+        "token",
+        "deviceToken",
+        "device_token",
+        "jobToken",
+        "job_token",
+    ]
+    .iter()
+    .find_map(|field| data[*field].as_str())
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    .ok_or_else(|| {
+        CredentialError::Transient(format!("token 端点响应缺少 access token({brief})"))
+    })?;
+    let rotated = data["refreshToken"]
+        .as_str()
+        .or_else(|| data["refresh_token"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != refresh_token)
+        .map(str::to_string);
+    let raw_exp = data["expiresIn"]
+        .as_f64()
+        .or_else(|| data["expires_in"].as_f64())
+        .filter(|v| v.is_finite() && *v > 0.0);
+    let expires_in = match raw_exp {
+        Some(v) if millis => (v / 1000.0).max(60.0) as u64,
+        Some(v) => v as u64,
+        None if millis => 30 * 24 * 3600,
+        None => DEFAULT_EXPIRES_IN_SECS,
+    };
+    Ok(Tokens {
+        access_token: access.to_string(),
+        refresh_token: rotated,
+        expires_in,
+    })
+}
+
 /// 进程级的强制直连客户端(`force_direct` 应用打 OAuth 端点用;reqwest 默认
 /// 会继承环境变量 HTTP_PROXY / HTTPS_PROXY,`no_proxy` 才是真直连)。
 fn direct_client() -> &'static reqwest::Client {
@@ -267,6 +423,19 @@ impl TokenManager {
         Ok(out)
     }
 
+    /// 进程里这份渠道最近一次用过的 refresh token。对话签名要把同一份放进身份体，
+    /// 但发送时渠道行上的 `api_key` 已经换成 access token 了。
+    pub fn remembered_refresh(&self, provider_id: &str) -> Option<String> {
+        let cache = lock(&self.cache);
+        cache.iter().find_map(|(k, e)| {
+            (k.provider_id == provider_id).then(|| {
+                e.latest_refresh
+                    .clone()
+                    .unwrap_or_else(|| e.origin_row_token.clone())
+            })
+        })
+    }
+
     /// 有效 access token(缓存命中直接给,否则刷新;同渠道串行)。
     pub async fn access_token(
         self: &Arc<Self>,
@@ -293,7 +462,25 @@ impl TokenManager {
     }
 
     /// 不落库、不写缓存的一次性换发。
+    /// `access_hint` 是进程里还记得的 access token（WorkBuddy 刷新要和 refresh 一起带）。
     pub async fn exchange(
+        &self,
+        app: &OAuthApp,
+        refresh_token: &str,
+        access_hint: Option<&str>,
+        client: &reqwest::Client,
+    ) -> Result<Tokens, CredentialError> {
+        match app.grant {
+            TokenGrant::Form => self.exchange_form(app, refresh_token, client).await,
+            TokenGrant::WorkBuddy => {
+                self.exchange_workbuddy(app, refresh_token, access_hint, client)
+                    .await
+            }
+            TokenGrant::Qoder => self.exchange_qoder(app, refresh_token, client).await,
+        }
+    }
+
+    async fn exchange_form(
         &self,
         app: &OAuthApp,
         refresh_token: &str,
@@ -379,6 +566,75 @@ impl TokenManager {
             refresh_token: rotated,
             expires_in,
         })
+    }
+
+    /// WorkBuddy：`POST {token_url}` body `{}`，refresh 在 `X-Refresh-Token`。
+    /// 响应是 `{accessToken, refreshToken, expiresIn}`，有时包在 `data` 里。
+    async fn exchange_workbuddy(
+        &self,
+        app: &OAuthApp,
+        refresh_token: &str,
+        access_hint: Option<&str>,
+        client: &reqwest::Client,
+    ) -> Result<Tokens, CredentialError> {
+        let ua = aikun_channels::adapters::workbuddy::chat_ua();
+        let ver = aikun_channels::adapters::workbuddy::CLIENT_VERSION;
+        let mut req = client
+            .post(&app.token_url)
+            .header("Accept", "application/json, text/plain, */*")
+            .header("Content-Type", "application/json")
+            .header("X-Product", "SaaS")
+            .header("X-Auth-Refresh-Source", "plugin")
+            .header("X-Refresh-Token", refresh_token)
+            .header("X-Domain", "www.workbuddy.cn")
+            .header("X-Request-ID", hex32())
+            .header("User-Agent", ua)
+            .header("X-Client-Version", ver)
+            .header("X-Client-Platform", "windows")
+            .header("X-Client-Product", "WorkBuddy")
+            .body("{}");
+        if let Some(at) = access_hint.filter(|s| !s.is_empty()) {
+            req = req.header("Authorization", format!("Bearer {at}"));
+        } else {
+            req = req.header("X-No-Authorization", "true");
+        }
+        let (status, body) = post_token(req).await?;
+        parse_camel_tokens(status, &body, refresh_token, false)
+    }
+
+    /// Qoder：`drt-` 走 deviceToken，`jrt-` 走 jobToken，`pt-` 走 jobToken/exchange。
+    /// `expires_in` 按毫秒计。
+    async fn exchange_qoder(
+        &self,
+        app: &OAuthApp,
+        refresh_token: &str,
+        client: &reqwest::Client,
+    ) -> Result<Tokens, CredentialError> {
+        let base = openapi_root(&app.token_url);
+        let (url, payload) = if refresh_token.starts_with("pt-") {
+            (
+                format!("{base}/api/v1/jobToken/exchange"),
+                serde_json::json!({ "personal_token": refresh_token }),
+            )
+        } else if refresh_token.starts_with("jrt-") {
+            (
+                format!("{base}/api/v1/jobToken/refresh"),
+                serde_json::json!({ "refresh_token": refresh_token }),
+            )
+        } else {
+            (
+                format!("{base}/api/v1/deviceToken/refresh"),
+                serde_json::json!({ "refresh_token": refresh_token }),
+            )
+        };
+        let req = client
+            .post(url)
+            .header("Accept", "application/json")
+            .header("Content-Type", "application/json")
+            .header("User-Agent", "QoderWork/1.1.75")
+            .body(payload.to_string());
+        let (status, body) = post_token(req).await?;
+        parse_camel_tokens(status, &body, refresh_token, true)
     }
 
     /// 打 token 端点用的 HTTP 客户端:应用声明直连就用进程级的 no_proxy 客户端
@@ -514,6 +770,10 @@ impl TokenManager {
             return Ok(e.access_token.clone());
         }
         // 缓存被判定失效(外部换凭证)时连同它记的最新 refresh token 一起丢弃。
+        let cached_access = existing
+            .as_ref()
+            .filter(|_| entry_valid)
+            .map(|e| e.access_token.clone());
         let cached_latest = if entry_valid {
             existing.and_then(|e| e.latest_refresh)
         } else {
@@ -522,7 +782,10 @@ impl TokenManager {
         // 刷新用进程内已知的最新 refresh token:缓存里有就用缓存的,否则行内值。
         let used = cached_latest.clone().unwrap_or_else(|| row_token.clone());
 
-        let tokens = match self.exchange(app, &used, &client).await {
+        let tokens = match self
+            .exchange(app, &used, cached_access.as_deref(), &client)
+            .await
+        {
             Ok(t) => t,
             Err(e) => {
                 if e.is_permanent() {

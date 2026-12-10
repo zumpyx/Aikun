@@ -10,7 +10,7 @@
 //!   (与记账同事务累加);e2e 以「quota=24 时 3×8 token 放行、第 4 次
 //!   429」+「日志 total_tokens=24」锚定计数器口径与明细一致(计数器
 //!   的库内直查已随检查通道改造由 store 单测承担,
-//!   docs/surreal-migration.md §七)。
+//!   docs/postgres-migration.md)。
 
 mod common;
 

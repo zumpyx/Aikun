@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 // Aikun 网关吞吐基准:mock 上游(零业务延迟)+ 分级并发打 /v1/chat/completions
-// 非流式请求,测量网关自身引入的开销与 SurrealDB 记账链路的上限。
+// 非流式请求,测量网关自身引入的开销与 PostgreSQL 记账链路的上限。
 //
 // 用法: node scripts/bench.js [二进制路径]
 // 依赖: target/release/aikun 已构建(cargo build --release)。
 // 夹具注入走管理面 API(已知 admin 密码重置 → 登录 → 建用户/渠道/价格,
-// 与 e2e 检查通道同源,docs/surreal-migration.md §七),无 sqlite3 CLI 依赖。
+// 与 e2e 检查通道同源),不需要数据库客户端。
 // 注意: 数字只在同机同环境下可比;上游真实延迟是生产瓶颈(见 docs「性能与容量」)。
 const { spawn } = require('child_process');
 const fs = require('fs');
@@ -161,14 +161,13 @@ async function benchLevel(base, concurrency, total, apiKey) {
   const mock = await startMockUpstream();
 
   const db = process.env.AIKUN_TEST_DATABASE_URL;
-  if (!db || !/^(ws|wss|http|https):\/\//.test(db)) {
-    console.error('请设置 AIKUN_TEST_DATABASE_URL=ws://127.0.0.1:8000?user=root&pass=root');
-    console.error('压测会改用独立命名空间,不要把正在使用的生产库填在这里。');
+  if (!db || !/^postgres(ql)?:\/\//.test(db)) {
+    console.error('请设置 AIKUN_TEST_DATABASE_URL=postgres://用户:口令@主机:5432/测试库名');
+    console.error('压测会在测试库里新建一个独立 schema,不要把正在使用的业务库填在这里。');
     process.exit(1);
   }
-  const dbUrl = new URL(db);
-  dbUrl.searchParams.set('ns', `bench${process.pid}`);
-  dbUrl.searchParams.set('db', 'aikun');
+  // 独立 schema(网关启动时自建);跑完留在测试库里,结束时提示怎么删。
+  const schema = `t${process.pid}bench`;
 
   const child = spawn(AIKUN, [], {
     cwd: dir,
@@ -176,7 +175,8 @@ async function benchLevel(base, concurrency, total, apiKey) {
       ...process.env,
       AIKUN_HOST: `127.0.0.1:${appPort}`,
       AIKUN_JWT_SECRET: 'bench-secret-bench-secret-bench-secret',
-      AIKUN_SURREAL_URL: dbUrl.toString(),
+      AIKUN_DATABASE_URL: db,
+      AIKUN_DB_SCHEMA: schema,
       AIKUN_RESET_ADMIN_PASSWORD: ADMIN_PASSWORD,
       AIKUN_HEALTH_CHECK_INTERVAL: '3600',
     },
@@ -202,6 +202,7 @@ async function benchLevel(base, concurrency, total, apiKey) {
       const r = await benchLevel(appBase, c, c * REQUESTS_PER_CONCURRENCY, apiKey);
       console.log(`${r.concurrency} | ${r.requests} | ${r.qps} | ${r.p50} | ${r.p99}`);
     }
+    console.log(`\n压测数据留在 schema "${schema}" 里;不再需要时删除:DROP SCHEMA "${schema}" CASCADE;`);
   } finally {
     cleanup();
   }

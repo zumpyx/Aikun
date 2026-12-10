@@ -1,0 +1,1408 @@
+//! WorkBuddy 国内版：设备登录、账号信息、个人号活动。
+//!
+//! 对话本身走适配器（`/v2/chat/completions` + 客户端头）。这里负责登录、
+//! 把 refresh token 登记进凭证管理器，以及签到 / 连登 / 猫猫旅行 / 已完成任务领奖。
+//! 企业号和静态 Key（`ck_` / `pt_`）没有个人成长体系，活动直接跳过。
+
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use aikun_store::postgres::channels_store::NewProvider;
+use axum::extract::{Path, State};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::AppState;
+use crate::channel::oauth::{OAuthApp, TokenGrant, TokenManager};
+use crate::channel::problem;
+
+const KIND: &str = aikun_channels::adapters::workbuddy::KIND;
+const SETTING_KEY: &str = "workbuddy_activities";
+/// 登录流的有效期；过期的流在下一次 init / poll 时清掉。
+const FLOW_TTL: Duration = Duration::from_secs(600);
+
+// ---------- 上游根 ----------
+
+/// API 根的覆盖值（对话、活动、模型目录、token 刷新）：空 = 官方 `www.workbuddy.cn`。
+fn api_override_cell() -> &'static Mutex<String> {
+    static CELL: LazyLock<Mutex<String>> = LazyLock::new(|| Mutex::new(String::new()));
+    &CELL
+}
+
+/// 登录授权服务根的覆盖值：空 = 官方 `copilot.tencent.com`。
+fn auth_override_cell() -> &'static Mutex<String> {
+    static CELL: LazyLock<Mutex<String>> = LazyLock::new(|| Mutex::new(String::new()));
+    &CELL
+}
+
+/// 配置的 API 根。
+fn api_base() -> String {
+    let overridden = api_override_cell()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if overridden.is_empty() {
+        aikun_channels::adapters::workbuddy::CN_BASE.to_string()
+    } else {
+        overridden
+    }
+}
+
+fn auth_base() -> String {
+    let overridden = auth_override_cell()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if overridden.is_empty() {
+        aikun_channels::adapters::workbuddy::CN_AUTH.to_string()
+    } else {
+        overridden
+    }
+}
+
+/// 启动时调用（main.rs）：注入两个根的覆盖值（空 = 官方），把本应用登记进凭证
+/// 管理器。配置在启动时一次性注入（与 `kimi_code::init` 同一做法）；端到端测试
+/// 靠它把全部上游流量指向模拟服务。
+pub fn init(api_base: String, auth_base: String) {
+    for (cell, value) in [
+        (api_override_cell(), api_base),
+        (auth_override_cell(), auth_base),
+    ] {
+        *cell.lock().unwrap_or_else(|e| e.into_inner()) =
+            value.trim().trim_end_matches('/').to_string();
+    }
+    TokenManager::shared().register_app(KIND, oauth_app);
+}
+
+/// `{api_base}{path}`。
+fn url(path: &str) -> String {
+    format!("{}{path}", api_base())
+}
+
+/// 渠道行填了地址就用它，否则配置的 API 根。
+fn root(configured: &str) -> String {
+    let configured = configured.trim().trim_end_matches('/');
+    if configured.is_empty() {
+        api_base()
+    } else {
+        configured.to_string()
+    }
+}
+
+pub fn oauth_app(_provider: &aikun_channels::Provider) -> OAuthApp {
+    OAuthApp {
+        kind: KIND,
+        token_url: url("/v2/plugin/auth/token/refresh"),
+        client_id: "workbuddy",
+        headers: Vec::new(),
+        force_direct: false,
+        extra_form: Vec::new(),
+        grant: TokenGrant::WorkBuddy,
+    }
+}
+
+pub fn default_models() -> Vec<String> {
+    aikun_channels::adapters::workbuddy::DEFAULT_MODELS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
+}
+
+pub fn note_uid(note: &str) -> String {
+    aikun_channels::adapters::workbuddy::note_uid(note)
+        .unwrap_or("")
+        .to_string()
+}
+
+/// 备注里的企业标记（在线登录写入）。
+fn is_enterprise(note: &str) -> bool {
+    note.contains("enterprise=1")
+}
+
+/// 个人号才有成长体系：企业号和静态 Key（`ck_` / `pt_`）没有。
+fn is_personal(enterprise: bool, access: &str) -> bool {
+    !enterprise && !access.starts_with("ck_") && !access.starts_with("pt_")
+}
+
+// ---------- HTTP ----------
+
+async fn send(
+    client: &reqwest::Client,
+    method: &str,
+    url: &str,
+    token: &str,
+    uid: &str,
+    body: Option<&str>,
+    billing: bool,
+) -> Result<(u16, Value, String), String> {
+    let mut req = client.request(method.parse().unwrap_or(reqwest::Method::GET), url);
+    req = req
+        .header("Accept", "application/json, text/plain, */*")
+        .header("X-Product", "SaaS")
+        .header("X-Domain", "www.workbuddy.cn")
+        .header("X-Request-ID", Uuid::new_v4().simple().to_string())
+        .header("Authorization", format!("Bearer {token}"));
+    if !uid.is_empty() {
+        req = req.header("X-User-Id", uid);
+    }
+    if billing {
+        req = req
+            .header("Content-Type", "application/json")
+            .header("User-Agent", "axios/1.16.1")
+            .header("X-Client-Version", "5.11.3")
+            .header("X-Client-Platform", "windows")
+            .header("X-Client-Product", "WorkBuddy");
+    } else {
+        req = req
+            .header("User-Agent", aikun_channels::adapters::workbuddy::chat_ua())
+            .header("X-Client-Version", "5.11.3")
+            .header("X-Client-Platform", "windows")
+            .header("X-Client-Product", "WorkBuddy");
+    }
+    if let Some(b) = body {
+        req = req
+            .header("Content-Type", "application/json")
+            .body(b.to_string());
+    }
+    let resp = req.send().await.map_err(|e| e.to_string())?;
+    let status = resp.status().as_u16();
+    let text = resp.text().await.unwrap_or_default();
+    let value = serde_json::from_str(&text).unwrap_or(Value::Null);
+    Ok((status, value, text))
+}
+
+fn biz_msg(v: &Value, text: &str) -> String {
+    v.get("msg")
+        .and_then(|m| m.as_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| text.chars().take(160).collect())
+}
+
+fn ok_code(v: &Value) -> bool {
+    match v.get("code").and_then(|c| c.as_i64()) {
+        None => true,
+        Some(0) => true,
+        Some(_) => false,
+    }
+}
+
+/// 一次活动请求是否被上游接受：HTTP 2xx 且业务码为 0（或没带业务码）。
+fn accepted(r: &Result<(u16, Value, String), String>) -> bool {
+    matches!(r, Ok((status, v, _)) if (200..300).contains(status) && ok_code(v))
+}
+
+/// 上游对一次活动请求的一句话答复（业务消息；传输失败时是错误描述）。
+fn detail_of(r: &Result<(u16, Value, String), String>) -> String {
+    match r {
+        Ok((_, v, t)) => biz_msg(v, t),
+        Err(e) => e.clone(),
+    }
+}
+
+fn already_checkin(text: &str) -> bool {
+    text.contains("已签到") || text.to_ascii_lowercase().contains("already")
+}
+
+// ---------- 活动 ----------
+
+/// 账号概况：额度、签到活动状态、连登。
+pub async fn account_snapshot(
+    client: &reqwest::Client,
+    token: &str,
+    uid: &str,
+    enterprise: bool,
+) -> Value {
+    let mut out = json!({ "uid": uid, "personal": is_personal(enterprise, token) });
+    match send(
+        client,
+        "POST",
+        &url("/v2/billing/meter/get-user-resource"),
+        token,
+        uid,
+        Some("{}"),
+        true,
+    )
+    .await
+    {
+        Ok((_, v, _)) if ok_code(&v) => out["quota"] = v.get("data").cloned().unwrap_or(v),
+        Ok((_, v, t)) => out["quota_error"] = json!(biz_msg(&v, &t)),
+        Err(e) => out["quota_error"] = json!(e),
+    }
+    match send(
+        client,
+        "POST",
+        &url("/v2/billing/meter/checkin-activity-status"),
+        token,
+        uid,
+        Some("{}"),
+        true,
+    )
+    .await
+    {
+        Ok((_, v, _)) if ok_code(&v) => out["checkin"] = v.get("data").cloned().unwrap_or(v),
+        Ok((_, v, t)) => out["checkin_error"] = json!(biz_msg(&v, &t)),
+        Err(e) => out["checkin_error"] = json!(e),
+    }
+    match send(
+        client,
+        "GET",
+        &url("/activity/growth/streak"),
+        token,
+        uid,
+        None,
+        true,
+    )
+    .await
+    {
+        Ok((_, v, _)) if ok_code(&v) => out["streak"] = v.get("data").cloned().unwrap_or(v),
+        Ok((_, v, t)) => out["streak_error"] = json!(biz_msg(&v, &t)),
+        Err(e) => out["streak_error"] = json!(e),
+    }
+    out
+}
+
+/// 个人号一轮：签到、连登兑换、抽奖、礼包、猫猫旅行。企业号跳过。
+pub async fn run_benefits(
+    client: &reqwest::Client,
+    token: &str,
+    uid: &str,
+    enterprise: bool,
+) -> Value {
+    if !is_personal(enterprise, token) {
+        return json!({ "skipped": "企业号或静态 Key 没有个人活动" });
+    }
+    let mut steps = Vec::new();
+    steps.push(checkin(client, token, uid).await);
+    steps.push(streak_and_lottery(client, token, uid).await);
+    steps.push(gift(client, token, uid).await);
+    steps.push(travel(client, token, uid).await);
+    json!({ "steps": steps })
+}
+
+async fn checkin(client: &reqwest::Client, token: &str, uid: &str) -> Value {
+    match send(
+        client,
+        "POST",
+        &url("/v2/billing/meter/daily-checkin"),
+        token,
+        uid,
+        Some("{}"),
+        true,
+    )
+    .await
+    {
+        Ok((status, v, _text)) if status == 200 && (ok_code(&v) || v.get("credit").is_some()) => {
+            json!({ "step": "checkin", "ok": true, "detail": v })
+        }
+        Ok((_status, v, text))
+            if already_checkin(&text) || already_checkin(&biz_msg(&v, &text)) =>
+        {
+            json!({ "step": "checkin", "ok": true, "detail": "今天已经签过" })
+        }
+        Ok((_, v, text)) => json!({ "step": "checkin", "ok": false, "detail": biz_msg(&v, &text) }),
+        Err(e) => json!({ "step": "checkin", "ok": false, "detail": e }),
+    }
+}
+
+async fn streak_and_lottery(client: &reqwest::Client, token: &str, uid: &str) -> Value {
+    let Ok((status, v, text)) = send(
+        client,
+        "GET",
+        &url("/activity/growth/streak"),
+        token,
+        uid,
+        None,
+        true,
+    )
+    .await
+    else {
+        return json!({ "step": "streak", "ok": false, "detail": "连登状态读取失败" });
+    };
+    if !(200..300).contains(&status) || !ok_code(&v) {
+        return json!({ "step": "streak", "ok": false, "detail": biz_msg(&v, &text) });
+    }
+    let data = v.get("data").unwrap_or(&v);
+    let mut redeemed = Vec::new();
+    if let Some(tiers) = data
+        .pointer("/redemption_status/tiers")
+        .and_then(|t| t.as_array())
+    {
+        for tier in tiers {
+            let name = tier.get("tier").and_then(|t| t.as_str()).unwrap_or("");
+            let status = data
+                .pointer(&format!("/redemption_status/tier_{name}_status"))
+                .and_then(|s| s.as_str())
+                .unwrap_or("");
+            if name.is_empty() || status == "locked" || status == "claimed" {
+                continue;
+            }
+            let token_id = Uuid::new_v4().to_string();
+            let body = json!({ "tier": name, "client_token": token_id }).to_string();
+            let r = send(
+                client,
+                "POST",
+                &url("/activity/growth/redeem"),
+                token,
+                uid,
+                Some(&body),
+                true,
+            )
+            .await;
+            redeemed.push(json!({ "tier": name, "ok": accepted(&r), "detail": detail_of(&r) }));
+        }
+    }
+    let mut draws = 0;
+    if let Ok((status, sum, _)) = send(
+        client,
+        "GET",
+        &url("/activity/growth/lottery/summary"),
+        token,
+        uid,
+        None,
+        true,
+    )
+    .await
+        && (200..300).contains(&status)
+        && ok_code(&sum)
+    {
+        let chances = sum
+            .pointer("/data/chances")
+            .or_else(|| sum.get("chances"))
+            .and_then(|c| c.as_i64())
+            .unwrap_or(0);
+        for _ in 0..chances.min(5) {
+            let body = json!({ "client_token": Uuid::new_v4().to_string() }).to_string();
+            if accepted(
+                &send(
+                    client,
+                    "POST",
+                    &url("/activity/growth/lottery/draw"),
+                    token,
+                    uid,
+                    Some(&body),
+                    true,
+                )
+                .await,
+            ) {
+                draws += 1;
+            }
+        }
+    }
+    json!({ "step": "streak", "ok": true, "redeemed": redeemed, "draws": draws })
+}
+
+async fn gift(client: &reqwest::Client, token: &str, uid: &str) -> Value {
+    let Ok((status, v, text)) = send(
+        client,
+        "POST",
+        &url("/billing/meter/check-gift-claimed"),
+        token,
+        uid,
+        Some("{}"),
+        true,
+    )
+    .await
+    else {
+        return json!({ "step": "gift", "ok": false, "detail": "礼包状态失败" });
+    };
+    if !(200..300).contains(&status) || !ok_code(&v) {
+        return json!({ "step": "gift", "ok": false, "detail": biz_msg(&v, &text) });
+    }
+    let data = v.get("data").unwrap_or(&v);
+    let pending = data
+        .get("active")
+        .and_then(|a| a.as_bool())
+        .unwrap_or(false)
+        && !data
+            .get("claimed")
+            .and_then(|c| c.as_bool())
+            .unwrap_or(true)
+        && data.get("credit_num").and_then(|n| n.as_i64()).unwrap_or(0) > 0;
+    if !pending {
+        return json!({ "step": "gift", "ok": true, "detail": "没有可领礼包" });
+    }
+    let r = send(
+        client,
+        "POST",
+        &url("/billing/meter/claim-gift"),
+        token,
+        uid,
+        Some("{}"),
+        true,
+    )
+    .await;
+    let (ok, detail) = match &r {
+        Ok((status, v, _)) if (200..300).contains(status) && ok_code(v) => {
+            (true, v.get("data").cloned().unwrap_or_else(|| v.clone()))
+        }
+        Ok((_, v, t)) => (false, json!(biz_msg(v, t))),
+        Err(e) => (false, json!(e)),
+    };
+    json!({ "step": "gift", "ok": ok, "detail": detail })
+}
+
+async fn travel(client: &reqwest::Client, token: &str, uid: &str) -> Value {
+    let Ok((status, v, text)) = send(
+        client,
+        "GET",
+        &url("/activity/growth/buddy/travel/status"),
+        token,
+        uid,
+        None,
+        true,
+    )
+    .await
+    else {
+        return json!({ "step": "travel", "ok": false, "detail": "旅行状态失败" });
+    };
+    if !(200..300).contains(&status) || !ok_code(&v) {
+        return json!({ "step": "travel", "ok": false, "detail": biz_msg(&v, &text) });
+    }
+    let data = v.get("data").cloned().unwrap_or(v);
+    let state = data.get("state").and_then(|s| s.as_str()).unwrap_or("");
+    if state == "arrived" {
+        let id = data.get("record_id").and_then(|n| n.as_i64()).unwrap_or(0);
+        let body = json!({ "record_id": id }).to_string();
+        let r = send(
+            client,
+            "POST",
+            &url("/activity/growth/buddy/travel/claim"),
+            token,
+            uid,
+            Some(&body),
+            true,
+        )
+        .await;
+        let ok = accepted(&r);
+        return json!({
+            "step": "travel",
+            "ok": ok,
+            "detail": if ok { "领取到站奖励".to_string() } else { format!("领取到站奖励失败: {}", detail_of(&r)) },
+        });
+    }
+    if state == "idle"
+        && !data
+            .get("daily_limit_reached")
+            .and_then(|b| b.as_bool())
+            .unwrap_or(false)
+    {
+        let body = json!({ "location_id": 4 }).to_string();
+        let r = send(
+            client,
+            "POST",
+            &url("/activity/growth/buddy/travel/depart"),
+            token,
+            uid,
+            Some(&body),
+            true,
+        )
+        .await;
+        let ok = accepted(&r);
+        return json!({
+            "step": "travel",
+            "ok": ok,
+            "detail": if ok { "已派出".to_string() } else { format!("派出失败: {}", detail_of(&r)) },
+        });
+    }
+    json!({ "step": "travel", "ok": true, "detail": if state.is_empty() { "无旅行状态".to_string() } else { state.to_string() } })
+}
+
+/// 活跃上报：每天一条 `chat_request_send`，用来点亮连登，不代替用户做桌面任务。
+pub async fn report_activity(
+    client: &reqwest::Client,
+    token: &str,
+    uid: &str,
+    enterprise: bool,
+) -> Value {
+    if uid.is_empty() || !is_personal(enterprise, token) {
+        return json!({ "step": "report", "ok": false, "detail": "缺少 uid 或不是个人号" });
+    }
+    let conv = Uuid::new_v4().to_string();
+    let req = Uuid::new_v4().to_string();
+    let machine = format!("{:032x}", stable_mix(uid));
+    let event = json!({
+        "eventCode": "chat_request_send",
+        "mode": "craft",
+        "conversationId": conv,
+        "requestId": req,
+        "inputLength": 12,
+        "requestModelId": "deepseek-v4.1-flash",
+        "requestModelName": "DeepSeek-V4.1-Flash",
+        "isPlan": false,
+        "isMaxMode": true,
+        "source": "work",
+        "agentName": "cli",
+        "agentType": "main",
+        "traceId": Uuid::new_v4().simple().to_string(),
+        "rootRequestId": req,
+        "userId": uid,
+        "ideName": "WorkBuddy",
+        "ideType": "WorkBuddy",
+        "ideVersion": "5.11.3",
+        "product": "SaaS",
+        "timezone": "Asia/Shanghai",
+        "os": "windows",
+        "arch": "x64",
+        "machineId": machine,
+        "sessionId": machine,
+        "codebuddy.session_id": conv,
+        "codebuddy.conversation_request_id": req
+    });
+    let body = serde_json::to_string(&json!([event])).unwrap_or_else(|_| "[]".into());
+    match send(
+        client,
+        "POST",
+        &url("/v2/report"),
+        token,
+        uid,
+        Some(&body),
+        false,
+    )
+    .await
+    {
+        Ok((status, v, _t)) if (200..300).contains(&status) && ok_code(&v) => {
+            json!({ "step": "report", "ok": true })
+        }
+        Ok((_, v, t)) => json!({ "step": "report", "ok": false, "detail": biz_msg(&v, &t) }),
+        Err(e) => json!({ "step": "report", "ok": false, "detail": e }),
+    }
+}
+
+fn stable_mix(uid: &str) -> u128 {
+    uid.bytes().fold(0u128, |acc, b| {
+        acc.wrapping_mul(131).wrapping_add(b as u128)
+    })
+}
+
+/// 只领取进度已经达标的成长任务，并接受尚未接受的任务。不代做任务。
+pub async fn claim_ready_tasks(
+    client: &reqwest::Client,
+    token: &str,
+    uid: &str,
+    enterprise: bool,
+) -> Value {
+    if !is_personal(enterprise, token) {
+        return json!({ "skipped": true });
+    }
+    let Ok((status, v, text)) = send(
+        client,
+        "GET",
+        &url("/v2/activity/growth/tasks"),
+        token,
+        uid,
+        None,
+        true,
+    )
+    .await
+    else {
+        return json!({ "step": "tasks", "ok": false, "detail": "任务列表失败" });
+    };
+    if !(200..300).contains(&status) || !ok_code(&v) {
+        return json!({ "step": "tasks", "ok": false, "detail": biz_msg(&v, &text) });
+    }
+    let data = v.get("data").unwrap_or(&v);
+    let tasks = data
+        .get("tasks")
+        .and_then(|t| t.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut accept = Vec::new();
+    let mut claimed = Vec::new();
+    let mut failed = Vec::new();
+    for t in &tasks {
+        let code = t
+            .get("task_code")
+            .or_else(|| t.get("code"))
+            .and_then(|c| c.as_str())
+            .unwrap_or("");
+        if code.is_empty() || t.get("locked").and_then(|l| l.as_bool()).unwrap_or(false) {
+            continue;
+        }
+        let status = t
+            .get("accept_status")
+            .and_then(|s| s.as_str())
+            .unwrap_or("");
+        if status == "not_accepted" || status.is_empty() {
+            accept.push(code.to_string());
+        }
+        let (cur, target) = progress_of(t);
+        if status != "claimed" && target > 0 && cur >= target {
+            let r = send(
+                client,
+                "POST",
+                &url(&format!("/activity/growth/tasks/{code}/claim")),
+                token,
+                uid,
+                Some("{}"),
+                true,
+            )
+            .await;
+            if accepted(&r) {
+                claimed.push(code.to_string());
+            } else {
+                failed.push(json!({ "task": code, "detail": detail_of(&r) }));
+            }
+        }
+    }
+    let mut accepted_tasks = Vec::new();
+    if !accept.is_empty() {
+        let body = json!({ "task_codes": accept }).to_string();
+        let r = send(
+            client,
+            "POST",
+            &url("/v2/activity/growth/tasks/accept"),
+            token,
+            uid,
+            Some(&body),
+            true,
+        )
+        .await;
+        if accepted(&r) {
+            accepted_tasks = accept;
+        } else {
+            failed.push(json!({ "task": "accept", "detail": detail_of(&r) }));
+        }
+    }
+    json!({
+        "step": "tasks",
+        "ok": failed.is_empty(),
+        "accepted": accepted_tasks,
+        "claimed": claimed,
+        "failed": failed,
+        "listed": tasks.len(),
+    })
+}
+
+fn progress_of(t: &Value) -> (i64, i64) {
+    if let Some(p) = t.get("progress") {
+        let cur = p.get("current").and_then(|n| n.as_i64());
+        let tgt = p.get("target").and_then(|n| n.as_i64());
+        if let (Some(c), Some(g)) = (cur, tgt) {
+            return (c, g);
+        }
+    }
+    (
+        t.get("current").and_then(|n| n.as_i64()).unwrap_or(0),
+        t.get("target").and_then(|n| n.as_i64()).unwrap_or(0),
+    )
+}
+
+/// 模型目录（`/v3/config`）：`base` 是渠道行地址，留空按配置的 API 根。
+pub async fn fetch_models(
+    client: &reqwest::Client,
+    base: &str,
+    token: &str,
+    uid: &str,
+) -> Result<Vec<String>, String> {
+    let (status, v, text) = send(
+        client,
+        "GET",
+        &format!("{}/v3/config", root(base)),
+        token,
+        uid,
+        None,
+        false,
+    )
+    .await?;
+    if !(200..300).contains(&status) {
+        return Err(format!("模型目录 HTTP {status}: {}", biz_msg(&v, &text)));
+    }
+    let mut names = Vec::new();
+    collect_model_names(&v, &mut names);
+    if names.is_empty() {
+        return Ok(default_models());
+    }
+    names.sort();
+    names.dedup();
+    Ok(names)
+}
+
+fn collect_model_names(v: &Value, out: &mut Vec<String>) {
+    match v {
+        Value::Array(a) => {
+            for item in a {
+                collect_model_names(item, out);
+            }
+        }
+        Value::Object(map) => {
+            if let Some(id) = map
+                .get("id")
+                .or_else(|| map.get("model"))
+                .or_else(|| map.get("name"))
+                .and_then(|s| s.as_str())
+            {
+                let id = id.trim();
+                if !id.is_empty()
+                    && id != "auto"
+                    && id != "auto-chat"
+                    && !id.contains(' ')
+                    && id.len() < 80
+                {
+                    out.push(id.to_string());
+                }
+            }
+            for val in map.values() {
+                if val.is_array() || val.is_object() {
+                    collect_model_names(val, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+pub async fn probe_health(
+    clients: &Mutex<HashMap<String, reqwest::Client>>,
+    base_url: &str,
+    api_key: &str,
+    timeout_secs: u64,
+    proxy_url: &str,
+    connect_timeout_secs: u64,
+) -> (String, f64) {
+    let start = std::time::Instant::now();
+    let client = crate::channel::transport::cached_client(
+        clients,
+        proxy_url,
+        "workbuddy-health",
+        timeout_secs,
+        connect_timeout_secs,
+    );
+    let url = format!("{}/v2/chat/busy", root(base_url));
+    let resp = client
+        .post(url)
+        .header("Authorization", format!("Bearer {api_key}"))
+        .header("Content-Type", "application/json")
+        .header("X-Product", "SaaS")
+        .header("X-Domain", "www.workbuddy.cn")
+        .body(r#"{"models":["deepseek-v4.1-flash"]}"#)
+        .send()
+        .await;
+    let ms = start.elapsed().as_millis() as f64;
+    match resp {
+        Ok(r) if r.status().is_success() => ("healthy".into(), ms),
+        Ok(r) if r.status().as_u16() == 401 || r.status().as_u16() == 403 => {
+            ("unhealthy".into(), ms)
+        }
+        _ => ("degraded".into(), ms),
+    }
+}
+
+// ---------- 登录 ----------
+
+struct LoginFlow {
+    state: String,
+    created: SystemTime,
+}
+
+fn flows() -> &'static Mutex<HashMap<String, LoginFlow>> {
+    static CELL: OnceLock<Mutex<HashMap<String, LoginFlow>>> = OnceLock::new();
+    CELL.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 丢掉过期 / 没等到授权就被放弃的登录流。
+fn prune_flows(map: &mut HashMap<String, LoginFlow>) {
+    map.retain(|_, f| f.created.elapsed().unwrap_or(FLOW_TTL) < FLOW_TTL);
+}
+
+fn login_headers(with_domain: bool, bearer: Option<&str>) -> Vec<(&'static str, String)> {
+    let mut h = vec![
+        ("Accept", "application/json, text/plain, */*".into()),
+        (
+            "User-Agent",
+            "WorkBuddy/5.11.3 WorkBuddy/5.11.3 CLI/2.176.0".to_string(),
+        ),
+        ("X-Product", "SaaS".into()),
+        ("X-Request-ID", Uuid::new_v4().simple().to_string()),
+        ("X-No-User-Id", "true".into()),
+        ("X-No-Enterprise-Id", "true".into()),
+        ("X-No-Department-Info", "true".into()),
+    ];
+    if bearer.is_none() {
+        h.push(("X-No-Authorization", "true".into()));
+    }
+    if with_domain {
+        h.push(("X-Domain", "www.workbuddy.cn".into()));
+        h.push(("X-Custom-Channel-Id", "unknown".into()));
+        h.push(("Content-Type", "application/json".into()));
+    }
+    if let Some(t) = bearer {
+        h.push(("Authorization", format!("Bearer {t}")));
+    }
+    h
+}
+
+fn decorate_auth_url(url: &str) -> String {
+    let mut out = url.to_string();
+    let sep = if out.contains('?') { '&' } else { '?' };
+    if !out.contains("version=") {
+        out.push(sep);
+        out.push_str("version=5.11.3");
+    }
+    if !out.contains("loginSessionId=") {
+        out.push('&');
+        out.push_str("loginSessionId=");
+        out.push_str(&Uuid::new_v4().to_string());
+    }
+    out
+}
+
+async fn login_init() -> Result<Json<Value>, (axum::http::StatusCode, Json<Value>)> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .map_err(|e| {
+            problem(
+                axum::http::StatusCode::BAD_GATEWAY,
+                "workbuddy_login",
+                e.to_string(),
+            )
+        })?;
+    let url = format!("{}/v2/plugin/auth/state?platform=workbuddy", auth_base());
+    let mut req = client.post(url).body("{}");
+    for (k, v) in login_headers(true, None) {
+        req = req.header(k, v);
+    }
+    let resp = req.send().await.map_err(|e| {
+        problem(
+            axum::http::StatusCode::BAD_GATEWAY,
+            "workbuddy_login",
+            e.to_string(),
+        )
+    })?;
+    let v: Value = resp.json().await.unwrap_or(Value::Null);
+    let data = v.get("data").unwrap_or(&v);
+    let state = data
+        .get("state")
+        .and_then(|s| s.as_str())
+        .unwrap_or("")
+        .to_string();
+    let auth = data
+        .get("authUrl")
+        .or_else(|| data.get("auth_url"))
+        .and_then(|s| s.as_str())
+        .unwrap_or("");
+    if state.is_empty() || auth.is_empty() {
+        return Err(problem(
+            axum::http::StatusCode::BAD_GATEWAY,
+            "workbuddy_login",
+            "授权端点没有返回 state 或 authUrl",
+        ));
+    }
+    let id = Uuid::new_v4().to_string();
+    let mut map = flows().lock().unwrap_or_else(|e| e.into_inner());
+    prune_flows(&mut map);
+    map.insert(
+        id.clone(),
+        LoginFlow {
+            state,
+            created: SystemTime::now(),
+        },
+    );
+    Ok(Json(json!({
+        "flow_id": id,
+        "authorize_url": decorate_auth_url(auth),
+        "interval": 3,
+        "expires_in": 600,
+    })))
+}
+
+async fn login_poll(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, (axum::http::StatusCode, Json<Value>)> {
+    let id = body.get("flow_id").and_then(|v| v.as_str()).unwrap_or("");
+    let flow = {
+        let mut map = flows().lock().unwrap_or_else(|e| e.into_inner());
+        match map.get(id) {
+            Some(f) if f.created.elapsed().unwrap_or(FLOW_TTL) < FLOW_TTL => Some(f.state.clone()),
+            Some(_) => {
+                map.remove(id);
+                None
+            }
+            None => None,
+        }
+    };
+    let Some(oauth_state) = flow else {
+        return Err(problem(
+            axum::http::StatusCode::NOT_FOUND,
+            "workbuddy_login",
+            "登录流不存在或已过期",
+        ));
+    };
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .map_err(|e| {
+            problem(
+                axum::http::StatusCode::BAD_GATEWAY,
+                "workbuddy_login",
+                e.to_string(),
+            )
+        })?;
+    let token_url = format!("{}/v2/plugin/auth/token?state={oauth_state}", auth_base());
+    let mut req = client.get(&token_url);
+    for (k, v) in login_headers(false, None) {
+        req = req.header(k, v);
+    }
+    let resp = req.send().await.map_err(|e| {
+        problem(
+            axum::http::StatusCode::BAD_GATEWAY,
+            "workbuddy_login",
+            e.to_string(),
+        )
+    })?;
+    let status = resp.status().as_u16();
+    let v: Value = resp.json().await.unwrap_or(Value::Null);
+    let code = v.get("code").and_then(|c| c.as_i64()).unwrap_or(0);
+    if code == 11217 || code == 12151 || status == 202 {
+        return Ok(Json(json!({ "status": "pending" })));
+    }
+    if code == 12005 || code == 11212 || code == 11216 {
+        flows().lock().unwrap_or_else(|e| e.into_inner()).remove(id);
+        return Err(problem(
+            axum::http::StatusCode::BAD_REQUEST,
+            "workbuddy_login",
+            format!("登录被上游拒绝（{code}）"),
+        ));
+    }
+    let data = v.get("data").unwrap_or(&v);
+    let access = data
+        .get("accessToken")
+        .and_then(|s| s.as_str())
+        .unwrap_or("");
+    let refresh = data
+        .get("refreshToken")
+        .and_then(|s| s.as_str())
+        .unwrap_or("");
+    if access.is_empty() || refresh.is_empty() {
+        return Ok(Json(json!({ "status": "pending" })));
+    }
+    let acct_url = format!(
+        "{}/v2/plugin/login/account?state={oauth_state}",
+        auth_base()
+    );
+    let mut areq = client.get(&acct_url);
+    for (k, v) in login_headers(true, Some(access)) {
+        if k == "X-No-Authorization" || k == "Content-Type" || k == "X-Custom-Channel-Id" {
+            continue;
+        }
+        areq = areq.header(k, v);
+    }
+    let acct: Value = match areq.send().await {
+        Ok(r) => r.json().await.unwrap_or(Value::Null),
+        Err(_) => Value::Null,
+    };
+    let acct_data = acct.get("data").unwrap_or(&acct);
+    let acct_code = acct.get("code").and_then(|c| c.as_i64()).unwrap_or(0);
+    if acct_code == 12151 {
+        return Ok(Json(json!({ "status": "pending" })));
+    }
+    let uid = acct_data
+        .get("uid")
+        .and_then(|s| s.as_str())
+        .unwrap_or("")
+        .to_string();
+    if uid.is_empty() {
+        return Ok(Json(json!({ "status": "pending" })));
+    }
+    let nick = acct_data
+        .get("nickname")
+        .and_then(|s| s.as_str())
+        .unwrap_or("");
+    let enterprise = acct_data
+        .get("enterpriseId")
+        .and_then(|s| s.as_str())
+        .unwrap_or("");
+    flows().lock().unwrap_or_else(|e| e.into_inner()).remove(id);
+    let mut note = format!("[国内] uid={uid}");
+    if !nick.is_empty() && !nick.contains(char::is_whitespace) {
+        note.push_str(" nick=");
+        note.push_str(nick);
+    }
+    if !enterprise.is_empty() {
+        note.push_str(" enterprise=1");
+    }
+    let name = if nick.is_empty() {
+        format!("workbuddy-{}", &Uuid::new_v4().simple().to_string()[..6])
+    } else {
+        format!("WorkBuddy {nick}")
+    };
+    let models = serde_json::to_string(&default_models()).unwrap_or_else(|_| "[]".into());
+    let row = NewProvider {
+        id: None,
+        name,
+        provider_type: "openai".into(),
+        channel_kind: KIND.into(),
+        openai_base_url: api_base(),
+        anthropic_base_url: String::new(),
+        api_key_plain: refresh.to_string(),
+        models_json: models,
+        model_mapping_json: "{}".into(),
+        protocols_json: "[\"openai\"]".into(),
+        default_protocol: "openai".into(),
+        priority: 0,
+        weight: 1.0,
+        max_retries: 3,
+        timeout_secs: 180,
+        proxy_url: String::new(),
+        note,
+        website_url: "https://www.workbuddy.cn".into(),
+        balance_url: String::new(),
+    };
+    let created = state
+        .store
+        .channels
+        .create_provider(row)
+        .await
+        .map_err(|_| {
+            problem(
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                "workbuddy_login",
+                "建渠道失败",
+            )
+        })?;
+    Ok(Json(json!({
+        "status": "ready",
+        "provider_id": created.id,
+        "name": created.name,
+    })))
+}
+
+/// 一条 WorkBuddy 渠道换好 access token 之后的东西:客户端、token、备注里的 uid 与
+/// 企业标记。
+struct Loaded {
+    client: reqwest::Client,
+    token: String,
+    uid: String,
+    enterprise: bool,
+}
+
+async fn load_provider(
+    state: &AppState,
+    id: &str,
+) -> Result<Loaded, (axum::http::StatusCode, Json<Value>)> {
+    let Some(mut p) = state.store.channels.get_provider(id).await.ok().flatten() else {
+        return Err(problem(
+            axum::http::StatusCode::NOT_FOUND,
+            "not_found",
+            "渠道不存在",
+        ));
+    };
+    if p.channel_kind.trim() != KIND {
+        return Err(problem(
+            axum::http::StatusCode::BAD_REQUEST,
+            "invalid_channel_kind",
+            "不是 WorkBuddy 渠道",
+        ));
+    }
+    p.api_key = crate::crypto::decrypt_or_plain(&state.store.cipher, &p.api_key);
+    let token = TokenManager::shared()
+        .access_token(&state.store, &p, &state.clients)
+        .await
+        .map_err(|e| {
+            problem(
+                axum::http::StatusCode::BAD_GATEWAY,
+                "workbuddy_credentials",
+                e.message().to_string(),
+            )
+        })?;
+    let client = crate::channel::transport::cached_client(
+        &state.clients,
+        &p.proxy_url,
+        "workbuddy",
+        30,
+        state.config.connect_timeout_secs,
+    );
+    Ok(Loaded {
+        client,
+        token,
+        uid: note_uid(&p.note),
+        enterprise: is_enterprise(&p.note),
+    })
+}
+
+async fn account_info(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, (axum::http::StatusCode, Json<Value>)> {
+    let l = load_provider(&state, &id).await?;
+    if !is_personal(l.enterprise, &l.token) && l.uid.is_empty() {
+        return Ok(Json(json!({ "personal": false })));
+    }
+    Ok(Json(
+        account_snapshot(&l.client, &l.token, &l.uid, l.enterprise).await,
+    ))
+}
+
+async fn benefits(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, (axum::http::StatusCode, Json<Value>)> {
+    let l = load_provider(&state, &id).await?;
+    Ok(Json(
+        run_benefits(&l.client, &l.token, &l.uid, l.enterprise).await,
+    ))
+}
+
+async fn tasks(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, (axum::http::StatusCode, Json<Value>)> {
+    let l = load_provider(&state, &id).await?;
+    let report = report_activity(&l.client, &l.token, &l.uid, l.enterprise).await;
+    let claimed = claim_ready_tasks(&l.client, &l.token, &l.uid, l.enterprise).await;
+    Ok(Json(json!({ "report": report, "tasks": claimed })))
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct ActivitySchedule {
+    pub enabled: bool,
+}
+
+async fn schedule_get(State(state): State<AppState>) -> Json<ActivitySchedule> {
+    Json(load_schedule(&state).await)
+}
+
+async fn schedule_set(
+    State(state): State<AppState>,
+    Json(s): Json<ActivitySchedule>,
+) -> Result<Json<ActivitySchedule>, (axum::http::StatusCode, Json<Value>)> {
+    state
+        .store
+        .channels
+        .set_setting(SETTING_KEY, &serde_json::json!({ "enabled": s.enabled }))
+        .await
+        .map_err(|e| {
+            tracing::error!("workbuddy 活动计划保存失败: {e}");
+            problem(
+                axum::http::StatusCode::BAD_GATEWAY,
+                "workbuddy_schedule",
+                "保存失败",
+            )
+        })?;
+    Ok(Json(s))
+}
+
+/// 活动计划的开关:没存过 = 开;读失败也按开处理。
+async fn load_schedule(state: &AppState) -> ActivitySchedule {
+    ActivitySchedule {
+        enabled: load_flag(&state.store).await,
+    }
+}
+
+async fn load_flag(store: &crate::store::AppStore) -> bool {
+    store
+        .channels
+        .get_setting(SETTING_KEY)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|v| v.get("enabled").and_then(Value::as_bool))
+        .unwrap_or(true)
+}
+
+pub fn spawn_scheduler(store: std::sync::Arc<crate::store::AppStore>) {
+    tokio::spawn(async move {
+        let mut fired: HashMap<String, String> = HashMap::new();
+        loop {
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            if !load_flag(&store).await {
+                continue;
+            }
+            let (date, hour, minute) = beijing_hm();
+            let job = match (hour, minute) {
+                (9, 0) | (21, 0) => Some("benefits"),
+                (10, 0) => Some("report"),
+                (11, 0) => Some("tasks"),
+                (22, 0) => Some("keepalive"),
+                _ => None,
+            };
+            let Some(job) = job else { continue };
+            if fired.get(job) == Some(&date) {
+                continue;
+            }
+            fired.insert(job.to_string(), date);
+            run_scheduled(&store, job).await;
+        }
+    });
+}
+
+async fn run_scheduled(store: &std::sync::Arc<crate::store::AppStore>, job: &str) {
+    let Ok(rows) = store.channels.active_channels().await else {
+        return;
+    };
+    for mut row in rows.into_iter().filter(|p| p.channel_kind.trim() == KIND) {
+        row.api_key = crate::crypto::decrypt_or_plain(&store.cipher, &row.api_key);
+        let clients = Mutex::new(HashMap::new());
+        let token = match TokenManager::shared()
+            .access_token(store, &row, &clients)
+            .await
+        {
+            Ok(t) => t,
+            Err(e) => {
+                tracing::warn!(
+                    "workbuddy {job} ({}) 取 token 失败: {}",
+                    row.id,
+                    e.message()
+                );
+                continue;
+            }
+        };
+        let enterprise = is_enterprise(&row.note);
+        if !is_personal(enterprise, &token) {
+            continue;
+        }
+        let client =
+            crate::channel::transport::cached_client(&clients, &row.proxy_url, "workbuddy", 30, 15);
+        let uid = note_uid(&row.note);
+        let result = match job {
+            "benefits" => run_benefits(&client, &token, &uid, enterprise).await,
+            "report" => report_activity(&client, &token, &uid, enterprise).await,
+            "tasks" => claim_ready_tasks(&client, &token, &uid, enterprise).await,
+            "keepalive" => {
+                let _ = TokenManager::shared()
+                    .force_refresh(store, &row, &clients, &token)
+                    .await;
+                json!({ "step": "keepalive", "ok": true })
+            }
+            _ => Value::Null,
+        };
+        tracing::info!("workbuddy {job} ({}): {}", row.id, result);
+    }
+}
+
+fn beijing_hm() -> (String, u32, u32) {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+        + 8 * 3600;
+    let day = secs.div_euclid(86_400);
+    let sod = secs.rem_euclid(86_400);
+    (
+        day.to_string(),
+        (sod / 3600) as u32,
+        ((sod % 3600) / 60) as u32,
+    )
+}
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/api/providers/workbuddy/login-init", post(login_init))
+        .route("/api/providers/workbuddy/login-poll", post(login_poll))
+        .route(
+            "/api/providers/{id}/workbuddy/account-info",
+            get(account_info).post(account_info),
+        )
+        .route("/api/providers/{id}/workbuddy/benefits", post(benefits))
+        .route("/api/providers/{id}/workbuddy/tasks", post(tasks))
+        .route(
+            "/api/settings/workbuddy-activities",
+            get(schedule_get).post(schedule_set),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::channel::test_support::{MockServer, Reply, run_big_stack};
+
+    #[test]
+    fn already_signed_is_idempotent() {
+        assert!(already_checkin("今天已签到，请明天再来"));
+        assert!(!already_checkin("签到失败"));
+    }
+
+    #[test]
+    fn progress_reads_nested() {
+        let t = json!({"progress": {"current": 3, "target": 3}, "current": 0, "target": 9});
+        assert_eq!(progress_of(&t), (3, 3));
+    }
+
+    #[test]
+    fn enterprise_note_or_static_key_is_not_personal() {
+        assert!(is_personal(false, "access-1"));
+        assert!(!is_personal(true, "access-1"), "企业号没有个人活动");
+        assert!(!is_personal(false, "ck_static"));
+        assert!(!is_personal(false, "pt_token"));
+        assert!(is_enterprise("[国内] uid=u1 enterprise=1"));
+        assert!(!is_enterprise("[国内] uid=u1 nick=小雾"));
+    }
+
+    #[test]
+    fn accepted_needs_success_status_and_zero_code() {
+        let ok = Ok((200, json!({"code": 0}), String::new()));
+        let no_code = Ok((200, json!({}), String::new()));
+        let biz_fail = Ok((
+            200,
+            json!({"code": 12153, "msg": "session expired"}),
+            String::new(),
+        ));
+        let http_fail = Ok((503, json!({"code": 0}), String::new()));
+        let transport = Err::<(u16, Value, String), _>("connection reset".to_string());
+        assert!(accepted(&ok));
+        assert!(accepted(&no_code));
+        assert!(!accepted(&biz_fail), "业务码非 0 是被拒");
+        assert!(!accepted(&http_fail));
+        assert!(!accepted(&transport));
+        assert_eq!(detail_of(&biz_fail), "session expired");
+    }
+
+    #[test]
+    fn claim_reports_upstream_rejection_as_failed() {
+        // 上游根是进程级全局:持锁改指模拟服务,免得这个用例敲真实上游
+        let _roots = crate::channel::test_support::lock_workbuddy_roots();
+        run_big_stack(async {
+            let server = MockServer::start().await;
+            init(server.base.clone(), server.base.clone());
+            // 脚本按请求先后出队:两轮各读一次任务列表
+            let list = || {
+                Reply::ok(json!({"code": 0, "data": {"tasks": [
+                    {"task_code": "T_DONE", "accept_status": "accepted", "progress": {"current": 3, "target": 3}},
+                    {"task_code": "T_TODO", "accept_status": "accepted", "progress": {"current": 1, "target": 3}}
+                ]}}))
+            };
+            server.on("/v2/activity/growth/tasks", vec![list(), list()]);
+            server.on(
+                "/activity/growth/tasks/T_DONE/claim",
+                vec![
+                    Reply::ok(json!({"code": 500, "msg": "claim rejected"})),
+                    Reply::ok(json!({"code": 0, "data": {"credit": 5}})),
+                ],
+            );
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+            // 上游 HTTP 200 但业务码非 0:不算领到
+            let rejected = claim_ready_tasks(&client, "access-1", "u1", false).await;
+            assert_eq!(rejected["claimed"], json!([]), "{rejected}");
+            assert_eq!(rejected["failed"][0]["task"], "T_DONE");
+            assert_eq!(rejected["failed"][0]["detail"], "claim rejected");
+            assert_eq!(rejected["ok"], false);
+            // 进度没到标的任务不领
+            assert!(
+                server
+                    .requests_to("/activity/growth/tasks/T_TODO/claim")
+                    .is_empty()
+            );
+
+            let done = claim_ready_tasks(&client, "access-1", "u1", false).await;
+            assert_eq!(done["claimed"], json!(["T_DONE"]));
+            assert_eq!(done["ok"], true);
+
+            // 企业号和静态 Key 不跑活动,上游一次都不打
+            let before = server.requests().len();
+            assert_eq!(
+                claim_ready_tasks(&client, "access-1", "u1", true).await["skipped"],
+                true
+            );
+            assert_eq!(
+                claim_ready_tasks(&client, "ck_static", "u1", false).await["skipped"],
+                true
+            );
+            assert_eq!(server.requests().len(), before);
+        });
+    }
+}

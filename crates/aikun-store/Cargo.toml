@@ -2,8 +2,13 @@
 name = "aikun-store"
 version = "0.5.0"
 edition = "2024"
-description = "仓储层:按能力定义的存储 trait(无 SQL 方言)+ SurrealDB 实现(连接/schema/三域);SQLite 读能力已收口进 aikun-migrate(阶段 S 默认切换,docs/surreal-migration.md)"
+description = "仓储层:按能力定义的存储 trait(无 SQL 方言)+ PostgreSQL 实现(连接池/迁移/三域);设计见 docs/postgres-migration.md"
 publish = false
+
+[features]
+# 测试夹具(每个用例一个独立 schema)对其它 crate 的测试目标开放;
+# 夹具的清理线程自带一个运行时,所以这个 feature 会拉进 tokio
+test-support = ["dep:tokio"]
 
 [dependencies]
 # 渠道域类型(Provider 行模型;纯描述 crate,无 I/O)
@@ -24,16 +29,20 @@ chrono = "0.4"
 # 日志门面
 tracing = "0.1"
 
-# ---- SurrealDB(只连远程)----
-# 钉版 4.0.1。默认面含 protocol-ws + rustls。protocol-http 是 HTTP 通道。
-# 不启用 kv-mem / kv-surrealkv:没有进程内库,也没有嵌入式落盘引擎。
-surrealdb = { version = "4.0.1", features = ["protocol-http"] }
+# ---- PostgreSQL ----
+# tokio-postgres:纯异步驱动(不走 libpq)。chrono / serde_json 两个 feature
+# 打开 timestamptz/date 与 jsonb 的直接转换。
+tokio-postgres = { version = "0.7", features = ["with-chrono-0_4", "with-serde_json-1"] }
+# deadpool-postgres:同步入池/出池,回收只查连接是否已断,适配多线程运行时
+deadpool-postgres = "0.14"
+# 测试夹具的清理线程用的运行时(只有 test-support feature 需要)
+tokio = { version = "1", features = ["rt"], optional = true }
 # async trait:桩文件的能力 trait 用 async_trait(与 aikun-openapi /
 # aikun-admin 生成面同款,Send + dyn 兼容)
 async-trait = "0.1"
-# 新记录的 record id key(可排序不透明 ID,docs/surreal-migration.md §ID)
+# 新记录的 id:ULID,可排序的不透明 ID(选型理由见 docs/surreal-migration.md §ID)
 ulid = "1"
 
 [dev-dependencies]
-# surreal/mod.rs 连通性测试(远程 ws/http + ensure_schema + 版本闸门)
-tokio = { version = "1", features = ["rt", "macros"] }
+# postgres/ 下需要数据库的用例(current_thread 运行时)
+tokio = { version = "1", features = ["rt", "macros", "time"] }

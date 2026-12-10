@@ -1,8 +1,8 @@
 [package]
 name = "aikun-migrate"
-version = "0.5.0"
+version = "0.8.0"
 edition = "2024"
-description = "SQLite → SurrealDB 存量数据迁移工具(阶段 S):读旧 aikun.db 全表,按 docs/surreal-migration.md §五 的字段映射写入 SurrealDB;幂等可重跑,完成后打印各表行数对照。SQLite 读能力随默认切换收口到本 crate(主二进制已去 rusqlite 依赖)。"
+description = "SurrealDB → PostgreSQL 存量数据迁移工具:源库只读(HTTP /sql 导出),目标库整库替换后逐行、逐字段对账;可导出快照、从快照导入。"
 publish = false
 
 [[bin]]
@@ -10,15 +10,17 @@ name = "aikun-migrate"
 path = "src/main.rs"
 
 [dependencies]
-# 连接/schema/域实现与 SurrealQL 类型(RecordId / SurrealValue)
+# 目标库:连接池 + 版本化迁移
 aikun-store = { path = "../aikun-store" }
-surrealdb = { version = "4.0.1", features = ["protocol-http"] }
+tokio-postgres = { version = "0.7", features = ["with-chrono-0_4", "with-serde_json-1"] }
 
-# 旧库读取(只读连接;schema 迁移逻辑不随迁——源库必须已在最终版本)
-rusqlite = { version = "0.34", features = ["bundled"] }
+# 源库:只走 HTTP 的 /signin 与 /sql(JSON),不依赖 SurrealDB 客户端库
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 
-serde_json = "1"
-chrono = "0.4"
-tokio = { version = "1", features = ["rt", "macros", "time"] }
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+serde = { version = "1", features = ["derive"] }
+# float_roundtrip:浮点按精确舍入解析。误差率这类值带 17 位有效数字,默认解析下
+# 「源库 JSON → 规范文本 → 快照还原」会差一个最小单位,读回对账就误报不一致。
+serde_json = { version = "1", features = ["float_roundtrip"] }
+chrono = { version = "0.4", features = ["serde"] }
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
