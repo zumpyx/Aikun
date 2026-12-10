@@ -384,7 +384,7 @@ async fn admin_adjust_balance_and_transactions() {
         );
     }
 
-    // 非零有限:0 → 400;0.0000001 元(四舍五入为 0 微元)→ 400;
+    // 非零有限:0 → 400;0.0000001 元(按 4 位小数四舍五入成 0)→ 400;
     // 不存在的用户 → 404
     let resp = client
         .post(format!(
@@ -419,6 +419,25 @@ async fn admin_adjust_balance_and_transactions() {
         .await
         .unwrap();
     assert_problem(resp, 404, "not_found").await;
+
+    // 金额按 4 位小数落地:12.345678 元 → 12.3457 元(70 + 12.3457 = 82.3457)
+    let resp = client
+        .post(format!(
+            "{}/api/users/{}/balance-transactions",
+            app.base, user.id
+        ))
+        .bearer_auth(&jwt)
+        .json(&json!({"amount": 12.345678}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 201);
+    let body: Value = resp.json().await.unwrap();
+    let balance = body["balance"].as_f64().unwrap();
+    assert!(
+        (balance - 82.3457).abs() < 1e-9,
+        "12.345678 应落成 12.3457,余额 {balance}"
+    );
 }
 
 /// 兑换码全流程(核心行为锚点):生成(明文仅一次)→ 用户兑换(新路径

@@ -5,7 +5,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useAuth } from '@/lib/auth'
 import { RedemptionSection } from './Redemption'
 import { api, errMsg, type Page } from '@/lib/api'
-import { fmtNum } from '@/lib/utils'
+import { fmtNum, fmtCost, fmtPrice } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
@@ -28,17 +28,6 @@ interface PublicPrice {
   prompt_price: number | null
   completion_price: number | null
   cached_price: number | null
-}
-
-const fmtWalletCost = (n: unknown) => {
-  const v = Number(n ?? 0)
-  if (!Number.isFinite(v) || Math.abs(v) < 0.005) return '0'
-  return v.toFixed(2).replace(/\.?0+$/, '')
-}
-const fmtPrice = (n: unknown) => {
-  const v = Number(n ?? 0)
-  if (!v) return '0'
-  return v.toFixed(6).replace(/\.?0+$/, '')
 }
 
 function Stat({ icon: Icon, value, label, color }: { icon: typeof Coins; value: string; label: string; color: string }) {
@@ -74,14 +63,14 @@ function CostBarChart({ daily }: { daily: DailyCost[] }) {
         return (
           <g key={f}>
             <line x1={PL} y1={y} x2={W - PR} y2={y} stroke="#e2e8f0" strokeWidth={1} strokeDasharray={f === 0 ? undefined : '3 4'} />
-            <text x={PL - 6} y={+y + 3.5} textAnchor="end" fontSize={10} fill="#94a3b8">{fmtWalletCost(max * f)}</text>
+            <text x={PL - 6} y={+y + 3.5} textAnchor="end" fontSize={10} fill="#94a3b8">{fmtCost(max * f)}</text>
           </g>
         )
       })}
       {daily.map((d) => {
         const h = (d.cost / max) * ih
         const x = PL + daily.indexOf(d) * bw
-        const tip = `${d.date}\n消耗 ¥${fmtWalletCost(d.cost)} · Token ${fmtNum(d.tokens)}\n请求 ${fmtNum(d.requests)} 次`
+        const tip = `${d.date}\n消耗 ¥${fmtCost(d.cost)} · Token ${fmtNum(d.tokens)}\n请求 ${fmtNum(d.requests)} 次`
         return <rect key={d.date} x={(x + 1).toFixed(1)} y={(PT + (ih - h)).toFixed(1)} width={Math.max(1, bw - 3).toFixed(1)} height={Math.max(0, h).toFixed(1)} rx={2.5} fill="url(#cost-bar-grad)"><title>{tip}</title></rect>
       })}
       {[0, Math.floor(daily.length / 2), daily.length - 1].map((i) => {
@@ -109,7 +98,7 @@ export default function Wallet() {
     mutationFn: async (c: string) => await api<{ amount?: number; balance?: number }>('POST', '/api/users/me/redemptions', { code: c }),
     onSuccess: (r) => {
       if (r.ok) {
-        sonnerToast.success(`充值成功 +¥${fmtWalletCost(r.data.amount)},当前余额 ¥${fmtWalletCost(r.data.balance)}`)
+        sonnerToast.success(`充值成功 +¥${fmtCost(r.data.amount)},当前余额 ¥${fmtCost(r.data.balance)}`)
         setCode('')
         void qc.invalidateQueries({ queryKey: ['wallet'] })
       } else sonnerToast.error(errMsg(r) || '兑换失败')
@@ -126,10 +115,10 @@ export default function Wallet() {
       {w && (
         <>
           <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
-            <Stat icon={Coins} value={`¥${fmtWalletCost(w.balance ?? 0)}`} label="当前余额" color="#6366f1" />
-            <Stat icon={CircleDollarSign} value={`¥${fmtWalletCost(w.today.cost)}`} label={`今日消耗 (UTC) · ${fmtNum(w.today.requests)} 次`} color="#f43f5e" />
-            <Stat icon={CircleDollarSign} value={`¥${fmtWalletCost(w.week.cost)}`} label={`近 7 天消耗 (UTC) · ${fmtNum(w.week.requests)} 次`} color="#f97316" />
-            <Stat icon={CircleDollarSign} value={`¥${fmtWalletCost(w.month.cost)}`} label={`近 30 天消耗 (UTC) · ${fmtNum(w.month.requests)} 次 · ${fmtNum(w.month.tokens)} tokens`} color="#14b8a6" />
+            <Stat icon={Coins} value={`¥${fmtCost(w.balance ?? 0)}`} label="当前余额" color="#6366f1" />
+            <Stat icon={CircleDollarSign} value={`¥${fmtCost(w.today.cost)}`} label={`今日消耗 (UTC) · ${fmtNum(w.today.requests)} 次`} color="#f43f5e" />
+            <Stat icon={CircleDollarSign} value={`¥${fmtCost(w.week.cost)}`} label={`近 7 天消耗 (UTC) · ${fmtNum(w.week.requests)} 次`} color="#f97316" />
+            <Stat icon={CircleDollarSign} value={`¥${fmtCost(w.month.cost)}`} label={`近 30 天消耗 (UTC) · ${fmtNum(w.month.requests)} 次 · ${fmtNum(w.month.tokens)} tokens`} color="#14b8a6" />
           </div>
           <Card>
             <CardContent className="flex flex-col items-center gap-4 p-5 sm:flex-row">
@@ -165,7 +154,7 @@ export default function Wallet() {
                         <div key={m.model}>
                           <div className="mb-1 flex justify-between gap-2.5 text-xs">
                             <code className="truncate">{m.model}</code>
-                            <span className="shrink-0 text-muted-foreground">¥{fmtWalletCost(m.cost)} · {fmtNum(m.requests)} 次</span>
+                            <span className="shrink-0 text-muted-foreground">¥{fmtCost(m.cost)} · {fmtNum(m.requests)} 次</span>
                           </div>
                           <div className="h-2 overflow-hidden rounded-full bg-muted">
                             <div className="h-full rounded-full bg-gradient-to-r from-rose-500 to-orange-500" style={{ width: `${((m.cost / max) * 100).toFixed(1)}%` }} />

@@ -2,6 +2,7 @@
 import { useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { api, type Page } from '@/lib/api'
+import { fmtPrice } from '@/lib/utils'
 import { useAuth } from '@/lib/auth'
 import { sonnerToast } from '@/lib/toast'
 import { Badge } from '@/components/ui/badge'
@@ -70,11 +71,6 @@ function healthPct(p: ProviderRow, h?: HealthRow): number {
   if (k === 'limited') return 50
   if (k === 'bad') return 0
   return 0
-}
-
-function fmtPrice(n: number | null | undefined): string {
-  if (n == null || !Number.isFinite(n)) return '—'
-  return n.toLocaleString('zh-CN', { maximumFractionDigits: 4 })
 }
 
 export default function Models() {

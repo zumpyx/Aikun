@@ -3,7 +3,7 @@
 import { useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { api, errMsg, type Page } from '@/lib/api'
-import { fmtCost, fmtTime } from '@/lib/utils'
+import { fmtCost, fmtPrice, fmtTime, roundTo } from '@/lib/utils'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
@@ -44,9 +44,9 @@ function PriceModal({ open, onOpenChange, editing }: { open: boolean; onOpenChan
     try {
       const body = {
         model: model.trim(),
-        prompt_price: parseFloat(prompt) || 0,
-        completion_price: parseFloat(completion) || 0,
-        cached_price: cached.trim() === '' ? null : parseFloat(cached) || 0,
+        prompt_price: roundTo(parseFloat(prompt) || 0, 1),
+        completion_price: roundTo(parseFloat(completion) || 0, 1),
+        cached_price: cached.trim() === '' ? null : roundTo(parseFloat(cached) || 0, 1),
       }
       const r = editing ? await api('PATCH', `/api/prices/${editing.id}`, body) : await api('POST', '/api/prices', body)
       if (r.ok) {
@@ -63,9 +63,9 @@ function PriceModal({ open, onOpenChange, editing }: { open: boolean; onOpenChan
       <DialogContent title={editing ? '编辑价格' : '添加价格'}>
         <form className="space-y-3.5" onSubmit={(e) => { e.preventDefault(); void save() }}>
           <div className="space-y-1.5"><Label>模型</Label><Input value={model} onChange={(e) => setModel(e.target.value)} placeholder="gpt-4 或 gpt-*" /></div>
-          <div className="space-y-1.5"><Label>输入价(元/1M tokens)</Label><Input type="number" min={0} step="any" value={prompt} onChange={(e) => setPrompt(e.target.value)} /></div>
-          <div className="space-y-1.5"><Label>输出价(元/1M tokens)</Label><Input type="number" min={0} step="any" value={completion} onChange={(e) => setCompletion(e.target.value)} /></div>
-          <div className="space-y-1.5"><Label>缓存价(元/1M tokens,留空按输入价)</Label><Input type="number" min={0} step="any" value={cached} onChange={(e) => setCached(e.target.value)} /></div>
+          <div className="space-y-1.5"><Label>输入价(元/1M tokens,最多 1 位小数)</Label><Input type="number" min={0} step="0.1" value={prompt} onChange={(e) => setPrompt(e.target.value)} /></div>
+          <div className="space-y-1.5"><Label>输出价(元/1M tokens,最多 1 位小数)</Label><Input type="number" min={0} step="0.1" value={completion} onChange={(e) => setCompletion(e.target.value)} /></div>
+          <div className="space-y-1.5"><Label>缓存价(元/1M tokens,留空按输入价)</Label><Input type="number" min={0} step="0.1" value={cached} onChange={(e) => setCached(e.target.value)} /></div>
           <div className="flex justify-end gap-2 pt-2">
             <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>取消</Button>
             <Button type="submit" disabled={busy}>{editing ? '保存' : '创建'}</Button>
@@ -129,9 +129,9 @@ export default function Billing() {
                 {(prices.data ?? []).map((p) => (
                   <TR key={p.id}>
                     <TD><strong>{p.model}</strong></TD>
-                    <TD>{fmtCost(p.prompt_price)}</TD>
-                    <TD>{fmtCost(p.completion_price)}</TD>
-                    <TD>{p.cached_price == null ? <span className="text-muted-foreground">同输入价</span> : fmtCost(p.cached_price)}</TD>
+                    <TD>{fmtPrice(p.prompt_price)}</TD>
+                    <TD>{fmtPrice(p.completion_price)}</TD>
+                    <TD>{p.cached_price == null ? <span className="text-muted-foreground">同输入价</span> : fmtPrice(p.cached_price)}</TD>
                     <TD className="text-xs text-muted-foreground">{fmtTime(p.updated_at)}</TD>
                     <TD>
                       <div className="flex gap-1.5">

@@ -1175,7 +1175,7 @@ impl ChannelStore for PgChannels {
         let offset_param = bindings.push(offset);
         let sql = format!(
             "SELECT {MODEL_HEALTH_COLUMNS}, count(*) OVER () AS total FROM model_health {where_clause}
-             ORDER BY provider_id, model LIMIT ${limit_param} OFFSET ${offset_param}"
+             ORDER BY provider_id, model COLLATE \"C\" LIMIT ${limit_param} OFFSET ${offset_param}"
         );
         let rows = self
             .pool
@@ -1471,7 +1471,7 @@ impl ChannelStore for PgChannels {
         };
         let sql = format!(
             "SELECT *, count(*) OVER () AS total FROM providers {where_clause}
-             ORDER BY priority DESC, name, id LIMIT ${limit_param} OFFSET ${offset_param}"
+             ORDER BY priority DESC, name COLLATE \"C\", id LIMIT ${limit_param} OFFSET ${offset_param}"
         );
         let rows = self
             .pool

@@ -259,10 +259,11 @@ impl AdminBillingService {
 
     // ---------- 校验/映射助手(迁自旧 handler,纯函数) ----------
 
-    /// 元 → 微元,四舍五入(镜像 `aikun/src/billing/mod.rs::yuan_to_micro`,
-    /// 依赖纯净度约束下本 crate 复制这 2 行,store 收编时统一)。
+    /// 元 → 微元。界面上的金额最多 4 位小数,这里按 4 位四舍五入后再折算:
+    /// 12.345678 → 12.3457 元 = 12_345_700 微元,不足 0.0001 元的按 0 处理。
+    /// (按量计费折算走 `aikun/src/billing/mod.rs::yuan_to_micro`,精度到 1 微元,不改。)
     fn yuan_to_micro(yuan: f64) -> i64 {
-        (yuan * 1_000_000.0).round() as i64
+        ((yuan * 10_000.0).round() * 100.0) as i64
     }
 
     /// 微元 → 元(镜像 `micro_to_yuan`;整除 1e6 在 f64 下精确)。
@@ -459,12 +460,12 @@ impl AdminBillingService {
             ));
         }
         let amount_micro = Self::yuan_to_micro(body.amount);
-        // ……且不低于最小记账单位(0.000001 元;更小值四舍五入后变 0)
+        // ……且不低于最小记账单位(0.0001 元;更小值按 4 位四舍五入后变 0)
         if amount_micro == 0 {
             return AdminAdjustUserBalanceResponse::BadRequest(problem(
                 400,
                 "invalid_amount",
-                "amount 过小,低于最小记账单位(0.000001 元)",
+                "amount 过小,低于最小记账单位(0.0001 元)",
             ));
         }
         // 正=充值负=扣减(与旧实现同以微元符号判)
@@ -758,7 +759,7 @@ impl AdminBillingService {
             return AdminCreateRedemptionCodesResponse::BadRequest(problem(
                 400,
                 "invalid_amount",
-                "amount 低于最小记账单位(0.000001 元)",
+                "amount 低于最小记账单位(0.0001 元)",
             ));
         }
         let batch = body.batch.trim().to_string();

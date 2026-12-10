@@ -650,9 +650,9 @@ async fn redeem_full_flow_and_wallet() {
         .unwrap();
     assert_eq!(r.json::<Value>().await.unwrap()["balance"], 10.0);
 
-    // 今日一条消费明细:预充 140 微元再请求,消费后余额恰好回到 10 元
-    //(钱包断言保持精确口径)
-    app.adjust_balance(&user.id, 0.00014).await;
+    // 今日一条消费明细:本次请求花 140 微元。调账按 4 位小数落地,充不进 0.00014,
+    // 故预充 0.0002 元,消费后余额 = 10 + 0.0002 - 0.00014 元(钱包断言保持精确口径)
+    app.adjust_balance(&user.id, 0.0002).await;
     let resp = client
         .post(format!("{}/v1/chat/completions", app.base))
         .bearer_auth(&user.api_key)
@@ -671,7 +671,10 @@ async fn redeem_full_flow_and_wallet() {
         .unwrap();
     assert_eq!(r.status(), 200);
     let w: Value = r.json().await.unwrap();
-    assert_eq!(w["balance"], 10.0);
+    assert!(
+        (w["balance"].as_f64().unwrap() - (10.0 + 0.0002 - 0.00014)).abs() < 1e-12,
+        "余额应为 10 + 预充 0.0002 - 消费 0.00014:{w}"
+    );
     assert!((w["today"]["cost"].as_f64().unwrap() - 0.00014).abs() < 1e-12);
     assert!((w["month"]["cost"].as_f64().unwrap() - 0.00014).abs() < 1e-12);
     assert_eq!(w["today"]["requests"], 1);
@@ -715,7 +718,14 @@ async fn redeem_full_flow_and_wallet() {
         .await
         .unwrap();
     assert_eq!(r.status(), 201);
-    assert_eq!(r.json::<Value>().await.unwrap()["balance"], 20.0);
+    // 余额 = 10(首码)+ 0.0002(预充)- 0.00014(消费)+ 10(第二张码)
+    let balance = r.json::<Value>().await.unwrap()["balance"]
+        .as_f64()
+        .unwrap();
+    assert!(
+        (balance - (20.0 + 0.0002 - 0.00014)).abs() < 1e-12,
+        "余额应为 {balance}"
+    );
 
     // 防爆破:同用户 10 分钟 5 次失败 → 第 6 次 429 rate_limited + Retry-After
     for i in 0..5 {

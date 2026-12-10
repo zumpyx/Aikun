@@ -2,7 +2,7 @@
 import { useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { api, errMsg, type Page } from '@/lib/api'
-import { copyText, fmtCost, fmtNum, fmtTime } from '@/lib/utils'
+import { copyText, fmtCost, fmtNum, fmtTime, roundTo } from '@/lib/utils'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
@@ -172,7 +172,8 @@ function AdjustModal({ user, onOpenChange }: { user: UserRow; onOpenChange: (v: 
   const [note, setNote] = useState('')
   const [busy, setBusy] = useState(false)
   const submit = async () => {
-    const v = parseFloat(amount)
+    // 后端按 4 位小数落地,这里先收敛,免得输入 12.345678 保存回来变成 12.3457
+    const v = roundTo(parseFloat(amount), 4)
     if (!Number.isFinite(v) || v === 0) return sonnerToast.error('请输入非零金额(正=充值,负=扣减)')
     setBusy(true)
     try {
@@ -190,7 +191,7 @@ function AdjustModal({ user, onOpenChange }: { user: UserRow; onOpenChange: (v: 
     <Dialog open onOpenChange={onOpenChange}>
       <DialogContent title={`调账 — ${user.username}(当前 ¥${fmtCost(user.balance ?? 0)})`}>
         <form className="space-y-3.5" onSubmit={(e) => { e.preventDefault(); void submit() }}>
-          <div className="space-y-1.5"><Label>金额(元,正=充值 recharge,负=扣减 adjust)</Label><Input type="number" step="0.000001" value={amount} onChange={(e) => setAmount(e.target.value)} placeholder="10 或 -5" /></div>
+          <div className="space-y-1.5"><Label>金额(元,正=充值 recharge,负=扣减 adjust)</Label><Input type="number" step="0.0001" value={amount} onChange={(e) => setAmount(e.target.value)} placeholder="10 或 -5" /></div>
           <div className="space-y-1.5"><Label>备注(可选)</Label><Input value={note} onChange={(e) => setNote(e.target.value)} placeholder="调账原因" /></div>
           <div className="flex justify-end gap-2 pt-2">
             <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>取消</Button>

@@ -3,7 +3,7 @@
 import { useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { api, errMsg, type Page } from '@/lib/api'
-import { copyText, fmtCost, fmtTime } from '@/lib/utils'
+import { copyText, fmtCost, fmtTime, roundTo } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
 import { Dialog, DialogContent } from '@/components/ui/dialog'
@@ -43,7 +43,7 @@ function GenerateModal({ open, onOpenChange }: { open: boolean; onOpenChange: (v
     try {
       const body: Record<string, unknown> = {
         count: parseInt(count, 10) || 0,
-        amount: parseFloat(amount) || 0,
+        amount: roundTo(parseFloat(amount) || 0, 4),
         batch: batch.trim(),
         note: note.trim(),
       }
@@ -79,7 +79,7 @@ function GenerateModal({ open, onOpenChange }: { open: boolean; onOpenChange: (v
       <DialogContent title="批量生成兑换码">
         <form className="space-y-3.5" onSubmit={(e) => { e.preventDefault(); void generate() }}>
           <div className="space-y-1.5"><Label>数量(1-500)</Label><Input type="number" min={1} max={500} step={1} value={count} onChange={(e) => setCount(e.target.value)} /></div>
-          <div className="space-y-1.5"><Label>单张面值(元)</Label><Input type="number" min={0} step="any" value={amount} onChange={(e) => setAmount(e.target.value)} placeholder="如 10" /></div>
+          <div className="space-y-1.5"><Label>单张面值(元,最多 4 位小数)</Label><Input type="number" min={0} step="0.0001" value={amount} onChange={(e) => setAmount(e.target.value)} placeholder="如 10" /></div>
           <div className="space-y-1.5"><Label>批次名</Label><Input value={batch} onChange={(e) => setBatch(e.target.value)} placeholder="如 2026-08 活动" /></div>
           <div className="space-y-1.5"><Label>过期时间(UTC,留空永不过期)</Label><Input type="date" value={expires} onChange={(e) => setExpires(e.target.value)} /></div>
           <div className="space-y-1.5"><Label>备注(可选)</Label><Input value={note} onChange={(e) => setNote(e.target.value)} placeholder="仅管理员可见" /></div>

@@ -673,7 +673,7 @@ async fn balance_adjust_records_transaction_atomically() {
         "时间应 RFC3339(语义 #9):{items:?}"
     );
 
-    // 非法金额:0 与低于最小记账单位(1 微元)→ 400 invalid_amount
+    // 非法金额:0 与低于最小记账单位(0.0001 元)→ 400 invalid_amount
     let zero = client
         .post(format!(
             "{}/api/users/{}/balance-transactions",

@@ -536,8 +536,8 @@ async fn insufficient_balance_rejected_with_402() {
     let body: Value = resp.json().await.unwrap();
     assert_eq!(body["error"]["type"], "insufficient_quota");
 
-    // 充值(1 微元)后恢复 200
-    app.adjust_balance(&user.id, 0.000001).await;
+    // 充值 0.0001 元(调账按 4 位小数落地,这是最小可入账金额)后恢复 200
+    app.adjust_balance(&user.id, 0.0001).await;
     let resp = chat_completions(&app, &user.api_key).await;
     assert_eq!(resp.status(), 200);
 }

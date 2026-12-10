@@ -141,7 +141,7 @@ pub trait BillingStore: Send + Sync {
     /// 删除价格;返回是否删除。
     async fn delete_price(&self, model: &str) -> Result<bool, StoreError>;
 
-    /// 价格列表(ORDER BY model),返回 (total, 页)。
+    /// 价格列表(ORDER BY model 字节序),返回 (total, 页)。
     async fn list_prices(
         &self,
         limit: i64,
@@ -286,7 +286,7 @@ pub trait BillingStore: Send + Sync {
     /// 今日请求数(admin global-stats 的第四项)。
     async fn requests_today(&self) -> Result<i64, StoreError>;
 
-    /// 价格表全量记录(admin 计费页:含 id 与时间戳,ORDER BY model)。
+    /// 价格表全量记录(admin 计费页:含 id 与时间戳,ORDER BY model 字节序)。
     async fn list_price_records(&self) -> Result<Vec<PriceRecordRow>, StoreError>;
 
     /// 插入价格行(model 撞 unique 索引 → Err,消息含
@@ -865,7 +865,7 @@ impl BillingStore for PgBilling {
             &client,
             PRICE_COLS,
             "FROM model_prices",
-            "ORDER BY model, id",
+            "ORDER BY model COLLATE \"C\", id",
             &[],
             (limit, offset),
             price_rule,
@@ -1684,7 +1684,9 @@ impl BillingStore for PgBilling {
             .client()
             .await?
             .query(
-                &format!("SELECT {PRICE_RECORD_COLS} FROM model_prices ORDER BY model, id"),
+                &format!(
+                    "SELECT {PRICE_RECORD_COLS} FROM model_prices ORDER BY model COLLATE \"C\", id"
+                ),
                 &[],
             )
             .await?;
