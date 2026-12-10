@@ -56,6 +56,10 @@ pub struct Provider {
     /// 余额查询地址。空 = 该渠道不支持查余额。
     #[serde(default)]
     pub balance_url: String,
+    /// 账号信息里解析出的可用积分(workbuddy / qoder 这类订阅渠道)。
+    /// None = 没抓过账号信息,不参与积分闸门。
+    #[serde(default)]
+    pub credit_balance: Option<f64>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -227,6 +231,7 @@ pub(crate) mod tests {
             anthropic_base_url: String::new(),
             api_key: "k".into(),
             key_decrypt_failed: false,
+            credit_balance: None,
             models: "[]".into(),
             priority: 0,
             weight: 1.0,

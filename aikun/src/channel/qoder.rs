@@ -1198,9 +1198,19 @@ async fn with_token(
 async fn account_info(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    method: axum::http::Method,
 ) -> Result<Json<Value>, (axum::http::StatusCode, Json<Value>)> {
+    // GET = 读上次落库的结果(详情页打开就显示,不必再打上游);
+    // POST = 刷新:实时抓一次并落库。从没抓过时 GET 也顺带抓一次。
+    if method == axum::http::Method::GET
+        && let Some(saved) = crate::channel::account_info::saved(&state, &id).await
+    {
+        return Ok(Json(saved));
+    }
     let (_pid, token, client) = with_token(&state, &id).await?;
-    Ok(Json(account_snapshot(&client, &token).await))
+    let info = account_snapshot(&client, &token).await;
+    crate::channel::account_info::save(&state, &id, "qoder", &info).await;
+    Ok(Json(info))
 }
 
 async fn claim_handler(

@@ -901,6 +901,7 @@ mod tests {
 
     fn transport_test_provider() -> crate::models::Provider {
         crate::models::Provider {
+            credit_balance: None,
             id: "p".into(),
             name: "p".into(),
             provider_type: "openai".into(),

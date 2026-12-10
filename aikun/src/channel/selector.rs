@@ -84,9 +84,20 @@ fn weighted_pick(candidates: &[&Provider]) -> Option<Provider> {
 /// 逐行解密全部渠道;快照持有密文,选中后解一次)。
 fn pinned_usable(p: &Provider, exclude: &HashSet<String>, cipher: &KeyCipher) -> bool {
     p.health_status != "unhealthy"
+        && !credit_exhausted(p)
         && !exclude.contains(&p.id)
         && !(p.api_key.starts_with(crate::crypto::ENC_PREFIX)
             && cipher.decrypt(&p.api_key).is_none())
+}
+
+/// 订阅型渠道(WorkBuddy / Qoder)的可用积分下限。账号信息抓到的余额低于它
+/// 就不再参与选路——余额见底还在跑,平台会按刷号处理封禁。
+pub const MIN_CREDITS: f64 = 100.0;
+
+/// 积分是否已经见底。None(还没抓过账号信息)不算见底,否则新加的渠道永远选不上。
+pub fn credit_exhausted(p: &Provider) -> bool {
+    matches!(p.channel_kind.trim(), "workbuddy" | "qoder")
+        && p.credit_balance.is_some_and(|c| c < MIN_CREDITS)
 }
 
 /// Select the best provider for a given model, excluding already-tried ones.
@@ -168,12 +179,21 @@ pub async fn select_provider(
         .copied()
         .map(|e| &e.provider)
         .filter(|p| p.health_status != "unhealthy")
+        // 积分见底的订阅渠道直接跳过(见 credit_exhausted)。
+        .filter(|p| !credit_exhausted(p))
         .collect();
 
     if healthy.is_empty() {
         // Fall back to any active provider even if unhealthy — still using
         // weighted scoring instead of always picking the first one.
-        let active: Vec<&Provider> = candidates.iter().copied().map(|e| &e.provider).collect();
+        // 积分见底的渠道不参与兜底:兜底是「健康态不好也先用着」,不是
+        // 「余额见底也继续刷」——后者会被平台封号。
+        let active: Vec<&Provider> = candidates
+            .iter()
+            .copied()
+            .map(|e| &e.provider)
+            .filter(|p| !credit_exhausted(p))
+            .collect();
         return weighted_pick(&active).map(|p| decrypt_provider(&p, cipher));
     }
 
@@ -464,6 +484,7 @@ mod tests {
 
     fn provider(models: &str, mapping: &str) -> Provider {
         Provider {
+            credit_balance: None,
             id: "p".into(),
             name: "p".into(),
             provider_type: "openai".into(),

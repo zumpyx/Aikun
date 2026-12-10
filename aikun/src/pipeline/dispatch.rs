@@ -181,6 +181,7 @@ mod tests {
 
     fn provider_with_protocols(protocols: &str, provider_type: &str) -> crate::models::Provider {
         crate::models::Provider {
+            credit_balance: None,
             id: "p".into(),
             name: "p".into(),
             provider_type: provider_type.into(),

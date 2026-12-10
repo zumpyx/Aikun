@@ -2525,7 +2525,14 @@ async fn minimax_provider_token(
 async fn minimax_account_info(
     axum::extract::State(state): axum::extract::State<AppState>,
     axum::extract::Path(id): axum::extract::Path<String>,
+    method: axum::http::Method,
 ) -> Result<axum::Json<serde_json::Value>, MinimaxError> {
+    // GET = 上次落库的结果;POST = 刷新并落库。
+    if method == axum::http::Method::GET
+        && let Some(saved) = crate::channel::account_info::saved(&state, &id).await
+    {
+        return Ok(axum::Json(saved));
+    }
     let (token, client, region) = minimax_provider_token(&state, &id).await?;
     let info = crate::channel::minimax_code::account_info(&client, &token, region).await;
     if let Some(models) = info.get("models").and_then(|m| m.as_array()) {
@@ -2557,6 +2564,7 @@ async fn minimax_account_info(
             let _ = state.store.channels.update_provider(&id, patch).await;
         }
     }
+    crate::channel::account_info::save(&state, &id, "minimax-code", &info).await;
     Ok(axum::Json(info))
 }
 

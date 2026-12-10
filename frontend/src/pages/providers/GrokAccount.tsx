@@ -4,6 +4,7 @@
 // 档位与计费口径对照 chenyme/grok2api 的 cli/billing.go 与官方
 // xai-org/grok-build 的 agent/subscription_check.rs。
 import { Badge } from '@/components/ui/badge'
+import { InfoBody } from '@/components/InfoView'
 import {
   PanelHeader, RawFacts, RELOGIN_HINT, RevokedNotice, SectionErrors, UsedBar,
   errorLines, fmtTime, isRecord, isRevoked, num, str, type AccountPanelError,
@@ -103,7 +104,7 @@ export function GrokAccountPanel({ info, error, busy, onRefresh }: {
           凭证是 OAuth refresh token,access token 由网关自动换发;不要与官方 Grok CLI 共用。
         </p>
       ) : bare ? (
-        <pre className="max-h-48 overflow-auto rounded-md border bg-muted/40 p-2 text-[11px]">{JSON.stringify(info, null, 2)}</pre>
+        <InfoBody data={info} />
       ) : (
         <div className="space-y-2 text-xs">
           {revoked && <RevokedNotice section="Grok Build" />}

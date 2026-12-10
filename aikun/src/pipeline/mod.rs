@@ -506,6 +506,7 @@ mod tests {
 
     fn provider_with_mapping(mapping: &str) -> Provider {
         Provider {
+            credit_balance: None,
             id: "p".into(),
             name: "p".into(),
             provider_type: "openai".into(),

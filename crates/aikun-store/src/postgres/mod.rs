@@ -104,8 +104,14 @@ const MIGRATION_LOCK_CLASS: i32 = 4_242;
 
 /// 版本化迁移:(版本, 文件名, SQL)。只能追加;已发布的文件不能改,
 /// 库内记录着每个迁移的校验和。
-pub const MIGRATIONS: &[(i32, &str, &str)] =
-    &[(1, "0001_init", include_str!("migrations/0001_init.sql"))];
+pub const MIGRATIONS: &[(i32, &str, &str)] = &[
+    (1, "0001_init", include_str!("migrations/0001_init.sql")),
+    (
+        2,
+        "0002_account_info",
+        include_str!("migrations/0002_account_info.sql"),
+    ),
+];
 
 /// 本程序支持的最高 schema 版本(最后一个迁移的版本号)。
 pub const LATEST_SCHEMA_VERSION: i32 = MIGRATIONS[MIGRATIONS.len() - 1].0;

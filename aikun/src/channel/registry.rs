@@ -359,6 +359,7 @@ mod tests {
     fn entry_supports_model_matches_legacy_semantics() {
         let p = |models: &str, mapping: &str| {
             ChannelEntry::new(Provider {
+                credit_balance: None,
                 id: "p".into(),
                 name: "p".into(),
                 provider_type: "openai".into(),
@@ -413,6 +414,7 @@ mod tests {
     fn entry_supports_model_ignores_case() {
         let p = |models: &str, mapping: &str| {
             ChannelEntry::new(Provider {
+                credit_balance: None,
                 id: "p".into(),
                 name: "p".into(),
                 provider_type: "openai".into(),
@@ -458,6 +460,7 @@ mod tests {
     #[test]
     fn canonical_model_resolves_case_variants() {
         let provider = |id: &str, models: &str, mapping: &str| Provider {
+            credit_balance: None,
             id: id.into(),
             name: id.into(),
             provider_type: "openai".into(),
@@ -531,6 +534,7 @@ mod tests {
     #[test]
     fn mirror_ema_matches_sql_formula() {
         let snap = TopologySnapshot::from_providers(vec![Provider {
+            credit_balance: None,
             id: "p".into(),
             name: "p".into(),
             provider_type: "openai".into(),
@@ -594,6 +598,7 @@ mod tests {
     fn max_timeout_and_available_models_from_snapshot() {
         let mk = |id: &str, models: &str, health: &str, timeout: i32| {
             ChannelEntry::new(Provider {
+                credit_balance: None,
                 id: id.into(),
                 name: id.into(),
                 provider_type: "openai".into(),

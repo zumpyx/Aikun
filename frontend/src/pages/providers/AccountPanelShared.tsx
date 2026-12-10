@@ -2,6 +2,7 @@
 // 分节错误、若干卡片)。数据形态见 account-info 契约:某一节的上游请求失败时该节
 // 缺省、对应 *_error 是一句可读中文;凭证作废另见 isRevoked。
 import { Fragment } from 'react'
+import { InfoBody } from '@/components/InfoView'
 import { Button } from '@/components/ui/button'
 
 /** 最近一次拉取失败(non-2xx problem)时的原因与错误码。 */
@@ -172,7 +173,7 @@ export function RawFacts({ title, data }: { title: string; data: unknown }) {
           ))}
         </div>
       )}
-      <pre className="mt-1.5 max-h-48 overflow-auto rounded bg-muted/40 p-2 text-[11px]">{JSON.stringify(data, null, 2)}</pre>
+      <div className="mt-1.5"><InfoBody data={data as Record<string, unknown>} /></div>
     </details>
   )
 }

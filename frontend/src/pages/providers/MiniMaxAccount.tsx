@@ -2,6 +2,7 @@
 // 字段口径对照官方客户端 MiniMax-AI/minimax-code 的
 // account/matrix-account-client.ts(额度)与 shared/daily-signin.ts(签到)。
 import { Badge } from '@/components/ui/badge'
+import { InfoBody } from '@/components/InfoView'
 import { Button } from '@/components/ui/button'
 
 type Remains = Record<string, unknown>
@@ -202,7 +203,7 @@ export function MiniMaxAccountPanel({ info, busy, onCheckin, onRefresh }: {
           点「获取账号信息」从官方拉取身份、额度与签到状态(模型目录会同步到渠道)。每日签到领积分:每天 400,连续第 4、7 天 1000。
         </p>
       ) : !hasAny ? (
-        <pre className="max-h-48 overflow-auto rounded-md border bg-muted/40 p-2 text-[11px]">{JSON.stringify(info, null, 2)}</pre>
+        <InfoBody data={info} />
       ) : (
         <div className="space-y-2 text-xs">
           <ErrorLines info={info} />

@@ -378,6 +378,7 @@ fn oauth_app_and_revoked_shapes() {
 /// 最小渠道行(与其它测试夹具同形)。
 fn bare() -> Provider {
     Provider {
+        credit_balance: None,
         id: "p".into(),
         name: "p".into(),
         provider_type: "openai".into(),
@@ -976,9 +977,13 @@ fn account_info_handler_sections_revoked_and_models_writeback() {
             vec![Reply::ok(json!({"data": [{"id": "grok-4.6"}]}))],
         );
 
-        let Json(info) = account_info_handler(State(state.clone()), Path(p.id.clone()))
-            .await
-            .unwrap();
+        let Json(info) = account_info_handler(
+            State(state.clone()),
+            Path(p.id.clone()),
+            axum::http::Method::POST,
+        )
+        .await
+        .unwrap();
         assert_eq!(info["revoked"], false);
         assert_eq!(info["identity"]["tier"], "supergrok");
         assert_eq!(info["billing"]["usage_percent"], 40.0);
@@ -1007,9 +1012,13 @@ fn account_info_handler_sections_revoked_and_models_writeback() {
         );
 
         // 换发暂时失败:200,revoked=false,各节 *_error 写明(不是 401)
-        let Json(unavailable) = account_info_handler(State(state.clone()), Path(p.id.clone()))
-            .await
-            .unwrap();
+        let Json(unavailable) = account_info_handler(
+            State(state.clone()),
+            Path(p.id.clone()),
+            axum::http::Method::POST,
+        )
+        .await
+        .unwrap();
         assert_eq!(unavailable["revoked"], false);
         assert!(unavailable.get("identity").is_none());
         assert!(
@@ -1022,19 +1031,27 @@ fn account_info_handler_sections_revoked_and_models_writeback() {
         );
 
         // 凭证作废:200 + revoked(不用 401,前端把 401 当会话过期)
-        let Json(revoked) = account_info_handler(State(state.clone()), Path(p.id.clone()))
-            .await
-            .unwrap();
+        let Json(revoked) = account_info_handler(
+            State(state.clone()),
+            Path(p.id.clone()),
+            axum::http::Method::POST,
+        )
+        .await
+        .unwrap();
         assert_eq!(revoked, revoked_account_info());
 
         // 非 Grok 渠道 → 400;渠道不存在 → 404
         let other = seed_provider(&store, "generic", "k", &base, "").await;
-        let err = account_info_handler(State(state.clone()), Path(other.id.clone()))
-            .await
-            .unwrap_err();
+        let err = account_info_handler(
+            State(state.clone()),
+            Path(other.id.clone()),
+            axum::http::Method::POST,
+        )
+        .await
+        .unwrap_err();
         assert_eq!(err.0, StatusCode::BAD_REQUEST);
         assert_eq!(err.1["code"], "invalid_channel_kind");
-        let err = account_info_handler(State(state), Path("nope".into()))
+        let err = account_info_handler(State(state), Path("nope".into()), axum::http::Method::POST)
             .await
             .unwrap_err();
         assert_eq!(err.0, StatusCode::NOT_FOUND);

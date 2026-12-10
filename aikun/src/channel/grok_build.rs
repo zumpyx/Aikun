@@ -1018,7 +1018,14 @@ pub fn parse_billing(body: &Value) -> Value {
 async fn account_info_handler(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    method: axum::http::Method,
 ) -> Result<Json<Value>, Problem> {
+    // GET = 上次落库的结果(详情页打开直接显示);POST = 刷新并落库。
+    if method == axum::http::Method::GET
+        && let Some(saved) = crate::channel::account_info::saved(&state, &id).await
+    {
+        return Ok(Json(saved));
+    }
     let mut p = state
         .store
         .channels
@@ -1070,6 +1077,7 @@ async fn account_info_handler(
         };
         let _ = state.store.channels.update_provider(&id, patch).await;
     }
+    crate::channel::account_info::save(&state, &id, "grok", &info).await;
     Ok(Json(info))
 }
 

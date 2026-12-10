@@ -192,6 +192,21 @@ pub trait ChannelStore: Send + Sync {
     /// (令牌口径同 EMA 写)。
     async fn record_health_ping(&self, id: &str, status: &str) -> Result<(), StoreError>;
 
+    /// 账号信息快照写入(UPSERT),同时把解析出的积分回写 providers.credit_balance
+    /// (选路闸门读这一列)。credits 为 None 时不动该列。
+    async fn upsert_account_info(
+        &self,
+        provider_id: &str,
+        payload: &serde_json::Value,
+        credits: Option<f64>,
+    ) -> Result<(), StoreError>;
+
+    /// 读上次落库的账号信息;没抓过返回 None。
+    async fn find_account_info(
+        &self,
+        provider_id: &str,
+    ) -> Result<Option<AccountInfoRow>, StoreError>;
+
     /// EMA 读侧:请求路径回写前读当前 (latency_ms, error_rate,
     /// consecutive_failures),调用侧按旧 SQL 公式算好新值经
     /// [`ChannelStore::record_channel_result`] 落库(读-算-写两往返,
@@ -458,6 +473,15 @@ pub struct ProviderPatch {
     pub balance_url: Option<String>,
 }
 
+/// 渠道账号信息快照(点「刷新」时写入,详情页直接读)。
+#[derive(Debug, Clone)]
+pub struct AccountInfoRow {
+    pub payload: serde_json::Value,
+    /// 解析出的可用积分;解析不出为 None
+    pub credits: Option<f64>,
+    pub fetched_at: String,
+}
+
 /// 模型级健康行。
 #[derive(Debug, Clone)]
 pub struct ModelHealthRow {
@@ -646,6 +670,7 @@ fn provider_from_row(row: &Row) -> Result<Provider, tokio_postgres::Error> {
         website_url: row.try_get("website_url")?,
         channel_kind: row.try_get("channel_kind")?,
         balance_url: row.try_get("balance_url")?,
+        credit_balance: row.try_get("credit_balance")?,
         created_at: stamp(row, "created_at")?,
         updated_at: stamp(row, "updated_at")?,
     })
@@ -1210,6 +1235,63 @@ impl ChannelStore for PgChannels {
             )
             .await?;
         Ok(())
+    }
+
+    async fn upsert_account_info(
+        &self,
+        provider_id: &str,
+        payload: &serde_json::Value,
+        credits: Option<f64>,
+    ) -> Result<(), StoreError> {
+        // 一条语句完成两件事:快照 UPSERT + 积分回写。分两条语句会在中间失败时
+        // 留下「快照是新的、积分是旧的」,闸门读到旧值。
+        self.pool
+            .client()
+            .await?
+            .execute(
+                "WITH up AS (
+                     INSERT INTO provider_account_info (provider_id, payload, credits, fetched_at)
+                     VALUES ($1, $2, $3, $4)
+                     ON CONFLICT (provider_id) DO UPDATE
+                       SET payload = EXCLUDED.payload,
+                           credits = EXCLUDED.credits,
+                           fetched_at = EXCLUDED.fetched_at
+                     RETURNING provider_id
+                 )
+                 UPDATE providers
+                    SET credit_balance = COALESCE($3, credit_balance),
+                        -- bump updated_at:渠道拓扑快照按 (count, max(updated_at))
+                        -- 判失效,不 bump 的话积分闸门要等下一次拓扑变化才生效
+                        updated_at = $4
+                  WHERE id = $1 AND EXISTS (SELECT 1 FROM up)",
+                &[&provider_id, payload, &credits, &Utc::now()],
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn find_account_info(
+        &self,
+        provider_id: &str,
+    ) -> Result<Option<AccountInfoRow>, StoreError> {
+        let row = self
+            .pool
+            .client()
+            .await?
+            .query_opt(
+                "SELECT payload, credits, fetched_at
+                   FROM provider_account_info WHERE provider_id = $1",
+                &[&provider_id],
+            )
+            .await?;
+        row.map(|r| {
+            Ok(AccountInfoRow {
+                payload: r.try_get("payload")?,
+                credits: r.try_get("credits")?,
+                fetched_at: stamp(&r, "fetched_at")?,
+            })
+        })
+        .transpose()
     }
 
     async fn record_attempt(

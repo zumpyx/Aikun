@@ -6,6 +6,7 @@
 //! `registry` 模块是进程内渠道拓扑快照(roadmap 阶段 3);适配器的类型
 //! 注册表函数在 `aikun_channels::registry`(直接引用,避免与本模块重名)。
 
+pub mod account_info;
 pub mod breaker;
 pub mod grok_build;
 pub mod health;

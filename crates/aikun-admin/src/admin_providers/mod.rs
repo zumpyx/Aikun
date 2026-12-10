@@ -676,6 +676,7 @@ fn fresh_row_from_config(id: &str, config: &ProviderConfig) -> ChannelRow {
         website_url: config.website_url.clone(),
         channel_kind: config.channel_kind.clone(),
         balance_url: config.balance_url.clone(),
+        credit_balance: None,
     }
 }
 
