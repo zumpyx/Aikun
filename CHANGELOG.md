@@ -23,8 +23,11 @@
 - 表结构改为带序号的迁移文件（`migrations/0001_init.sql`），应用记录写进库内的 `schema_migrations`（含校验和）：库比二进制新、或迁移文件被改动过时拒绝启动。
 - `aikun-migrate` 改为 SurrealDB → PostgreSQL（`check` / `export` / `import` / `copy`）；SQLite → SurrealDB 那条老路已删除。设计与验证记录见 `docs/postgres-migration.md`。
 
-### 工程（CI）
+### 工程（部署）
 
+- **`docker-compose.yml` 改成生产部署配置**：网关用 GHCR 上的发布镜像（不在服务器上编译），数据库用官方 `postgres:18` 镜像，两个服务一起起来。数据 bind 挂到 `./pgdata`（不用卷），初始化用 `C.UTF-8` 字节序 + 数据校验和，健康检查通过后网关才启动；PostgreSQL 默认不向宿主机开端口。`env.example` 新增 `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_DB` / `AIKUN_PORT`。
+
+### 工程（CI）
 - **按分支分档跑**：推送到 `dev` 只跑测试；`main`（以及指向 `main` 的 PR）才跑 fmt / clippy / 生成物守卫 / 前端，并在**推送 `main` 时构建并发布镜像**（`latest` + `sha-<短>`）。同一 ref 连续推送会取消上一轮还在排队的 job。带版本号的镜像与多平台二进制仍由 tag 触发的 `release.yml` 产出。
 
 ### 变更（金额与价格的精度）

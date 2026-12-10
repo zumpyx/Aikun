@@ -71,15 +71,16 @@ export AIKUN_DATABASE_URL='postgres://用户:口令@127.0.0.1:5432/aikun'
 
 ### 3. Docker 部署(可选)
 
-镜像发布在 GHCR(`ghcr.io/zumpyx/aikun`),多架构(linux/amd64、linux/arm64),约 20MB:
+镜像发布在 GHCR(`ghcr.io/zumpyx/aikun`),多架构(linux/amd64、linux/arm64),约 20MB。`docker-compose.yml` 就是生产部署配置:**网关用发布的轻量镜像,数据库用官方 `postgres:18` 镜像**,两个服务一起起来。
 
 ```bash
-# 方式一:docker compose(推荐)——复制 env.example 为 .env,设置 AIKUN_JWT_SECRET 和
-#        AIKUN_DATABASE_URL(指向你的 PostgreSQL),然后:
-docker compose up -d
+# 方式一:docker compose(推荐)——复制 env.example 为 .env,设置 AIKUN_JWT_SECRET 与
+#        POSTGRES_PASSWORD,然后:
+mkdir -p pgdata && sudo chown 999:999 pgdata && chmod 700 pgdata   # 数据目录,属主与镜像里的 postgres 一致
+docker compose pull && docker compose up -d
 docker logs aikun   # 首次启动查看随机 admin 密码
 
-# 方式二:纯 docker
+# 方式二:纯 docker(数据库自备)
 docker run -d --name aikun --restart unless-stopped \
   -p 3001:3000 \
   -e AIKUN_JWT_SECRET=$(openssl rand -hex 32) \
@@ -87,7 +88,13 @@ docker run -d --name aikun --restart unless-stopped \
   ghcr.io/zumpyx/aikun:latest
 ```
 
-容器内配置通过 `AIKUN_*` 环境变量注入(见下方配置表)。数据库是 PostgreSQL,镜像里不带数据库也不带数据目录,连接串指向你自己的实例。容器默认监听 `0.0.0.0:3000`,宿主机端口改 `docker-compose.yml` 端口映射左侧即可。本地构建镜像:`docker compose build`(镜像同时内置 `aikun-migrate`,供从 SurrealDB 升级时搬迁存量数据)。
+compose 里的两个服务:
+
+- `postgres`:`postgres:18`,数据 bind 挂到 `./pgdata`(不用卷,备份直接拷目录或用 `pg_dump`),`C.UTF-8` 字节序与数据校验和,健康检查通过后网关才启动;默认不对宿主机开 5432,需要外部客户端时在 compose 里放开并只绑 `127.0.0.1`。
+- `aikun`:GHCR 上的发布镜像,不在服务器上编译;`AIKUN_DATABASE_URL` 由 compose 按服务名拼装(容器内连 `postgres:5432`),`.env` 里的本地开发值不生效。宿主机端口改 `AIKUN_PORT`。
+
+容器内配置通过 `AIKUN_*` 环境变量注入(见下方配置表)。数据库不在镜像里,纯 `docker run` 时连接串指向你自己的实例。容器默认监听 `0.0.0.0:3000`。本地构建镜像:`docker compose build`(镜像同时内置 `aikun-migrate`,供从 SurrealDB 升级时搬迁存量数据)。
+
 
 配置加载口径:**裸机启动自动加载工作目录的 `.env`;Docker 部署经 compose 的 `env_file: .env` 注入容器**(也可直接写在 compose 的 `environment` 里,同名项 `environment` 优先)。
 

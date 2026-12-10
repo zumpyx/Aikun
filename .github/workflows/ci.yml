@@ -20,10 +20,10 @@ concurrency:
 
 jobs:
   # 唯一的常跑 job。dev 推送只看这个。
+  # 跑在宿主机而不是 zigbuild 容器里:省掉每次拉容器、在容器里用 rustup 装工具链。
+  # 测试编的是宿主目标,不需要 zig / musl 工具链。
   test:
     runs-on: ubuntu-latest
-    # 与 release.yml 同一工具链容器,避免环境差异
-    container: ghcr.io/rust-cross/cargo-zigbuild:0.23.0
     services:
       postgres:
         image: postgres:18
@@ -31,6 +31,8 @@ jobs:
         env:
           POSTGRES_PASSWORD: postgres
           POSTGRES_DB: aikun_test
+        ports:
+          - 5432:5432
         # 建库完成(容器健康)之前,任务不会开始。
         options: >-
           --health-cmd "pg_isready -U postgres -d aikun_test"
@@ -38,25 +40,26 @@ jobs:
           --health-timeout 5s
           --health-retries 10
     env:
-      # 任务跑在容器里,服务主机名是 service 名,不是 127.0.0.1。
-      AIKUN_TEST_DATABASE_URL: postgres://postgres:postgres@postgres:5432/aikun_test
+      AIKUN_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/aikun_test
     steps:
       - uses: actions/checkout@v5
 
-      # zigbuild 镜像 tag 不含 Rust 版本,0.23.0–0.24.1 全部只捆绑 1.93;
-      # 代码在钉版工具链上开发和验证,CI、发布镜像、本地三者用同一个版本。
-      - name: Pin Rust toolchain (1.100.0)
-        run: |
-          rustup toolchain install 1.100.0 --profile minimal
-          rustup default 1.100.0
-          rustc --version
+      # 钉版工具链:CI、发布镜像、本地三者同一个版本
+      - uses: dtolnay/rust-toolchain@1.100.0
 
-      - name: Install Node.js
-        run: |
-          arch=$(uname -m)
-          case "$arch" in x86_64) n=x64 ;; aarch64) n=arm64 ;; *) exit 1 ;; esac
-          curl -fsSL "https://nodejs.org/dist/v22.14.0/node-v22.14.0-linux-${n}.tar.xz" | tar -xJ -C /usr/local --strip-components=1
-          node -v && npm -v
+      # build.rs 要跑 npm run build 把前端嵌进二进制
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      # build.rs 只在 node_modules 缺失时 npm ci;缓存住就不用每次装
+      - name: Cache frontend deps
+        uses: actions/cache@v4
+        with:
+          path: frontend/node_modules
+          key: node-modules-${{ hashFiles('frontend/package-lock.json') }}
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2

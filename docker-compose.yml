@@ -1,36 +1,69 @@
-# Aikun — 轻量 AI 网关
+# Aikun — 生产部署:轻量网关镜像(GHCR 发布版)+ 官方 PostgreSQL 镜像
+#
 # 用法:
-#   1. 复制 env.example 为 .env,设置 AIKUN_JWT_SECRET(必须)和
-#      AIKUN_DATABASE_URL(指向你的 PostgreSQL,必须)
-#   2. docker compose up -d
-#   3. 首次启动日志会打印随机生成的 admin 密码:docker logs aikun
+#   1. cp env.example .env,至少设置 AIKUN_JWT_SECRET 与 POSTGRES_PASSWORD
+#      (两者都用 openssl rand -hex 32 生成)
+#   2. 准备数据目录:id 与官方镜像里的 postgres 用户一致
+#        mkdir -p pgdata && sudo chown 999:999 pgdata && chmod 700 pgdata
+#   3. docker compose pull && docker compose up -d
+#   4. 首次启动日志会打印随机生成的 admin 密码:docker logs aikun
+#
+# 数据放在同目录的 ./pgdata(bind 挂载,不用卷),备份直接拷这个目录或用 pg_dump。
+# 库里没有 TLS:请同机部署,或只在可信网络里暴露 5432。
+name: aikun
+
 services:
+  postgres:
+    image: postgres:18
+    container_name: aikun-postgres
+    restart: unless-stopped
+    # 与 ./pgdata 的属主一致;官方镜像默认就是 postgres(999)
+    user: "999:999"
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-aikun}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?请在 .env 中设置 POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB:-aikun}
+      # 排序规则用内置 C.UTF-8(字节序):与网关里显式的 COLLATE "C" 一致,
+      # 换别的 locale 会让列表顺序随数据库而变。数据校验和默认打开。
+      POSTGRES_INITDB_ARGS: "--locale-provider=builtin --locale=C.UTF-8 --data-checksums"
+    volumes:
+      - ./pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    # 默认不向宿主机开端口:只有 compose 网络里的 aikun 能连。
+    # 需要用图形客户端连进来时再放开,且只绑回环:
+    # ports:
+    #   - "127.0.0.1:5432:5432"
+
   aikun:
-    # 默认拉取 GHCR 发布镜像;本地构建则执行 docker compose build
+    # 用发布出来的轻量镜像(多架构静态二进制 + alpine 基础层),不在服务器上编译
     image: ghcr.io/zumpyx/aikun:latest
-    build: .
     container_name: aikun
     restart: unless-stopped
-    user: "1000:1000"
+    depends_on:
+      postgres:
+        condition: service_healthy
     ports:
-      # 宿主机端口:容器端口;宿主机端口被占用时改左边
-      - "3001:3000"
-    # 同目录 .env 中的 AIKUN_* 变量注入容器;与下方 environment 共存,
-    # environment 里的同名项优先级更高。
+      # 宿主机端口:容器端口;宿主机端口被占用时改 AIKUN_PORT
+      - "${AIKUN_PORT:-3001}:3000"
+    # 同目录 .env 里的 AIKUN_* 变量注入容器;下面 environment 同名项优先级更高
     env_file:
       - .env
     environment:
-      # compose 插值也会读取同目录 .env;:? 表示未设置时直接报错拒绝启动
       AIKUN_JWT_SECRET: ${AIKUN_JWT_SECRET:?请在 .env 中设置 AIKUN_JWT_SECRET}
-      # 容器内网络/存储拓扑固定,不能沿用 .env 里的本地开发值
-      # (environment 优先级高于 env_file,这里强制覆盖):
+      # 容器内网络拓扑固定,不能沿用 .env 里的本地开发值:
       # 必须监听 0.0.0.0 才能接受宿主机端口转发。
-      # 数据库地址用 .env 里的 AIKUN_DATABASE_URL(PostgreSQL),这里不覆盖。
       AIKUN_HOST: 0.0.0.0:3000
-      # 其余配置项见 env.example(全部 AIKUN_ 前缀),写进 .env 即生效,
-      # 也可在这里直接取消注释覆盖:
+      # 连 compose 里的 postgres 服务。口令里的 @ : / ? # 等字符要百分号编码,
+      # 所以口令请用 openssl rand -hex 32 生成(纯十六进制,不用编码)。
+      AIKUN_DATABASE_URL: postgres://${POSTGRES_USER:-aikun}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-aikun}
+      # 表结构在启动时自动迁移;库比程序新时拒绝启动。
+      # 其余配置项见 env.example(全部 AIKUN_ 前缀),写进 .env 即生效。
       # AIKUN_LOG_RETENTION_DAYS: "30"
-      # AIKUN_REQUEST_TIMEOUT_SECS: "120"
       # AIKUN_CORS_ALLOWED_ORIGINS: https://your-domain.example
       # AIKUN_TRUST_X_FORWARDED_FOR: "1"   # 仅当位于反向代理之后
     healthcheck:
