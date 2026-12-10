@@ -72,6 +72,30 @@ pub(crate) enum GatewayError {
     },
 }
 
+/// 上游错误体里的可读消息。多数 OpenAI 兼容上游用 `error.message`;
+/// WorkBuddy / Qoder 这类会把话放在 `displayMsg.zh` / `msg` 里,
+/// 直接取 `error.message` 只能拿到一句 "upstream error"。
+pub(crate) fn upstream_message(body: &serde_json::Value) -> Option<String> {
+    const PATHS: &[&[&str]] = &[
+        &["error", "message"],
+        &["displayMsg", "zh"],
+        &["displayMsg", "en"],
+        &["error_msg"],
+        &["msg"],
+        &["message"],
+    ];
+    PATHS.iter().find_map(|path| {
+        let mut v = body;
+        for key in path.iter() {
+            v = v.get(*key)?;
+        }
+        v.as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    })
+}
+
 impl GatewayError {
     /// 从上游 HTTP 错误构造:按模式整形客户端体并做全出口脱敏(9.8)。
     /// `passthrough` = 字节级透传(上游错误体原样回传,仅脱敏)。
@@ -88,7 +112,18 @@ impl GatewayError {
         let client_body = if passthrough {
             body.clone()
         } else {
-            convert_error(&body, client_protocol)
+            let mut cb = convert_error(&body, client_protocol);
+            // 客户端体里的 message 取的是上游 `error.message`;WorkBuddy / Qoder
+            // 把人话放在 displayMsg / msg 里,缺省时补上,别让用户只看到
+            // "upstream error"。
+            if cb["error"]["message"]
+                .as_str()
+                .is_none_or(|m| m == "upstream error")
+                && let Some(msg) = upstream_message(&body)
+            {
+                cb["error"]["message"] = Value::String(msg);
+            }
+            cb
         };
         // 401/403 的上游消息可能回显渠道凭证(one-api 系常见);request_logs
         // 对终端用户可见(/api/logs 按 user_id 过滤),日志只存通用文案。
@@ -96,10 +131,7 @@ impl GatewayError {
         let log_message = if status == 401 || status == 403 {
             format!("upstream authentication failed ({})", status)
         } else {
-            body["error"]["message"]
-                .as_str()
-                .unwrap_or("upstream error")
-                .to_string()
+            upstream_message(&body).unwrap_or_else(|| "upstream error".to_string())
         };
         Self::Upstream {
             status,

@@ -508,6 +508,126 @@ pub async fn send_chat(
     let chat = build_chat_json(openai_body, key, display, vl, reasoning, max_in);
     let raw = serde_json::to_vec(&chat).unwrap_or_else(|_| b"{}".to_vec());
     let encoded = qoder_encode(&raw);
+
+    // 上游平台按订阅档位排队时会回 200 + 排队信封(isQueued / code 10605),
+    // 不是对话流。按信封里的 retryAfterSeconds 等一次再试;仍排队就回 429,
+    // 让客户端自己重试——被限流说明渠道本身没坏,不能记成渠道故障
+    // (429 不计 consecutive_failures,见 channel::selector)。
+    let mut attempt = 0;
+    loop {
+        let resp = match send_signed(client, provider, &uid, &encoded, key, ttfb_secs).await {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!("qoder chat failed: {e}");
+                return Err((
+                    json!({"error":{"message":"Upstream request failed","type":"upstream_error"}}),
+                    502,
+                    start.elapsed().as_millis() as f64,
+                ));
+            }
+        };
+        let ok = resp.status().is_success();
+        let is_sse = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.contains("event-stream"));
+        if !ok || is_sse {
+            return Ok((resp, start.elapsed().as_millis() as f64));
+        }
+
+        // 200 但不是流:要么是排队信封,要么是别的不合规体。两种情况都得把
+        // 响应体读出来,读完就没法再当响应返回,直接给客户端一个明确的错。
+        let text = resp.text().await.unwrap_or_default();
+        if let Some(wait) = queue_wait(&text) {
+            if attempt == 0 && wait <= QUEUE_MAX_WAIT_SECS {
+                tracing::info!("qoder 排队中(平台资源限制),{wait}s 后重试");
+                attempt += 1;
+                tokio::time::sleep(Duration::from_secs(wait)).await;
+                continue;
+            }
+            return Err((
+                json!({"error":{
+                    "message": format!("Qoder 正在排队(平台资源限制,前面 {} 个),约 {wait} 秒后重试", queue_len(&text)),
+                    "type": "upstream_error"
+                }}),
+                429,
+                start.elapsed().as_millis() as f64,
+            ));
+        }
+        let detail = text.chars().take(300).collect::<String>();
+        tracing::warn!("qoder 上游回了非流式体: {detail}");
+        return Err((
+            json!({"error":{"message": format!("Qoder 上游返回了非对话响应:{detail}"),"type":"upstream_error"}}),
+            502,
+            start.elapsed().as_millis() as f64,
+        ));
+    }
+}
+
+/// 排队信封里最多等多久(秒)。超过就直接回 429,别把客户端请求拖死。
+const QUEUE_MAX_WAIT_SECS: u64 = 60;
+
+/// 上游把内容层层包成 JSON 字符串,字段可能带任意层转义(`\"isQueued\"`),
+/// 这里去掉空白与反斜杠后再做子串匹配。
+fn flatten(text: &str) -> String {
+    text.chars()
+        .filter(|c| *c != '\\' && !c.is_whitespace())
+        .collect()
+}
+
+/// 从排队信封里取建议等待秒数;不是排队信封返回 None。
+fn queue_wait(text: &str) -> Option<u64> {
+    let compact = flatten(text);
+    if !(compact.contains("isQueued\":true") || compact.contains("code\":\"10605\"")) {
+        return None;
+    }
+    let wait = compact
+        .find("retryAfterSeconds\":")
+        .map(|i| &compact[i + "retryAfterSeconds\":".len()..])
+        .and_then(|rest| {
+            rest.chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect::<String>()
+                .parse()
+                .ok()
+        })
+        .unwrap_or(30);
+    Some(wait.clamp(1, 300))
+}
+
+/// 排队信封 → (建议等待秒数, 队列长度)。管线在折叠响应体时用它判断
+/// 「这是平台限流排队,不是响应体坏了」。
+pub fn queue_state(text: &str) -> Option<(u64, u64)> {
+    queue_wait(text).map(|wait| (wait, queue_len(text)))
+}
+
+/// 排队长度(信封里的 queueCount),取不到按 0 显示。
+fn queue_len(text: &str) -> u64 {
+    let compact = flatten(text);
+    compact
+        .find("queueCount\":")
+        .and_then(|i| {
+            let rest = &compact[i + "queueCount\":".len()..];
+            rest.chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect::<String>()
+                .parse()
+                .ok()
+        })
+        .unwrap_or(0)
+}
+
+/// 按当前会话的 COSY 签名发一次请求(签名带时间戳,重试要重新签)。
+async fn send_signed(
+    client: &reqwest::Client,
+    provider: &aikun_channels::Provider,
+    uid: &str,
+    encoded: &str,
+    model_key: &str,
+    ttfb_secs: u64,
+) -> Result<reqwest::Response, String> {
+    let access = provider.api_key.as_str();
     let url = format!(
         "{}{}",
         chat_gateway(provider),
@@ -516,36 +636,22 @@ pub async fn send_chat(
     let refresh = TokenManager::shared()
         .remembered_refresh(&provider.id)
         .unwrap_or_default();
-    let cosy = session_for(&provider.id, &uid, access, &refresh);
+    let cosy = session_for(&provider.id, uid, access, &refresh);
     let headers = cosy_headers(
         &cosy,
-        &encoded,
+        encoded,
         aikun_channels::adapters::qoder::CHAT_SIGN_PATH,
-        key,
+        model_key,
         true,
     );
-    let mut req = client.post(&url).body(encoded);
+    let mut req = client.post(&url).body(encoded.to_string());
     for (k, v) in headers {
         req = req.header(k, v);
     }
-    let sent = match tokio::time::timeout(Duration::from_secs(ttfb_secs.max(1)), req.send()).await {
+    match tokio::time::timeout(Duration::from_secs(ttfb_secs.max(1)), req.send()).await {
         Ok(Ok(resp)) => Ok(resp),
-        Ok(Err(e)) => {
-            tracing::warn!("qoder chat failed: {}", e.without_url());
-            Err(())
-        }
-        Err(_) => {
-            tracing::warn!("qoder chat timed out waiting for response headers ({ttfb_secs}s)");
-            Err(())
-        }
-    };
-    match sent {
-        Ok(resp) => Ok((resp, start.elapsed().as_millis() as f64)),
-        Err(()) => Err((
-            json!({"error":{"message":"Upstream request failed","type":"upstream_error"}}),
-            502,
-            start.elapsed().as_millis() as f64,
-        )),
+        Ok(Err(e)) => Err(e.without_url().to_string()),
+        Err(_) => Err(format!("等待响应头超时({ttfb_secs}s)")),
     }
 }
 
@@ -612,7 +718,10 @@ fn collect_keys(v: &Value, out: &mut Vec<String>) {
         Value::Object(m) => {
             if let Some(key) = m.get("key").and_then(|s| s.as_str()) {
                 let (_, display, ..) = resolve_model(key);
-                out.push(display.to_string());
+                // 目录里有嵌套结构会让同一个 key 出现很多次,按名字去重(保序)
+                if !out.iter().any(|n| n == display) {
+                    out.push(display.to_string());
+                }
             }
             for val in m.values() {
                 if val.is_array() || val.is_object() {
@@ -1295,6 +1404,42 @@ mod tests {
     fn display_name_resolves_to_key() {
         assert_eq!(resolve_model("Qwen3.8-Max").0, "qmodel_38max");
         assert_eq!(resolve_model("qmodel").0, "qmodel");
+    }
+
+    /// 平台限流时会回 200 + 排队信封:要认出来并按里面的等待时间处理,
+    /// 不能当成"响应体不符合协议";普通错误体不能被误判。
+    #[test]
+    fn queue_envelope_is_recognised_with_its_wait() {
+        // 上游把内容层层包成 JSON 字符串,真实形状等价于下面这层嵌套
+        let inner = r#"{"errorCode":0,"isQueued":true,"modelKey":"qmodel_38max","queueCount":1,"queueType":"p4","retryAfterSeconds":60,"subCode":"RESOURCE_LIMIT"}"#;
+        let mid = serde_json::json!({"code": "10605", "message": inner}).to_string();
+        let real = serde_json::json!({"code": "403", "message": mid}).to_string();
+        assert_eq!(queue_wait(&real), Some(60));
+        assert_eq!(queue_len(&real), 1);
+
+        // 只有排队标记、没给等待时间:按保守默认值处理,别当成普通错误
+        assert_eq!(queue_wait(r#"{"isQueued":true}"#), Some(30));
+        // 普通错误体、正常补全体都不是排队
+        assert_eq!(queue_wait(r#"{"error":{"message":"boom"}}"#), None);
+        assert_eq!(queue_wait(r#"{"choices":[]}"#), None);
+    }
+
+    /// 目录里嵌套结构会让同一个模型出现很多次,列表要去重且保序。
+    #[test]
+    fn catalog_names_are_deduped() {
+        let v = serde_json::json!({
+            "list": [{"key": "qmodel"}, {"key": "Qwen3.8-Max"}, {"key": "qmodel"}],
+            "nested": {"items": [{"key": "qmodel"}]}
+        });
+        let mut out = Vec::new();
+        collect_keys(&v, &mut out);
+        assert_eq!(
+            out,
+            vec![
+                resolve_model("qmodel").1.to_string(),
+                "Qwen3.8-Max".to_string()
+            ]
+        );
     }
 
     /// 内置目录(适配器 DEFAULT_MODELS)与模型目录(CATALOG)是同一批展示名:目录里

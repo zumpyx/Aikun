@@ -255,12 +255,19 @@ pub(crate) async fn single_attempt(
     // 托管渠道的 401/403:换发成功后上游仍拒,说明账号侧已不认这份登录,
     // 禁用原因与日志写明重新在线登录(客户端响应照旧掩码为 502)。
     let relogin = authed.is_some() && (status == 401 || status == 403);
+    // 4xx 大多是我们发的请求不被上游接受(模型不可用、头不全、参数不合规),
+    // 只记 "upstream error" 没法定位;把上游体(已脱敏)截一段一起记下来。
+    let snippet = upstream_snippet(&error, status);
     let log_message = if relogin {
         Some(format!(
             "oauth credentials rejected by upstream: {RELOGIN_HINT}"
         ))
     } else {
-        error.log_message()
+        match (error.log_message(), &snippet) {
+            (Some(m), Some(s)) => Some(format!("{m} | 上游响应: {s}")),
+            (m, None) => m,
+            (None, Some(s)) => Some(format!("上游响应: {s}")),
+        }
     };
     warn!(
         request_id = %ctx.request_id,
@@ -499,6 +506,24 @@ async fn non_stream_success(
         };
         let mut folded =
             crate::channel::sse_fold::fold(&text, kind == aikun_channels::adapters::qoder::KIND);
+        // Qoder 被平台限流时会回排队信封（不是对话流）：这不是渠道故障，
+        // 也不该被当成「响应体不符合协议」。回 429 让客户端自己重试，
+        // 429 不计连续失败，渠道不会被自动禁用。
+        if kind == aikun_channels::adapters::qoder::KIND
+            && let Some((wait, len)) = crate::channel::qoder::queue_state(&text)
+        {
+            return queued_failure(
+                state,
+                ctx,
+                provider,
+                latency,
+                attempts,
+                wait,
+                len,
+                provider_protocol,
+                &secrets,
+            );
+        }
         adapter.normalize_response(provider_protocol, &mut folded);
         if !valid_response_shape(&folded, provider_protocol) || folded.get("error").is_some() {
             let detail = format!(
@@ -676,6 +701,74 @@ fn bad_body_failure(
         ),
     );
     AttemptOutcome::Failed(error)
+}
+
+/// 上游把请求排进队列（平台资源限制）：回 429 + 可读文案，记日志但不计连续失败。
+#[allow(clippy::too_many_arguments)]
+fn queued_failure(
+    state: &AppState,
+    ctx: &RequestCtx,
+    provider: &Provider,
+    latency: f64,
+    attempts: &mut AttemptState,
+    wait_secs: u64,
+    queue_len: u64,
+    client_protocol: aikun_protocol::Protocol,
+    secrets: &[String],
+) -> AttemptOutcome {
+    let message = format!(
+        "{} 正在排队（平台资源限制，前面 {queue_len} 个），约 {wait_secs} 秒后重试",
+        provider.name
+    );
+    let error = GatewayError::upstream(
+        serde_json::json!({"error": {"message": message, "type": "upstream_error"}}),
+        429,
+        client_protocol,
+        ctx.is_passthrough(),
+        secrets,
+    );
+    spawn_record_failure(
+        state.store.clone(),
+        provider.id.clone(),
+        latency,
+        429,
+        state.config.auto_disable_threshold,
+        attempts.failure_counted.insert(provider.id.clone()),
+    );
+    spawn_request_log(
+        state,
+        RequestLogParams::failure(
+            &ctx.request_id,
+            ctx.user_id.clone(),
+            ctx.api_key_id.clone(),
+            Some(provider.id.clone()),
+            &ctx.model,
+            &ctx.request_type(),
+            latency as i32,
+            429,
+            error.log_message(),
+        ),
+    );
+    AttemptOutcome::Failed(error)
+}
+
+/// 4xx 时把上游错误体(已脱敏)截一段用于日志;其它状态码不记。
+fn upstream_snippet(error: &GatewayError, status: u16) -> Option<String> {
+    if !(400..500).contains(&status) {
+        return None;
+    }
+    let GatewayError::Upstream { body, .. } = error else {
+        return None;
+    };
+    let text = body.to_string();
+    if text.is_empty() || text == "null" || text == "{}" {
+        return None;
+    }
+    let mut out: String = text.chars().take(200).collect();
+    if text.chars().count() > 200 {
+        out.push('…');
+    }
+    Some(out)
 }
 
 /// 渠道的 BigModel 业务 token(zcode_oauth 解密;无/失败 None——

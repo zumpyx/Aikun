@@ -156,10 +156,8 @@ pub async fn probe_model(
                 latency_ms: latency,
                 status,
                 error: Some(
-                    err_body["error"]["message"]
-                        .as_str()
-                        .unwrap_or("upstream request failed")
-                        .to_string(),
+                    crate::pipeline::error::upstream_message(&err_body)
+                        .unwrap_or_else(|| "upstream request failed".to_string()),
                 ),
                 snippet: None,
                 response: None,
@@ -177,10 +175,8 @@ pub async fn probe_model(
             latency_ms: latency,
             status,
             error: Some(
-                v["error"]["message"]
-                    .as_str()
-                    .unwrap_or("upstream error")
-                    .to_string(),
+                crate::pipeline::error::upstream_message(&v)
+                    .unwrap_or_else(|| "upstream error".to_string()),
             ),
             snippet: None,
             response: Some(v),

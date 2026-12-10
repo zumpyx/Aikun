@@ -740,6 +740,7 @@ fn collect_model_names(v: &Value, out: &mut Vec<String>) {
                     && id != "auto-chat"
                     && !id.contains(' ')
                     && id.len() < 80
+                    && is_chat_model(id)
                 {
                     out.push(id.to_string());
                 }
@@ -752,6 +753,20 @@ fn collect_model_names(v: &Value, out: &mut Vec<String>) {
         }
         _ => {}
     }
+}
+
+/// `/v3/config` 会把 IDE 侧的补全 / NES / 内部模型一起列出来,这些打
+/// `/v2/chat/completions` 一律 400(实测 cli、codewise-*)。只留对话模型。
+fn is_chat_model(id: &str) -> bool {
+    let lower = id.to_ascii_lowercase();
+    !(lower == "cli"
+        || lower.starts_with("codewise-")
+        || lower.starts_with("completion-")
+        || lower.ends_with("-completion")
+        || lower.ends_with("-completions")
+        || lower.contains("-nes-")
+        || lower.starts_with("kling-")
+        || lower.contains("-video-"))
 }
 
 pub async fn probe_health(
@@ -1330,6 +1345,33 @@ mod tests {
         assert!(!is_personal(false, "pt_token"));
         assert!(is_enterprise("[国内] uid=u1 enterprise=1"));
         assert!(!is_enterprise("[国内] uid=u1 nick=小雾"));
+    }
+
+    /// 目录里的补全 / NES / 视频模型打 /v2/chat/completions 一律 400(实测),
+    /// 不能出现在对话模型列表里;正常对话模型要留下。
+    #[test]
+    fn chat_model_filter_drops_completion_and_video_entries() {
+        for id in [
+            "cli",
+            "codewise-completions",
+            "codewise-nes-a4-027-aide",
+            "completion-gf",
+            "deepseek-v3-0324-taco-completion",
+            "kling-video-v3",
+            "minimax-video-h3",
+        ] {
+            assert!(!is_chat_model(id), "{id} 不该被当成对话模型");
+        }
+        for id in [
+            "glm-5.4",
+            "glm-4.6",
+            "deepseek-v4.1-flash",
+            "hy4flash",
+            "default-1.1",
+            "space-bunny",
+        ] {
+            assert!(is_chat_model(id), "{id} 是对话模型");
+        }
     }
 
     #[test]

@@ -131,6 +131,8 @@ struct StreamOutcome {
     stream_error: Option<String>,
     /// 上游 200+SSE 内发错误帧:usage 照扣,按失败记账。
     error_frame: bool,
+    /// 上游是平台限流排队(等待秒数, 队列长度):按 429 收尾,不计连续失败。
+    queued: Option<(u64, u64)>,
 }
 
 /// Build the SSE streaming response from a successful upstream response.
@@ -192,7 +194,9 @@ pub(super) fn stream_response(
         let mut events: u32 = 0;
         let mut ttft_recorded = false;
         let mut upstream = std::pin::pin!(byte_stream);
-        loop {
+        let mut queued: Option<(u64, u64)> = None;
+        let mut queue_checked = false;
+        'stream: loop {
             // 取消优先(9.2):关停 / 客户端断开触发的取消立即跳出,走下方
             // 统一收尾——已捕获 usage 照常记账,而不是被 30s 强杀跳过收尾丢账。
             let item = tokio::select! {
@@ -221,6 +225,21 @@ pub(super) fn stream_response(
                 Ok(bytes) => {
                     buf.extend_from_slice(&bytes);
                     for mut ev in parse_sse_events(&mut buf) {
+                        // Qoder 被平台限流时,排队信封会混在 SSE 里发下来。
+                        // 认出来就按 429 收尾(不计渠道失败),别当空流。
+                        if !queue_checked
+                            && adapter.kind() == aikun_channels::adapters::qoder::KIND
+                        {
+                            queue_checked = true;
+                            if let Some(q) = crate::channel::qoder::queue_state(&ev.data) {
+                                queued = Some(q);
+                                stream_error = Some(format!(
+                                    "渠道正在排队(平台资源限制,前面 {} 个),约 {} 秒后重试",
+                                    q.1, q.0
+                                ));
+                                break 'stream;
+                            }
+                        }
                         adapter.normalize_stream_event(provider_protocol, &mut ev);
                         events += 1;
                         for out in converter.push(&ev) {
@@ -300,6 +319,7 @@ pub(super) fn stream_response(
             latency_ms: start.elapsed().as_millis() as f64,
             stream_error,
             error_frame,
+            queued,
         };
 
         if let Some(err_msg) = &outcome.stream_error {
@@ -360,11 +380,13 @@ async fn finalize_stream(
     if let Some(err_msg) = &outcome.stream_error {
         // The upstream stream was unusable (stall / transport error / 空流) —
         // count it as a provider failure.
+        // 平台限流排队不是渠道故障:按 429 记账(429 不计连续失败)。
+        let status = if outcome.queued.is_some() { 429u16 } else { 0 };
         spawn_record_failure(
             state.store.clone(),
             provider_id.to_string(),
             latency,
-            0,
+            status,
             threshold,
             true,
         );
@@ -382,7 +404,7 @@ async fn finalize_stream(
                 total_tokens: t,
                 cached_tokens: k,
                 latency_ms: latency as i32,
-                status_code: 502,
+                status_code: if outcome.queued.is_some() { 429 } else { 502 },
                 success: false,
                 error_message: Some(err_msg.clone()),
             },
@@ -393,11 +415,13 @@ async fn finalize_stream(
     if outcome.error_frame {
         // 上游流内错误帧:HTTP 虽 200,语义上是失败。按失败记账(已捕获
         // 的 usage 照扣,与流中途错误同口径),不让刷错误帧的渠道显得健康。
+        // 平台限流排队不是渠道故障:按 429 记账(429 不计连续失败)。
+        let status = if outcome.queued.is_some() { 429u16 } else { 0 };
         spawn_record_failure(
             state.store.clone(),
             provider_id.to_string(),
             latency,
-            0,
+            status,
             threshold,
             true,
         );
@@ -415,7 +439,7 @@ async fn finalize_stream(
                 total_tokens: t,
                 cached_tokens: k,
                 latency_ms: latency as i32,
-                status_code: 502,
+                status_code: if outcome.queued.is_some() { 429 } else { 502 },
                 success: false,
                 error_message: Some("upstream sent an in-stream error frame".to_string()),
             },

@@ -43,6 +43,11 @@
 
 ### 修复（WorkBuddy / Qoder 接入收尾）
 
+- **Qoder 的排队响应不再被当成故障**。平台按订阅档位限流时会回 `200` + 排队信封（`code 10605` / `isQueued` / `retryAfterSeconds`），此前它被折成「响应体不符合协议」的 502，还会计入渠道失败，连续 5 次就把渠道自动禁用了（之后该渠道所有模型都 503 provider_unavailable）。现在按信封里的等待时间在当前请求预算内等一次重试，仍排队就回 **429**（429 本来就不计连续失败），客户端自己重试即可。
+- **Qoder 模型目录去重**。目录里嵌套结构会让同一个模型出现几十次（`Auto` 尤其明显），现在按展示名去重保序。
+- **WorkBuddy 的模型列表不再包含非对话模型**。`/v3/config` 里的 `cli`、`codewise-*`、`completion-*`、`*-completion`、`*-nes-*` 和视频模型打对话接口一律 400，现在直接过滤掉。
+- **4xx 时把上游响应记进日志**。此前只留一句 `upstream error`，定位不到原因；现在请求日志与网关日志会带一段脱敏、截断的上游响应体（200 字）。
+
 - **非流式请求的工具调用不再丢失**。两家的对话上游恒为 SSE，下游要非流式时网关把流折成一条补全；折叠此前只拼正文，`tool_calls` 整个丢掉——带工具调用的非流式请求会拿到一条空消息。现在按 index 归并分片（`arguments` 逐段拼接），`reasoning_content` 一并保留。
 - **上游 200 但回的不是 SSE 时不再算成功**。限流 / 鉴权失败的 JSON 信封此前会被折成正文为空的补全，按 200 成功记账；现在按坏体故障转移（客户端 502，日志记失败）。
 - **Qoder 换发认 camelCase 字段**（`deviceToken` / `jobToken`）。此前只认 `accessToken` / `access_token` / `token` / `device_token`，上游若按端点名回 `deviceToken`，`drt-` 渠道会一直换不出 access token。
