@@ -199,6 +199,22 @@ pub async fn probe_model(
                 };
             }
         };
+        // 平台限流排队不是「响应体不符合协议」:给出可读原因,调用方按
+        // 排队处理(不计渠道失败)。错误文案以「排队」开头,便于上层识别。
+        if provider.channel_kind.trim() == aikun_channels::adapters::qoder::KIND
+            && let Some((wait, len)) = crate::channel::qoder::queue_state(&text)
+        {
+            return ModelProbe {
+                ok: false,
+                latency_ms: latency,
+                status,
+                error: Some(format!(
+                    "排队中(平台资源限制,前面 {len} 个),约 {wait} 秒后重试"
+                )),
+                snippet: None,
+                response: Some(serde_json::json!({ "queued": true })),
+            };
+        }
         let v = crate::channel::sse_fold::fold(
             &text,
             provider.channel_kind.trim() == aikun_channels::adapters::qoder::KIND,
@@ -375,13 +391,22 @@ pub async fn record_model_health(
     ok: bool,
     latency_ms: f64,
     error: Option<&str>,
+    // 上游只是把请求排进队列(平台资源限制):记 degraded,不算渠道失败
+    queued: bool,
 ) {
     if let Err(e) = store
         .channels
         .upsert_model_health(ModelHealthRow {
             provider_id: provider_id.to_string(),
             model: model.to_string(),
-            status: if ok { "healthy" } else { "unhealthy" }.to_string(),
+            status: if ok {
+                "healthy"
+            } else if queued {
+                "degraded"
+            } else {
+                "unhealthy"
+            }
+            .to_string(),
             latency_ms,
             error: error.unwrap_or("").to_string(),
             checked_at: Some(chrono::Utc::now()),
@@ -390,7 +415,10 @@ pub async fn record_model_health(
     {
         tracing::warn!("record_model_health upsert failed: {e}");
     }
-    crate::channel::selector::record_request_result(store, provider_id, latency_ms, ok).await;
+    // 排队不是渠道故障:不写失败计数,否则一轮批量测试就能把渠道测到自动禁用。
+    if !queued {
+        crate::channel::selector::record_request_result(store, provider_id, latency_ms, ok).await;
+    }
     // 渠道健康跟这次实测对齐:有模型失败就不再保持「正常」,
     // 否则模型页会红、渠道页却绿。
     sync_channel_health(store, provider_id).await;
@@ -562,7 +590,8 @@ async fn model_test_worker(
                         }
                     };
                     warn!("Model test [{}/{}]: FAILED ({})", row.name, model, reason);
-                    record_model_health(&store, &row.id, &model, false, 0.0, Some(&reason)).await;
+                    record_model_health(&store, &row.id, &model, false, 0.0, Some(&reason), false)
+                        .await;
                     continue;
                 }
             }
@@ -586,7 +615,13 @@ async fn model_test_worker(
         )
         .await;
         tested.fetch_add(1, Ordering::Relaxed);
-        if !probe.ok {
+        // 上游排队(平台资源限制)与真失败分开:前者不该把渠道测到禁用。
+        let queued = provider.channel_kind.trim() == aikun_channels::adapters::qoder::KIND
+            && probe
+                .response
+                .as_ref()
+                .is_some_and(|v| v["queued"] == serde_json::Value::Bool(true));
+        if !probe.ok && !queued {
             failed.fetch_add(1, Ordering::Relaxed);
             warn!(
                 "Model test [{}/{}]: FAILED ({})",
@@ -602,6 +637,7 @@ async fn model_test_worker(
             probe.ok,
             probe.latency_ms,
             probe.error.as_deref(),
+            queued,
         )
         .await;
     }

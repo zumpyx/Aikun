@@ -1755,6 +1755,7 @@ impl providers_port::ProviderStore for PgProviderStore {
         ok: bool,
         latency_ms: f64,
         error: Option<&str>,
+        queued: bool,
     ) {
         // model_health upsert + 渠道 EMA 记账(与代理转发路径同口径);
         // 尽力而为,失败只留痕。
@@ -1765,6 +1766,7 @@ impl providers_port::ProviderStore for PgProviderStore {
             ok,
             latency_ms,
             error,
+            queued,
         )
         .await;
     }
@@ -2365,6 +2367,8 @@ impl providers_port::ProviderProbes for GatewayProbes {
             let pid = provider.id.clone();
             let model_for_record = model.clone();
             let err_for_record = error_msg.clone();
+            let queued = provider.channel_kind.trim() == aikun_channels::adapters::qoder::KIND
+                && crate::channel::qoder::queue_state(&text).is_some();
             let _ = crate::channel::model_test::record_model_health(
                 &store,
                 &pid,
@@ -2372,6 +2376,7 @@ impl providers_port::ProviderProbes for GatewayProbes {
                 ok,
                 latency,
                 err_for_record.as_deref(),
+                queued,
             )
             .await;
         };

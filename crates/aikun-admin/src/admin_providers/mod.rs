@@ -273,6 +273,8 @@ pub trait ProviderStore: Send + Sync + 'static {
         ok: bool,
         latency_ms: f64,
         error: Option<&str>,
+        // 上游只是把请求排进队列(平台资源限制):记 degraded,不算渠道失败。
+        queued: bool,
     );
     /// model_health 列表页(`ORDER BY provider_id, model`,分页稳定序)+ 总数。
     async fn list_model_health(
@@ -1843,6 +1845,13 @@ impl AdminProvidersService {
             .probes
             .probe_model(row, protocol.clone(), model.clone(), messages, 1024)
             .await;
+        // 探针把「排队」写在 error 开头(见 model_test::probe_model),据此
+        // 区分平台限流与真失败:排队不计渠道失败,否则一次批量测试就能把
+        // 渠道测到自动禁用。
+        let queued = probe
+            .error
+            .as_deref()
+            .is_some_and(|e| e.starts_with("排队"));
         self.store
             .record_model_health(
                 &id,
@@ -1850,6 +1859,7 @@ impl AdminProvidersService {
                 probe.ok,
                 probe.latency_ms,
                 probe.error.as_deref(),
+                queued,
             )
             .await;
         AdminTestProviderModelResponse::Created(ModelTestResult {
