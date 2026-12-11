@@ -1,5 +1,8 @@
 //! 流式转发(阶段 2 拆分):三个单元——
 //!
+//! * **首事件闸门**:[`first_event_gate`] —— 上游 200+SSE 头之后、移交之前,
+//!   等到第一条完整 SSE 事件才交接;首个事件之前就断流 / 空流 / 超时的
+//!   上游交给候选迭代换渠道(此时还没向客户端写出任何字节);
 //! * **流转发**:`stream_response` 的 SSE 生成器(唯一 yield 点);
 //! * **记账收尾**:[`finalize_stream`] —— 成功 / 流内错误帧 / 中途失败
 //!   三种收尾的渠道健康与 request_logs 落账(含 499 补账的
@@ -13,14 +16,16 @@
 //! 关停 / 外部取消经 `ctx.cancel` 进 select,同样"先记账再退出"。
 
 use std::convert::Infallible;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
+use axum::body::Bytes;
 use axum::response::{
     IntoResponse, Response,
     sse::{Event, Sse},
 };
-use futures_util::StreamExt;
+use futures_util::{Stream, StreamExt, stream};
 use tracing::{debug, warn};
 
 use crate::AppState;
@@ -37,6 +42,114 @@ use aikun_protocol::{
 /// Abort the stream if the upstream sends more than this without a
 /// complete SSE event boundary — an unbounded buffer is a memory risk.
 const MAX_SSE_BUF: usize = 1024 * 1024;
+
+/// 上游响应字节流(`reqwest::Response::bytes_stream` 的装箱形态)。
+type ByteStream = Pin<Box<dyn Stream<Item = reqwest::Result<Bytes>> + Send>>;
+
+/// 移交给流转发单元的上游响应体:闸门阶段已经读到的字节(含首个完整事件)
+/// 作为 [`UpstreamBody::prefetched`] 先于后续上游字节交付。
+pub(crate) struct UpstreamBody {
+    bytes: ByteStream,
+    prefetched: Vec<u8>,
+}
+
+/// 流式移交的渠道侧参数:单次尝试产出一个,候选迭代过了首事件闸门后原样
+/// 交给 [`stream_response`]。
+pub(super) struct StreamHandoff {
+    pub(super) adapter: Arc<dyn crate::channel::ChannelAdapter>,
+    pub(super) provider_protocol: Protocol,
+    pub(super) provider_id: String,
+    /// chunk 间空闲上界(首事件闸门与流转发循环共用,见 [`idle_timeout`])。
+    pub(super) idle: Duration,
+    /// 本次尝试的起点(含闸门等待):延迟与首字时延都从它算。
+    pub(super) started: Instant,
+}
+
+/// 首事件闸门的结论。
+pub(crate) enum FirstEvent {
+    /// 上游已送出至少一条带数据的完整事件(或 EOF 收尾的单条事件):移交。
+    Pass(UpstreamBody),
+    /// 首个事件之前就断了 / 空流 / 超时:根因文案给失败日志,候选迭代换渠道。
+    Failed(String),
+}
+
+/// 首事件闸门:上游回了 200+SSE 头不等于能出内容。2026-12-11 实录:
+/// DeepSeek 在响应头之后 3~54 秒才掐断连接(`peer closed connection without
+/// sending TLS close_notify`),旧实现在拿到响应头时就已移交,客户端先收
+/// 200、再收一个流内错误帧——而这期间没有任何内容到达客户端,本来可以
+/// 换个渠道重来。闸门把移交点推后到**第一条完整 SSE 事件**:在此之前上游
+/// 断开 / 超时 / 一个事件都没发就 EOF,一律回给候选迭代(客户端还没收到
+/// 响应头,9.4 的硬边界原样成立)。等待上限沿用流转发的空闲超时——今天能
+/// 出首事件的流以后照样过,今天会卡到空闲超时的流只是把失败提前到移交前。
+pub(crate) async fn first_event_gate(resp: reqwest::Response, timeout: Duration) -> FirstEvent {
+    let mut bytes: ByteStream = Box::pin(resp.bytes_stream());
+    match read_until_first_event(&mut bytes, timeout, describe).await {
+        GateVerdict::Pass(prefetched) => FirstEvent::Pass(UpstreamBody { bytes, prefetched }),
+        GateVerdict::Fail(detail) => FirstEvent::Failed(detail),
+    }
+}
+
+fn describe(e: reqwest::Error) -> String {
+    crate::channel::transport::describe_error(e)
+}
+
+/// 闸门对一段字节流的判定(与错误类型无关,便于单测)。
+#[derive(Debug, PartialEq)]
+enum GateVerdict {
+    /// 缓冲区里已有完整事件,原样带回给流转发单元。
+    Pass(Vec<u8>),
+    Fail(String),
+}
+
+/// 从 `upstream` 读到第一条带数据的完整 SSE 事件为止,把读到的字节全部
+/// 留在返回的缓冲区里(交给流转发单元重新解析,这里只判定、不消费)。
+/// 没有 `data:` 的块(注释保活 / 只有 event: 行)不算事件。
+async fn read_until_first_event<E, S>(
+    upstream: &mut S,
+    timeout: Duration,
+    describe: impl Fn(E) -> String,
+) -> GateVerdict
+where
+    S: Stream<Item = Result<Bytes, E>> + Unpin,
+{
+    let mut raw: Vec<u8> = Vec::new();
+    loop {
+        let item = match tokio::time::timeout(timeout, upstream.next()).await {
+            Ok(item) => item,
+            Err(_) => {
+                return GateVerdict::Fail(format!(
+                    "no SSE event within {}s before the first event",
+                    timeout.as_secs()
+                ));
+            }
+        };
+        match item {
+            Some(Ok(chunk)) => {
+                raw.extend_from_slice(&chunk);
+                if raw.len() > MAX_SSE_BUF {
+                    return GateVerdict::Fail(
+                        "upstream stream buffer overflow before the first event".to_string(),
+                    );
+                }
+                if !parse_sse_events(&mut raw.clone()).is_empty() {
+                    return GateVerdict::Pass(raw);
+                }
+            }
+            Some(Err(e)) => return GateVerdict::Fail(describe(e)),
+            // EOF:末条事件不带空行结尾(流转发单元 parse_sse_remaining 的
+            // 口径)同样算有内容。
+            None => {
+                return if parse_sse_remaining(&mut raw.clone()).is_some() {
+                    GateVerdict::Pass(raw)
+                } else {
+                    GateVerdict::Fail(
+                        "upstream closed the stream before sending any SSE event".to_string(),
+                    )
+                };
+            }
+        }
+    }
+}
 
 /// Guard that accounts for streams aborted before completion (typically the
 /// client disconnecting mid-stream). It lives inside the stream generator:
@@ -137,32 +250,41 @@ struct StreamOutcome {
 
 /// Build the SSE streaming response from a successful upstream response.
 ///
-/// `idle_timeout_secs` 是渠道级空闲超时(0 = 全局回退,见 [`idle_timeout`]);
-/// 客户端是否请求了 include_usage(`stream_options.include_usage`)从
-/// `ctx.body` 读——未请求时转发前剥掉网关注入的 usage chunk。
+/// `body` 是过了首事件闸门的上游响应体,`handoff` 是这次尝试的渠道侧参数
+/// (延迟与首字时延从 `handoff.started` 算,含闸门等待)。客户端是否请求了
+/// include_usage(`stream_options.include_usage`)从 `ctx.body` 读——未请求时
+/// 转发前剥掉网关注入的 usage chunk。
 pub(super) fn stream_response(
     state: AppState,
     ctx: RequestCtx,
-    resp: reqwest::Response,
-    adapter: Arc<dyn crate::channel::ChannelAdapter>,
-    provider_protocol: Protocol,
-    provider_id: String,
-    provider_idle_secs: i32,
+    body: UpstreamBody,
+    handoff: StreamHandoff,
 ) -> Response {
+    let StreamHandoff {
+        adapter,
+        provider_protocol,
+        provider_id,
+        idle,
+        started,
+    } = handoff;
     let client_protocol = ctx.client_protocol;
     let client_wants_usage = ctx.body["stream_options"]["include_usage"]
         .as_bool()
         .unwrap_or(false);
-    let byte_stream = resp.bytes_stream();
+    // 闸门预读的字节(含首个事件)先于后续上游字节交付:流循环照常解析,
+    // 不必区分"预读的"和"实时的"两段。
+    let byte_stream =
+        stream::once(async move { Ok::<_, reqwest::Error>(Bytes::from(body.prefetched)) })
+            .chain(body.bytes);
     let store = state.store.clone();
     let threshold = state.config.auto_disable_threshold;
-    let start = Instant::now();
+    let start = started;
     // 流里每个 chunk 的 model 回写成用户请求时的写法(ctx.model 是规范化 /
     // 渠道列表里的拼写)。
     let mut converter =
         StreamConverter::new(client_protocol, provider_protocol, &ctx.requested_model)
             .strip_usage_chunk(!client_wants_usage);
-    let idle_timeout = idle_timeout(&state, provider_idle_secs);
+    let idle_timeout = idle;
 
     let sse_stream = async_stream::stream! {
         // ctx(并发槽位、取消令牌、span、计费维度)随生成器存活:流正常
@@ -275,10 +397,17 @@ pub(super) fn stream_response(
                 Err(e) => {
                     // 9.8:reqwest 错误 Display 含完整 URL(查询串可能带
                     // key),剥离后进日志;带上错误链根因,一并写进失败日志的
-                    // error_message。
+                    // error_message。带上已转发的事件数:过了首事件闸门之后
+                    // 这里至少是 1——"第几个事件之后断的"一眼可辨,首事件
+                    // 之前的断流已由闸门在移交前换渠道,不会走到这里。
                     let described = crate::channel::transport::describe_error(e);
-                    warn!("Upstream stream error from {}: {}", provider_id, described);
-                    stream_error = Some(format!("upstream stream error: {described}"));
+                    warn!(
+                        "Upstream stream error from {} after {events} event(s): {}",
+                        provider_id, described
+                    );
+                    stream_error = Some(format!(
+                        "upstream stream error after {events} event(s): {described}"
+                    ));
                     break;
                 }
             }
@@ -518,7 +647,8 @@ fn error_event_sequence(
 /// chunk 间空闲超时(9.2):全局 `AIKUN_IDLE_TIMEOUT_SECS`(>0)优先;
 /// 否则沿用渠道级 `timeout_secs`,legacy 渠道(≤0)回退全局
 /// `AIKUN_REQUEST_TIMEOUT_SECS` 再 clamp(避免退化为 1 秒误 abort)。
-fn idle_timeout(state: &AppState, provider_idle_secs: i32) -> std::time::Duration {
+/// 首事件闸门与流转发循环共用这一个上界。
+pub(super) fn idle_timeout(state: &AppState, provider_idle_secs: i32) -> Duration {
     let idle_secs = if state.config.idle_timeout_secs > 0 {
         state.config.idle_timeout_secs
     } else if provider_idle_secs > 0 {
@@ -588,6 +718,102 @@ mod tests {
             outs.iter().filter(|o| o.data == "[DONE]").count(),
             1,
             "terminal present without converter finish"
+        );
+    }
+
+    // ---- 首事件闸门(read_until_first_event) ----
+
+    /// 把 (字节块 | 错误) 序列拼成上游字节流的测试替身。
+    fn upstream_chunks(
+        items: Vec<Result<&'static str, &'static str>>,
+    ) -> impl Stream<Item = Result<Bytes, String>> + Unpin {
+        stream::iter(items.into_iter().map(|r| {
+            r.map(|s| Bytes::from_static(s.as_bytes()))
+                .map_err(str::to_string)
+        }))
+    }
+
+    /// 首事件被拆成多块发:拼齐才放行,读到的字节原样带回。
+    #[tokio::test]
+    async fn gate_passes_once_first_complete_event_arrives() {
+        let mut s = upstream_chunks(vec![
+            Ok("data: {\"choices\":["),
+            Ok("]}\n\ndata: sec"),
+            Ok("ond\n\n"),
+        ]);
+        let v = read_until_first_event(&mut s, Duration::from_secs(5), |e: String| e).await;
+        let GateVerdict::Pass(buf) = v else {
+            panic!("expected pass, got {v:?}")
+        };
+        // 第二个事件还差最后一块:首条完整事件一到就放行,不多读
+        assert_eq!(buf, b"data: {\"choices\":[]}\n\ndata: sec");
+        assert_eq!(
+            s.next().await,
+            Some(Ok(Bytes::from_static(b"ond\n\n"))),
+            "后续字节留在流里给流转发单元"
+        );
+    }
+
+    /// 注释保活 / 只有 event: 行的块不带 data,不算事件。
+    #[tokio::test]
+    async fn gate_ignores_blocks_without_data() {
+        let mut s = upstream_chunks(vec![Ok(": ping\n\n"), Ok("event: message\n\n")]);
+        let v = read_until_first_event(&mut s, Duration::from_secs(5), |e: String| e).await;
+        assert_eq!(
+            v,
+            GateVerdict::Fail("upstream closed the stream before sending any SSE event".into())
+        );
+
+        // EOF 时末条不带空行结尾的 data 行由 parse_sse_remaining 认出(与流循环同口径)
+        let mut s = upstream_chunks(vec![Ok(": ping\n\n"), Ok("data: tail")]);
+        let v = read_until_first_event(&mut s, Duration::from_secs(5), |e: String| e).await;
+        let GateVerdict::Pass(buf) = v else {
+            panic!("expected pass, got {v:?}")
+        };
+        assert_eq!(buf, b": ping\n\ndata: tail");
+    }
+
+    /// 首个事件之前连接被掐断——2026-12-11 DeepSeek 断流的形态:根因原样带回。
+    #[tokio::test]
+    async fn gate_fails_when_upstream_breaks_before_first_event() {
+        let mut s = upstream_chunks(vec![Ok("data: {\"choi"), Err("connection reset")]);
+        let v = read_until_first_event(&mut s, Duration::from_secs(5), |e: String| e).await;
+        assert_eq!(v, GateVerdict::Fail("connection reset".into()));
+    }
+
+    /// 200+SSE 头却一个事件都没发就 EOF(空流):移交前判失败,可换渠道。
+    #[tokio::test]
+    async fn gate_fails_on_empty_stream() {
+        for items in [vec![], vec![Ok(": keep-alive\n\n")]] {
+            let mut s = upstream_chunks(items);
+            let v = read_until_first_event(&mut s, Duration::from_secs(5), |e: String| e).await;
+            assert_eq!(
+                v,
+                GateVerdict::Fail("upstream closed the stream before sending any SSE event".into())
+            );
+        }
+    }
+
+    /// 首事件迟迟不来:按(与流循环同一个)空闲上界判失败。
+    #[tokio::test]
+    async fn gate_times_out_waiting_for_first_event() {
+        let mut s = upstream_chunks(vec![Ok("data: partial")]).chain(stream::pending());
+        let v = read_until_first_event(&mut s, Duration::from_millis(50), |e: String| e).await;
+        assert_eq!(
+            v,
+            GateVerdict::Fail("no SSE event within 0s before the first event".into())
+        );
+    }
+
+    /// 首个事件之前就超过缓冲上限:与流循环同一道内存闸。
+    #[tokio::test]
+    async fn gate_fails_on_buffer_overflow() {
+        let huge = "x".repeat(MAX_SSE_BUF + 1);
+        let mut s = stream::iter(vec![Ok::<_, String>(Bytes::from(huge))]);
+        let v = read_until_first_event(&mut s, Duration::from_secs(5), |e: String| e).await;
+        assert_eq!(
+            v,
+            GateVerdict::Fail("upstream stream buffer overflow before the first event".to_string())
         );
     }
 

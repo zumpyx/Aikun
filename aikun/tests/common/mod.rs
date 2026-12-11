@@ -12,6 +12,7 @@
 use std::collections::VecDeque;
 use std::net::TcpListener;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -42,6 +43,10 @@ pub enum Scripted {
     DelayedJson(std::time::Duration, u16, Value),
     /// 延迟 delay 后按 Sse 返回(流式慢上游)。
     DelayedSse(std::time::Duration, String),
+    /// 200 + SSE 头,发出 prefix 后掐断连接(没有终止块):模拟上游在响应体
+    /// 读到一半时断开。prefix 里没有完整事件 = 首事件之前断;带一条完整事件
+    /// = 首事件之后断。
+    BrokenSse(String),
 }
 
 #[derive(Clone, Debug)]
@@ -58,6 +63,9 @@ pub struct Recorded {
 struct MockState {
     script: Mutex<VecDeque<Scripted>>,
     requests: Mutex<Vec<Recorded>>,
+    /// 响应 `Date` 头相对真实时间的偏移(毫秒;0 = 不带,交给 hyper 写真实
+    /// 时间)。模拟"上游时钟"与本机对不上的场景。
+    date_offset_ms: AtomicI64,
 }
 
 /// 脚本化 mock 上游:按队列依次返回预设响应,脚本耗尽后回默认的
@@ -75,6 +83,7 @@ impl MockUpstream {
         let state = Arc::new(MockState {
             script: Mutex::new(VecDeque::new()),
             requests: Mutex::new(Vec::new()),
+            date_offset_ms: AtomicI64::new(0),
         });
         let app = axum::Router::new()
             .fallback(axum::routing::any(mock_handler))
@@ -120,6 +129,21 @@ impl MockUpstream {
             .push_back(Scripted::DelayedSse(delay, body.to_string()));
     }
 
+    /// 让每个响应的 `Date` 头偏离真实时间(系统时钟巡检的夹具);0 = 恢复真实。
+    pub fn set_date_offset(&self, offset: std::time::Duration) {
+        self.state
+            .date_offset_ms
+            .store(offset.as_millis() as i64, Ordering::Relaxed);
+    }
+
+    pub fn push_broken_sse(&self, prefix: &str) {
+        self.state
+            .script
+            .lock()
+            .unwrap()
+            .push_back(Scripted::BrokenSse(prefix.to_string()));
+    }
+
     pub fn requests(&self) -> Vec<Recorded> {
         self.state.requests.lock().unwrap().clone()
     }
@@ -130,6 +154,7 @@ async fn mock_handler(
     req: axum::extract::Request,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
+    use futures_util::StreamExt;
     let method = req.method().to_string();
     let path = req.uri().path().to_string();
     // 健康探针(GET /models)不消费脚本:启动首轮健康检查与夹具注入
@@ -165,7 +190,7 @@ async fn mock_handler(
     } else {
         st.script.lock().unwrap().pop_front()
     };
-    match scripted {
+    let mut resp = match scripted {
         Some(Scripted::Json(status, v)) => (
             axum::http::StatusCode::from_u16(status).unwrap(),
             axum::Json(v),
@@ -192,8 +217,37 @@ async fn mock_handler(
             )
                 .into_response()
         }
+        Some(Scripted::BrokenSse(prefix)) => {
+            // 错误前留一段延时:hyper 攒着响应头等响应体,紧挨着出错会连头
+            // 都不发就中止连接(网关看到的是"连接在响应完成前关闭",拿不到
+            // 200);隔开才先是真正的"200 + 一部分响应体",然后掐断。
+            let body = axum::body::Body::from_stream(
+                futures_util::stream::once(async move {
+                    Ok::<_, std::io::Error>(axum::body::Bytes::from(prefix.clone()))
+                })
+                .chain(futures_util::stream::once(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                    Err(std::io::Error::other("upstream closed the connection"))
+                })),
+            );
+            (
+                [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                body,
+            )
+                .into_response()
+        }
         None => axum::Json(openai_completion("OK")).into_response(),
+    };
+    let offset_ms = st.date_offset_ms.load(Ordering::Relaxed);
+    if offset_ms != 0 {
+        let upstream_now = chrono::Utc::now() + chrono::Duration::milliseconds(offset_ms);
+        if let Ok(value) = axum::http::HeaderValue::from_str(
+            &upstream_now.format("%a, %d %b %Y %H:%M:%S GMT").to_string(),
+        ) {
+            resp.headers_mut().insert(axum::http::header::DATE, value);
+        }
     }
+    resp
 }
 
 /// 默认 mock 补全:usage 5 输入(含 2 缓存)+ 3 输出。
@@ -231,6 +285,15 @@ pub struct TestApp {
     /// 缓存的 admin JWT;restart 后启动期会重置 admin 密码(token_version+1),
     /// 缓存随之作废。
     admin_token: tokio::sync::Mutex<Option<String>>,
+    /// 这个应用实例专用的 HTTP 客户端(连接池复用 keep-alive)。每个请求
+    /// 新建客户端等于每个请求一条新 TCP 连接:一个用例约 200 条,全量套件
+    /// 一分钟内几万条,macOS 16384 个临时端口在 TIME_WAIT 里耗尽后随机报
+    /// `Can't assign requested address`(2026-12-12 实测)。restart 时换新:
+    /// 旧进程的连接已死,不留陈旧连接在池里。
+    client: reqwest::Client,
+    /// 被测进程 stdout(日志)的落盘文件;None = 丢弃。日志断言的用例经
+    /// [`TestApp::spawn_capturing_logs`] 打开。
+    log_path: Option<std::path::PathBuf>,
 }
 
 fn spawn_child(
@@ -238,7 +301,20 @@ fn spawn_child(
     port: u16,
     extra_env: &[(String, String)],
     db: &TestSchema,
+    log_path: Option<&std::path::Path>,
 ) -> Child {
+    // tracing 默认写 stdout(正式环境里就是 tmux 窗口里那些日志)。
+    let stdout = match log_path {
+        Some(path) => {
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .expect("open test log file");
+            Stdio::from(file)
+        }
+        None => Stdio::null(),
+    };
     Command::new(env!("CARGO_BIN_EXE_aikun"))
         // 先丢掉运行测试的机器自己的代理,再套用例显式给的环境变量。
         // 顺序反过来会把 Kimi 直连对照用的黑洞代理也清掉。
@@ -248,7 +324,6 @@ fn spawn_child(
         .env_remove("HTTP_PROXY")
         .env_remove("HTTPS_PROXY")
         .env_remove("ALL_PROXY")
-        .envs(extra_env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
         .current_dir(dir)
         .env("AIKUN_HOST", format!("127.0.0.1:{}", port))
         .env("AIKUN_JWT_SECRET", "e2e-test-secret-not-for-production")
@@ -259,7 +334,10 @@ fn spawn_child(
         // 检查通道:已知密码重置 admin,登录 /api/auth/login 拿 JWT
         .env("AIKUN_RESET_ADMIN_PASSWORD", E2E_ADMIN_PASSWORD)
         .env("AIKUN_HEALTH_CHECK_INTERVAL", "3600")
-        .stdout(Stdio::null())
+        // 用例显式给的环境变量最后套用:默认值之上可覆盖(如把健康检查 /
+        // 模型实测间隔调小以观察后台循环)。
+        .envs(extra_env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+        .stdout(stdout)
         .stderr(Stdio::null())
         .spawn()
         .expect("failed to spawn aikun binary")
@@ -356,11 +434,31 @@ impl TestApp {
 
     /// 同 spawn,额外注入环境变量(如 AIKUN_CACHE_MODE)。
     pub async fn spawn_with_env(extra: &[(&str, &str)]) -> Self {
+        Self::spawn_inner(extra, false).await
+    }
+
+    /// 同 [`TestApp::spawn_with_env`],但把被测进程的日志(stdout)落到
+    /// 临时目录里的 `aikun.log`,用 [`TestApp::log_text`] 读取——断言后台
+    /// 循环(健康检查、模型实测、出网状态)行为的用例用。
+    pub async fn spawn_capturing_logs(extra: &[(&str, &str)]) -> Self {
+        Self::spawn_inner(extra, true).await
+    }
+
+    /// 被测进程到目前为止写出的日志(没开捕获时为空串)。
+    pub fn log_text(&self) -> String {
+        self.log_path
+            .as_deref()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .unwrap_or_default()
+    }
+
+    async fn spawn_inner(extra: &[(&str, &str)], capture_logs: bool) -> Self {
         let extra_env: Vec<(String, String)> = extra
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
         let dir = tempfile::tempdir().unwrap();
+        let log_path = capture_logs.then(|| dir.path().join("aikun.log"));
         // schema 只建一次。换端口重拉和 restart 都连回它。
         let db = TestSchema::create("e2e").await;
         // 端口竞态根治:free_port() 释放端口后、子进程 bind 前的窗口里,端口可能
@@ -368,7 +466,7 @@ impl TestApp {
         // (全量套件并行时可复现)。对策:探测到子进程早退或超时,换端口
         // 重拉,至多 3 次——正常路径零额外开销。
         let mut port = free_port();
-        let mut child = spawn_child(dir.path(), port, &extra_env, &db);
+        let mut child = spawn_child(dir.path(), port, &extra_env, &db, log_path.as_deref());
         let mut ready = false;
         for attempt in 0..3 {
             if probe_ready(&mut child, &format!("http://127.0.0.1:{}", port)).await {
@@ -382,7 +480,7 @@ impl TestApp {
             let _ = child.kill();
             let _ = child.wait();
             port = free_port();
-            child = spawn_child(dir.path(), port, &extra_env, &db);
+            child = spawn_child(dir.path(), port, &extra_env, &db, log_path.as_deref());
         }
         assert!(ready);
         let mut app = Self {
@@ -393,6 +491,8 @@ impl TestApp {
             extra_env,
             db,
             admin_token: tokio::sync::Mutex::new(None),
+            client: http_client(),
+            log_path,
         };
         app.wait_ready().await;
         // 全新库启动时会 seed 内置默认价格;各用例自行维护价格数据,
@@ -406,10 +506,17 @@ impl TestApp {
     pub async fn restart(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        self.child = spawn_child(self.dir.path(), self.port, &self.extra_env, &self.db);
+        self.child = spawn_child(
+            self.dir.path(),
+            self.port,
+            &self.extra_env,
+            &self.db,
+            self.log_path.as_deref(),
+        );
         // 启动期 AIKUN_RESET_ADMIN_PASSWORD 再次重置(token_version+1),
         // 旧 admin JWT 全部失效:丢弃缓存,下次按需重新登录。
         *self.admin_token.lock().await = None;
+        self.client = http_client();
         self.wait_ready().await;
     }
 
@@ -420,8 +527,10 @@ impl TestApp {
         );
     }
 
+    /// 打这个应用实例的 HTTP 客户端(reqwest 内部是 Arc,克隆只是拿一份
+    /// 同一连接池的句柄)。
     pub fn client(&self) -> reqwest::Client {
-        http_client()
+        self.client.clone()
     }
 
     // ---------- 检查通道:管理面 API ----------

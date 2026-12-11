@@ -3,13 +3,57 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use futures_util::future::join_all;
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::channel::transport::{
     cached_client, cached_client_direct, sanitize_log_url, sanitize_proxy_url,
 };
+use crate::channel::{clock, egress};
 use crate::config::AppConfig;
 use crate::store::AppStore;
+
+/// 一次健康探测的结论(通用探测与各适配器自己的探测同形)。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ProbeOutcome {
+    /// `healthy` / `degraded` / `unhealthy`。
+    pub status: &'static str,
+    pub latency_ms: f64,
+    /// 传输层失败:上游一个 HTTP 响应都没给(连不上 / DNS / 超时)。401 / 5xx
+    /// 不算——那是"连得上,但上游拒绝了"。出网中断的判断靠它,见 [`egress`]。
+    pub transport_failure: bool,
+    /// 2xx 探测响应的 `Date` 头(上游时钟),系统时钟巡检用,见 [`clock`]。
+    pub upstream_time: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl ProbeOutcome {
+    /// 拿到了上游的 HTTP 响应。
+    pub(crate) fn http(status: &'static str, latency_ms: f64) -> Self {
+        Self {
+            status,
+            latency_ms,
+            transport_failure: false,
+            upstream_time: None,
+        }
+    }
+
+    /// 连不上:传输层失败。
+    pub(crate) fn transport(status: &'static str, latency_ms: f64) -> Self {
+        Self {
+            transport_failure: true,
+            ..Self::http(status, latency_ms)
+        }
+    }
+
+    pub(crate) fn healthy(resp: &reqwest::Response, latency_ms: f64) -> Self {
+        let mut out = Self::http("healthy", latency_ms);
+        out.upstream_time = resp
+            .headers()
+            .get(reqwest::header::DATE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(clock::parse_http_date);
+        out
+    }
+}
 
 /// Check the health of a single provider by making a lightweight request to the models endpoint.
 #[allow(clippy::too_many_arguments)]
@@ -22,7 +66,7 @@ pub async fn check_provider_health(
     proxy_url: &str,
     channel_kind: &str,
     connect_timeout_secs: u64,
-) -> (String, f64) {
+) -> ProbeOutcome {
     // MiniMax Code:llm 网关没有 /models(实测 401),按它探测会把好渠道判成
     // 故障;改打账号网关的模型目录描述符(与账号信息拉模型是同一个请求)。
     if channel_kind.trim() == aikun_channels::adapters::workbuddy::KIND {
@@ -103,7 +147,7 @@ pub async fn check_provider_health(
                     "Health check OK: {} -> {} ({}ms)",
                     log_url, status, elapsed as i64
                 );
-                ("healthy".to_string(), elapsed)
+                ProbeOutcome::healthy(&resp, elapsed)
             } else if status.is_server_error()
                 || status == reqwest::StatusCode::UNAUTHORIZED
                 || status == reqwest::StatusCode::FORBIDDEN
@@ -115,13 +159,13 @@ pub async fn check_provider_health(
                     "Health check unhealthy: {} -> {} ({}ms)",
                     log_url, status, elapsed as i64
                 );
-                ("unhealthy".to_string(), elapsed)
+                ProbeOutcome::http("unhealthy", elapsed)
             } else {
                 info!(
                     "Health check degraded: {} -> {} ({}ms)",
                     log_url, status, elapsed as i64
                 );
-                ("degraded".to_string(), elapsed)
+                ProbeOutcome::http("degraded", elapsed)
             }
         }
         Err(e) => {
@@ -137,7 +181,7 @@ pub async fn check_provider_health(
                 e,
                 latency as i64
             );
-            ("unhealthy".to_string(), latency)
+            ProbeOutcome::transport("unhealthy", latency)
         }
     }
 }
@@ -167,17 +211,21 @@ pub async fn run_health_check_loop(
     let interval = std::time::Duration::from_secs(config.health_check_interval);
     // 启动即跑首轮,再按 interval 周期执行——否则启动后最长一个 interval
     // 内零探测,而 model_test 循环的注释假设 health ping 覆盖启动期。
+    // 时钟告警的状态跨轮持有:同一个偏移只报一次,恢复时再提一句。
+    let mut clock_reported = None;
     loop {
-        run_health_check_round(&store, &config, &clients).await;
+        run_health_check_round(&store, &config, &clients, &mut clock_reported).await;
         tokio::time::sleep(interval).await;
     }
 }
 
-/// 一轮健康检查:日志清理 + 并发探测所有启用渠道 + 持久化结果。
+/// 一轮健康检查:日志清理 + 并发探测所有启用渠道 + 持久化结果 + 出网状态与
+/// 系统时钟巡检。
 async fn run_health_check_round(
     store: &Arc<AppStore>,
     config: &AppConfig,
     clients: &Arc<Mutex<HashMap<String, reqwest::Client>>>,
+    clock_reported: &mut Option<i64>,
 ) {
     info!("Running periodic health check...");
 
@@ -242,8 +290,7 @@ async fn run_health_check_round(
                         );
                         return (
                             id,
-                            "unhealthy".to_string(),
-                            started.elapsed().as_millis() as f64,
+                            ProbeOutcome::http("unhealthy", started.elapsed().as_millis() as f64),
                         );
                     }
                     Err(crate::channel::oauth::CredentialError::Transient(_)) => {
@@ -252,10 +299,14 @@ async fn run_health_check_round(
                             id,
                             started.elapsed().as_millis()
                         );
+                        // 换发是打 token 端点的网络请求:暂时失败按传输层失败
+                        // 计(断网时托管渠道走的是这条分支,而不是下面的探测)。
                         return (
                             id,
-                            "degraded".to_string(),
-                            started.elapsed().as_millis() as f64,
+                            ProbeOutcome::transport(
+                                "degraded",
+                                started.elapsed().as_millis() as f64,
+                            ),
                         );
                     }
                 }
@@ -263,7 +314,7 @@ async fn run_health_check_round(
                 None
             };
             let probed = authed.as_ref().unwrap_or(p);
-            let (status, latency) = match tokio::time::timeout(
+            let out = match tokio::time::timeout(
                 std::time::Duration::from_secs(probe_timeout),
                 check_provider_health(
                     &clients,
@@ -281,18 +332,54 @@ async fn run_health_check_round(
                 Ok(r) => r,
                 Err(_) => {
                     info!("Health check [{}]: timed out after {}s", id, probe_timeout);
-                    ("unhealthy".to_string(), probe_timeout as f64 * 1000.0)
+                    ProbeOutcome::transport("unhealthy", probe_timeout as f64 * 1000.0)
                 }
             };
             info!(
                 "Health check [{}]: status={}, latency={}ms",
-                id, status, latency as i64
+                id, out.status, out.latency_ms as i64
             );
-            (id, status, latency)
+            (id, out)
         }
     }));
 
-    let results: Vec<(String, String, f64)> = probes.await;
+    let results: Vec<(String, ProbeOutcome)> = probes.await;
+
+    // 出网状态:整轮每个探测都在传输层失败 → 大概率是本机出网断了,而不是
+    // 每家上游同时挂了。只在翻转时打日志(断 / 恢复各一行)。
+    let probed = results.len();
+    let transport_failures = results.iter().filter(|(_, o)| o.transport_failure).count();
+    match egress::record(egress::judge(probed, transport_failures)) {
+        Some(true) => warn!(
+            "出网链路疑似中断:本轮 {probed}/{probed} 个探测都在传输层失败(连不上 / DNS / 超时)。\
+             渠道的 unhealthy 反映的是本机出网,不是各家上游;后台模型实测在恢复前跳过。"
+        ),
+        Some(false) => info!(
+            "出网链路恢复:本轮有探测拿到了上游的 HTTP 响应({transport_failures}/{probed} 个传输层失败)。"
+        ),
+        _ => {}
+    }
+
+    // 系统时钟巡检(出网正常时才有参照可取)。
+    if !egress::is_down() {
+        let samples: Vec<_> = results
+            .iter()
+            .filter_map(|(_, o)| o.upstream_time)
+            .map(|upstream| (upstream, chrono::Utc::now()))
+            .collect();
+        match clock::observe(&samples, clock_reported) {
+            Some(clock::ClockNotice::Skewed(secs)) => warn!(
+                "系统时钟与上游时间对不上:本地时钟 {} 上游时间(参照:上游 HTTP 响应的 Date 头)。\
+                 闲时免费窗口、OAuth 凭证有效期、TLS 证书校验都按本机时钟算——请检查 NTP / 时间同步",
+                clock::describe_skew(secs)
+            ),
+            Some(clock::ClockNotice::Recovered) => info!(
+                "系统时钟与上游时间重新对上(偏差回到 {}s 以内)",
+                clock::SKEW_WARN_SECS
+            ),
+            None => {}
+        }
+    }
 
     // Only record the ping outcome: latency_ms is the real-request EMA
     // used for routing and must not be overwritten by ping latency
@@ -300,7 +387,7 @@ async fn run_health_check_round(
     // 健康态同时镜像到拓扑快照(该写不进表令牌;进程内直接同步,
     // 选路下一请求立即看到)。
     let snap = crate::channel::registry::shared().cached();
-    for (id, status, _latency) in &results {
+    for (id, status, _latency) in results.iter().map(|(id, o)| (id, o.status, o.latency_ms)) {
         if let Err(e) = store.channels.record_health_ping(id, status).await {
             tracing::error!("Failed to update provider health: {e}");
             continue;

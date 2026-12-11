@@ -82,15 +82,67 @@ pub fn responses_req_to_openai(body: &Value) -> Value {
             }
         }
         Value::Array(items) => {
+            // 连续的 function_call(并行工具调用)合并进同一条 assistant 消息。
+            // chat 协议要求带 tool_calls 的 assistant 消息后面紧跟每个 id 的
+            // tool 消息;逐条拆开时,前一条后面跟的是另一条 assistant,严格校验
+            // 的上游直接 400(DeepSeek:`An assistant message with 'tool_calls'
+            // must be followed by tool messages …`;2026-12-11 实录 4 次)。
+            // 中间夹着没有 chat 对应物的项(reasoning / item_reference)不打断
+            // 合并——它们本来就不产出消息。
+            let mut pending_calls: Vec<Value> = Vec::new();
             for item in items {
+                if item["type"].as_str() == Some("function_call") {
+                    pending_calls.push(responses_tool_call(item));
+                    continue;
+                }
+                if responses_item_produces_message(item) {
+                    flush_tool_calls(&mut pending_calls, &mut messages);
+                }
                 responses_input_item_to_openai(item, &mut messages);
             }
+            flush_tool_calls(&mut pending_calls, &mut messages);
         }
         _ => {}
     }
     out.insert("messages".into(), json!(messages));
 
     Value::Object(out)
+}
+
+/// Responses 的 function_call → chat 的 tool_call 条目(`call_id` 是工具调用
+/// 关联 id,映射为 chat 的 tool_call id;旧形态只有 `id`)。
+fn responses_tool_call(item: &Value) -> Value {
+    json!({
+        "id": item["call_id"]
+            .as_str()
+            .or_else(|| item["id"].as_str())
+            .unwrap_or(""),
+        "type": "function",
+        "function": {
+            "name": item["name"].as_str().unwrap_or(""),
+            "arguments": item["arguments"].as_str().unwrap_or(""),
+        }
+    })
+}
+
+/// 该 input 项会不会产出 chat 消息(省略 type 的简易写法按 message 算)。
+fn responses_item_produces_message(item: &Value) -> bool {
+    matches!(
+        item["type"].as_str(),
+        None | Some("message") | Some("function_call_output")
+    )
+}
+
+/// 把攒下的连续 function_call 落成一条 assistant 消息(多个 = 并行工具调用)。
+fn flush_tool_calls(pending: &mut Vec<Value>, messages: &mut Vec<Value>) {
+    if pending.is_empty() {
+        return;
+    }
+    messages.push(json!({
+        "role": "assistant",
+        "content": "",
+        "tool_calls": std::mem::take(pending),
+    }));
 }
 
 /// Append one Responses input item to the chat messages list.
@@ -110,21 +162,10 @@ pub fn responses_input_item_to_openai(item: &Value, messages: &mut Vec<Value>) {
         }
         "function_call" => {
             // call_id 是 Responses 的工具调用关联 id,映射为 chat 的 tool_call id。
-            let id = item["call_id"]
-                .as_str()
-                .or_else(|| item["id"].as_str())
-                .unwrap_or("");
             messages.push(json!({
                 "role": "assistant",
                 "content": "",
-                "tool_calls": [{
-                    "id": id,
-                    "type": "function",
-                    "function": {
-                        "name": item["name"].as_str().unwrap_or(""),
-                        "arguments": item["arguments"].as_str().unwrap_or(""),
-                    }
-                }]
+                "tool_calls": [responses_tool_call(item)]
             }));
         }
         "function_call_output" => {
@@ -241,6 +282,66 @@ mod tests {
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0]["function"]["name"], "f");
         assert_eq!(out["tool_choice"], "auto");
+    }
+
+    /// 并行工具调用:连续多个 function_call 合并进同一条 assistant 消息,后面
+    /// 才是各自的 tool 结果——逐条拆开时第一条 assistant 后面跟的是另一条
+    /// assistant,DeepSeek 等严格校验的上游直接 400。
+    #[test]
+    fn request_responses_parallel_function_calls_merge_into_one_assistant_message() {
+        let body = json!({
+            "model": "m",
+            "input": [
+                {"type": "message", "role": "user", "content": [
+                    {"type": "input_text", "text": "run both"}
+                ]},
+                {"type": "function_call", "call_id": "c1", "name": "f", "arguments": "{\"a\":1}"},
+                {"type": "function_call", "call_id": "c2", "name": "g", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "c1", "output": "one"},
+                {"type": "function_call_output", "call_id": "c2", "output": "two"}
+            ]
+        });
+        let out = convert_request(&body, Protocol::Responses, Protocol::OpenAi);
+        assert_eq!(
+            out["messages"],
+            json!([
+                {"role": "user", "content": "run both"},
+                {"role": "assistant", "content": "", "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{\"a\":1}"}},
+                    {"id": "c2", "type": "function", "function": {"name": "g", "arguments": "{}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "c1", "content": "one"},
+                {"role": "tool", "tool_call_id": "c2", "content": "two"}
+            ])
+        );
+    }
+
+    /// 连续 function_call 之间夹着 reasoning(没有 chat 对应物)不打断合并;
+    /// 工具结果之后的 function_call 属于下一轮,另起一条 assistant。
+    #[test]
+    fn request_responses_reasoning_does_not_split_parallel_calls() {
+        let body = json!({
+            "model": "m",
+            "input": [
+                {"type": "function_call", "call_id": "c1", "name": "f", "arguments": "{}"},
+                {"type": "reasoning", "summary": []},
+                {"type": "function_call", "call_id": "c2", "name": "g", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "c1", "output": "one"},
+                {"type": "function_call_output", "call_id": "c2", "output": "two"},
+                {"type": "function_call", "call_id": "c3", "name": "h", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "c3", "output": "three"}
+            ]
+        });
+        let out = convert_request(&body, Protocol::Responses, Protocol::OpenAi);
+        let msgs = out["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 5, "{msgs:?}");
+        assert_eq!(msgs[0]["tool_calls"].as_array().unwrap().len(), 2);
+        assert_eq!(msgs[0]["tool_calls"][0]["id"], "c1");
+        assert_eq!(msgs[0]["tool_calls"][1]["id"], "c2");
+        assert_eq!(msgs[1]["tool_call_id"], "c1");
+        assert_eq!(msgs[2]["tool_call_id"], "c2");
+        assert_eq!(msgs[3]["tool_calls"][0]["id"], "c3");
+        assert_eq!(msgs[4]["tool_call_id"], "c3");
     }
 
     #[test]

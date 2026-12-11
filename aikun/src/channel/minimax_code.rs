@@ -23,6 +23,7 @@
 use md5::{Digest, Md5};
 use serde_json::Value;
 
+use crate::channel::health::ProbeOutcome;
 use crate::channel::oauth::{OAuthApp, TokenManager};
 
 const USER_INFO: &str = "/v1/api/user/info";
@@ -201,7 +202,7 @@ pub async fn probe_health(
     timeout_secs: u64,
     proxy_url: &str,
     connect_timeout_secs: u64,
-) -> (String, f64) {
+) -> ProbeOutcome {
     let start = std::time::Instant::now();
     let client = crate::channel::transport::cached_client(
         clients,
@@ -228,7 +229,7 @@ pub async fn probe_health(
                 resp.status(),
                 latency as i64
             );
-            ("healthy".to_string(), latency)
+            ProbeOutcome::healthy(&resp, latency)
         }
         Ok(resp)
             if resp.status().is_server_error()
@@ -241,7 +242,7 @@ pub async fn probe_health(
                 resp.status(),
                 latency as i64
             );
-            ("unhealthy".to_string(), latency)
+            ProbeOutcome::http("unhealthy", latency)
         }
         Ok(resp) => {
             tracing::info!(
@@ -250,7 +251,7 @@ pub async fn probe_health(
                 resp.status(),
                 latency as i64
             );
-            ("degraded".to_string(), latency)
+            ProbeOutcome::http("degraded", latency)
         }
         Err(e) => {
             tracing::info!(
@@ -259,7 +260,7 @@ pub async fn probe_health(
                 describe(e),
                 latency as i64
             );
-            ("unhealthy".to_string(), latency)
+            ProbeOutcome::transport("unhealthy", latency)
         }
     }
 }

@@ -281,6 +281,31 @@ pub async fn record_request_result(
     breaker::record_success(provider_id);
 }
 
+/// 模型实测(后台巡检 / 管理端测试)的结果回写。EMA 与健康态照常更新,
+/// 成功照常清零连败与熔断;**失败不计 consecutive_failures、不进熔断**。
+///
+/// 实测是诊断信号,不是用户流量:它失败时既不该当场禁用渠道(文档一直这么
+/// 写),也不该把连败计数垫高——垫高了等于给下一次真实请求的偶发失败上膛:
+/// `record_failure_with_reason` 只看「写后的连败数 ≥ 阈值」,一次失败就够。
+/// 2026-12-11 实录:出网中断期间 6 轮巡检把 minimax 垫到 60 / DeepSeek 到 12
+/// (阈值 5),中间没有任何一次真实请求失败。
+pub async fn record_probe_result(store: &AppStore, provider_id: &str, latency_ms: f64, ok: bool) {
+    record_outcome(
+        store.channels.as_ref(),
+        provider_id,
+        latency_ms,
+        if ok {
+            AttemptResult::Success
+        } else {
+            AttemptResult::UpstreamFailure { counts: false }
+        },
+    )
+    .await;
+    if ok {
+        breaker::record_success(provider_id);
+    }
+}
+
 // ---- 失败分类守卫(单测锁定)----
 /// 0(传输)/408/429/5xx 属上游侧;其余 4xx 是客户端请求的错,不伤渠道健康。
 pub(crate) fn is_upstream_failure(status: u16) -> bool {
@@ -596,6 +621,40 @@ mod tests {
             assert!(!row.is_active, "3 次到阈值:{row:?}");
             assert_eq!(row.health_status, "unhealthy");
             assert!(row.disabled_reason.contains("连续失败 3 次"), "{row:?}");
+        });
+    }
+
+    /// 模型实测失败不计连败、不进熔断:断网期间巡检每轮每个失败组合都回写一次,
+    /// 连败数必须原地不动(垫高了,恢复后一次真实失败就把渠道自动禁用);随后
+    /// 一次真实失败只 +1,远不到阈值。成功照常清零。
+    #[test]
+    fn probe_failures_do_not_inflate_consecutive_failures() {
+        crate::channel::test_support::run_big_stack(async {
+            let store = crate::channel::test_support::test_store().await;
+            let p = fresh_channel(&store).await;
+            for _ in 0..60 {
+                record_probe_result(&store, &p.id, 100.0, false).await;
+            }
+            let row = store.channels.get_provider(&p.id).await.unwrap().unwrap();
+            assert_eq!(row.consecutive_failures, 0, "实测失败不计连败:{row:?}");
+            assert!(row.is_active, "实测失败不禁用:{row:?}");
+            assert!(
+                row.error_rate > 0.9,
+                "error_rate 照常推高:{}",
+                row.error_rate
+            );
+            assert!(!breaker::is_skipped(&p.id), "实测失败不进熔断");
+
+            // 真实请求失败照旧 +1:离阈值 5 还远
+            record_failure_with_reason(&store, &p.id, 1.0, 0, 5, true, None).await;
+            let row = store.channels.get_provider(&p.id).await.unwrap().unwrap();
+            assert_eq!(row.consecutive_failures, 1);
+            assert!(row.is_active);
+
+            // 实测成功清零
+            record_probe_result(&store, &p.id, 50.0, true).await;
+            let row = store.channels.get_provider(&p.id).await.unwrap().unwrap();
+            assert_eq!(row.consecutive_failures, 0);
         });
     }
 

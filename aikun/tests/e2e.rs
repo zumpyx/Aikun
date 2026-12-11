@@ -37,9 +37,55 @@ fn has_log_with_status(page: &Value, status: i64) -> bool {
     })
 }
 
+/// 某用户日志页里存在 status_code 与 error_message 片段都匹配的行。
+fn has_log_with_status_and_text(page: &Value, status: i64, needle: &str) -> bool {
+    page["items"].as_array().is_some_and(|items| {
+        items.iter().any(|l| {
+            l["status_code"].as_i64() == Some(status)
+                && l["error_message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains(needle))
+        })
+    })
+}
+
 /// 渠道 error_rate 已被失败尝试抬升(EMA 记账落库)。
 fn error_rate_lifted(p: &Value) -> bool {
     p["error_rate"].as_f64().unwrap_or(0.0) > 0.0
+}
+
+/// 一条完整的 OpenAI 对话流(usage:10 输入含 6 缓存 + 4 输出)。
+const GOOD_CHAT_SSE: &str = concat!(
+    "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\n",
+    "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hello\"},\"finish_reason\":null}]}\n\n",
+    "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+    "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":4,\"total_tokens\":14,\"prompt_tokens_details\":{\"cached_tokens\":6}}}\n\n",
+    "data: [DONE]\n\n",
+);
+
+/// 首个事件之前的残片(没有空行结尾,不构成完整事件)。
+const PARTIAL_FIRST_EVENT: &str =
+    "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"index\":0,\"delta\":{\"con";
+
+async fn post_chat_stream(app: &TestApp, key: &str) -> reqwest::Response {
+    app.client()
+        .post(format!("{}/v1/chat/completions", app.base))
+        .bearer_auth(key)
+        .json(&json!({
+            "model": "gpt-4",
+            "stream": true,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap()
+}
+
+fn count_chat_requests(mock: &MockUpstream) -> usize {
+    mock.requests()
+        .iter()
+        .filter(|r| r.path == "/v1/chat/completions")
+        .count()
 }
 
 /// 自定义 usage 的 OpenAI 补全(仪表盘用例需要受控 token 数)。
@@ -271,39 +317,183 @@ async fn envelope_200_counts_as_failure_not_success() {
     assert_ne!(p["health_status"], "unknown", "健康态应降级:{p}");
 }
 
+/// 上游 200+SSE 头却一个事件都没发就 EOF:首事件闸门在移交前判失败,重试
+/// (全局 3 次)耗尽后客户端拿到一个真正的 502——SDK 会当 5xx 自动重试;
+/// 旧实现先提交 200 再补流内错误帧,客户端只能当成功响应解析出一个错误。
 #[tokio::test]
 async fn empty_sse_stream_is_failure() {
     let mock = MockUpstream::start().await;
     let app = TestApp::spawn().await;
     let user = app.seed_user_funded().await;
     let pid = seed_openai_provider(&app, &mock, "p1").await;
-    mock.push_sse("");
+    for _ in 0..3 {
+        mock.push_sse("");
+    }
 
-    let req = app
-        .client()
-        .post(format!("{}/v1/chat/completions", app.base))
-        .json(&json!({
-            "model": "gpt-4",
-            "stream": true,
-            "messages": [{"role": "user", "content": "hi"}]
-        }));
-    let resp = req.bearer_auth(&user.api_key).send().await.unwrap();
-    assert_eq!(resp.status(), 200, "stream already committed to 200");
-    let text = resp.text().await.unwrap();
-    assert!(text.contains("[DONE]"), "stream must terminate: {text}");
-    assert!(
-        text.contains("error"),
-        "stream must report the failure: {text}"
+    let resp = post_chat_stream(&app, &user.api_key).await;
+    assert_eq!(
+        resp.status(),
+        502,
+        "首事件之前就结束:响应头都没发,不提交 200"
     );
+    let v: Value = resp.json().await.unwrap();
+    assert_eq!(v["error"]["type"], "upstream_error", "{v}");
 
     app.wait_admin(
         &format!("/api/logs?user_id={}&limit=200", user.id),
         WAIT,
-        |page| has_log_with_status(page, 502),
+        |page| has_log_with_status_and_text(page, 502, "before first event"),
     )
     .await;
     app.wait_admin(&format!("/api/providers/{pid}"), WAIT, error_rate_lifted)
         .await;
+}
+
+/// 上游在首个事件之前掐断连接——2026-12-11 DeepSeek 断流的形态(`peer
+/// closed connection without sending TLS close_notify`,3~54 秒后断,一个
+/// 事件都没到)。此时还没向客户端写出任何字节:网关在同一渠道上重试,
+/// 客户端拿到的是一条干净的流,没有错误帧;失败的那次尝试落一条带根因的
+/// 502 日志且不计费。
+#[tokio::test]
+async fn stream_broken_before_first_event_is_retried_transparently() {
+    let mock = MockUpstream::start().await;
+    let app = TestApp::spawn().await;
+    let user = app.seed_user_funded().await;
+    seed_openai_provider(&app, &mock, "p1").await;
+    mock.push_broken_sse(PARTIAL_FIRST_EVENT);
+    mock.push_sse(GOOD_CHAT_SSE);
+
+    let resp = post_chat_stream(&app, &user.api_key).await;
+    assert_eq!(resp.status(), 200, "重试成功:客户端看到的是正常流");
+    let text = resp.text().await.unwrap();
+    assert!(text.contains("Hello"), "{text}");
+    assert_eq!(text.matches("[DONE]").count(), 1, "终止帧恰好一次:{text}");
+    assert!(
+        !text.contains("\"error\"") && !text.contains("event: error"),
+        "不得出现错误帧:{text}"
+    );
+
+    // 上游被打了两次:第一次断流,第二次成功
+    assert_eq!(count_chat_requests(&mock), 2);
+
+    // 失败尝试落 502 日志,写明"首事件之前断的"和根因
+    app.wait_admin(
+        &format!("/api/logs?user_id={}&limit=200", user.id),
+        WAIT,
+        |page| has_log_with_status_and_text(page, 502, "upstream stream error before first event"),
+    )
+    .await;
+    // 成功那次照常记账(10 输入含 6 缓存 → 4 未缓存 + 6 缓存,4 输出),
+    // 失败的尝试不记成功行
+    let page = app
+        .wait_admin(
+            &format!("/api/logs?user_id={}&limit=200", user.id),
+            WAIT,
+            |page| {
+                page["items"].as_array().is_some_and(|items| {
+                    items.iter().any(|l| {
+                        l["success"] == json!(true) && l["total_tokens"].as_i64() == Some(14)
+                    })
+                })
+            },
+        )
+        .await;
+    let ok: Vec<&Value> = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|l| l["success"] == json!(true))
+        .collect();
+    assert_eq!(ok.len(), 1, "只有成功的那次记成功行");
+    assert_eq!(
+        (
+            ok[0]["prompt_tokens"].clone(),
+            ok[0]["completion_tokens"].clone(),
+            ok[0]["total_tokens"].clone(),
+            ok[0]["cached_tokens"].clone(),
+        ),
+        (json!(4), json!(4), json!(14), json!(6))
+    );
+}
+
+/// 首事件之前断流,换渠道重试:两个渠道服务同一模型时失败的那次不重试原
+/// 渠道,直接换另一个——客户端仍拿到一条干净的流。渠道亲和把首选钉在坏
+/// 渠道上,顺序因此是确定的。
+#[tokio::test]
+async fn stream_broken_before_first_event_fails_over_to_second_channel() {
+    let bad_mock = MockUpstream::start().await;
+    let good_mock = MockUpstream::start().await;
+    let app = TestApp::spawn().await;
+    let user = app.seed_user_funded().await;
+
+    // 只启用坏渠道时发一个成功的非流式请求:(key, model) 的渠道亲和钉在它上面
+    seed_openai_provider(&app, &bad_mock, "p-bad").await;
+    let resp = chat_completions(&app, &user.api_key).await;
+    assert_eq!(resp.status(), 200);
+    seed_openai_provider(&app, &good_mock, "p-good").await;
+
+    bad_mock.push_broken_sse(PARTIAL_FIRST_EVENT);
+    good_mock.push_sse(GOOD_CHAT_SSE);
+
+    let resp = post_chat_stream(&app, &user.api_key).await;
+    assert_eq!(resp.status(), 200, "换渠道后成功");
+    let text = resp.text().await.unwrap();
+    assert!(text.contains("Hello"), "{text}");
+    assert_eq!(text.matches("[DONE]").count(), 1, "终止帧恰好一次:{text}");
+    assert!(
+        !text.contains("\"error\"") && !text.contains("event: error"),
+        "不得出现错误帧:{text}"
+    );
+
+    // 坏渠道:钉住的那次流式尝试(非流式那次不算);好渠道:接住重试
+    assert_eq!(
+        bad_mock
+            .requests()
+            .iter()
+            .filter(|r| r.path == "/v1/chat/completions" && r.body.contains("\"stream\":true"))
+            .count(),
+        1,
+        "断流的渠道只试一次,随即换渠道"
+    );
+    assert_eq!(count_chat_requests(&good_mock), 1);
+
+    app.wait_admin(
+        &format!("/api/logs?user_id={}&limit=200", user.id),
+        WAIT,
+        |page| has_log_with_status_and_text(page, 502, "before first event"),
+    )
+    .await;
+}
+
+/// 首个事件之后才断流:已经有内容写给客户端,不能换渠道把两个渠道的输出
+/// 拼在一起(9.4)——照旧用流内错误帧收尾,日志写明是第几个事件之后断的,
+/// 也不再打上游。
+#[tokio::test]
+async fn stream_broken_after_first_event_reports_in_stream_error() {
+    let mock = MockUpstream::start().await;
+    let app = TestApp::spawn().await;
+    let user = app.seed_user_funded().await;
+    seed_openai_provider(&app, &mock, "p1").await;
+    mock.push_broken_sse(concat!(
+        "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hel\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"index\":0,\"del",
+    ));
+
+    let resp = post_chat_stream(&app, &user.api_key).await;
+    assert_eq!(resp.status(), 200, "已有内容写出:流已提交 200");
+    let text = resp.text().await.unwrap();
+    assert!(text.contains("Hel"), "首事件照常转发:{text}");
+    assert!(text.contains("\"error\""), "流内错误帧收尾:{text}");
+    assert_eq!(text.matches("[DONE]").count(), 1, "终止帧恰好一次:{text}");
+    // 脚本只有一条,之后回落默认补全:断流后没有再打上游
+    assert_eq!(count_chat_requests(&mock), 1, "首事件之后不重试、不换渠道");
+
+    app.wait_admin(
+        &format!("/api/logs?user_id={}&limit=200", user.id),
+        WAIT,
+        |page| has_log_with_status_and_text(page, 502, "after 1 event(s)"),
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -1094,20 +1284,21 @@ async fn responses_empty_sse_stream_is_failure() {
     let app = TestApp::spawn().await;
     let user = app.seed_user_funded().await;
     let pid = seed_openai_provider(&app, &mock, "p1").await;
-    mock.push_sse("");
+    for _ in 0..3 {
+        mock.push_sse("");
+    }
 
+    // 同 empty_sse_stream_is_failure:首个事件之前就结束,重试耗尽后是真正的
+    // 502(Responses 协议形状的错误体),不是"200 + error 事件"的流
     let resp = post_responses(
         &app,
         &user.api_key,
         json!({"model": "gpt-4", "stream": true, "input": "hi"}),
     )
     .await;
-    assert_eq!(resp.status(), 200, "stream already committed to 200");
+    assert_eq!(resp.status(), 502);
     let text = resp.text().await.unwrap();
-    // responses 协议:error 事件即终止,无 [DONE],也不得产出 response.completed
-    assert!(text.contains("event: error"), "{text}");
-    assert!(!text.contains("[DONE]"), "{text}");
-    assert!(!text.contains("response.completed"), "{text}");
+    assert!(text.contains("Upstream request failed"), "{text}");
 
     app.wait_admin(
         &format!("/api/logs?user_id={}&limit=200", user.id),
@@ -3504,6 +3695,7 @@ async fn zcode_plan_subscription_and_reset() {
 
     // 等后台自动领取结束(proxy_task 快照落库)——脚本队列 FIFO,
     // 不等会把后续 account-info 的响应吃掉
+    let mut claim_settled = false;
     for _ in 0..300 {
         let r = app
             .client()
@@ -3518,10 +3710,17 @@ async fn zcode_plan_subscription_and_reset() {
             .map(|a| a.iter().any(|x| x["provider_id"] == pid.as_str()))
             .unwrap_or(false)
         {
+            claim_settled = true;
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
+    // 这一段打的是真网(渠道 base 是常量 zcode.z.ai):没等到就继续,后台
+    // 任务会在后面某个时刻回来吃 mock 的脚本,失败点离原因很远。
+    assert!(
+        claim_settled,
+        "后台自动领取 30s 内没有落库快照(zcode.z.ai 不可达或很慢?)"
+    );
 
     // 渠道 base 切到 mock(account-info / reset / monitor 脚本全走 mock)
     let r = app
@@ -3654,6 +3853,7 @@ async fn zcode_plan_subscription_and_reset() {
                "user": {"phone": "13800000000"},
                "bigmodel": {"access_token": "bm-token-2"}}}),
     );
+    let before_relogin = mock.requests().len();
     let r = app
         .client()
         .post(format!("{}/api/providers/zcode/login-init", app.base))
@@ -3675,6 +3875,33 @@ async fn zcode_plan_subscription_and_reset() {
     let v: Value = r.json().await.unwrap();
     assert_eq!(v["status"], "ready", "{v}");
     assert_eq!(v["provider"]["id"], pid, "定位到既有渠道");
+
+    // 回填路径会 spawn 一次后台账号信息刷新,与下面的显式 account-info 共用
+    // 这条 FIFO 脚本队列。此刻队列是空的:后台刷新的 balance 撞上默认响应
+    // 当场失败,但它到达 mock 的时刻不确定——先等它打完(请求数稳定)再压
+    // 脚本,否则它会吃掉显式请求的响应(2026-12-12 实录:快的机器上后台
+    // 先到,显式请求的 balance 拿到默认响应 → 502 `balance code -1`;
+    // CI 慢一步所以是绿的)。
+    let mut seen = mock.requests().len();
+    let mut quiet = 0;
+    for _ in 0..300 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let now = mock.requests().len();
+        // before_relogin + 2 是 init + poll;多出来的才是后台刷新打的。
+        quiet = if now == seen && now >= before_relogin + 3 {
+            quiet + 1
+        } else {
+            0
+        };
+        seen = now;
+        if quiet >= 5 {
+            break;
+        }
+    }
+    assert!(
+        quiet >= 5,
+        "回填后的后台账号信息刷新 30s 内没有打完(mock 共 {seen} 条请求)"
+    );
 
     // 回填后的业务 token 生效:account-info 的 monitor 请求用新 token
     mock.push_json(

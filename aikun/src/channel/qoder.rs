@@ -24,8 +24,10 @@ use sha2::Sha256;
 use uuid::Uuid;
 
 use crate::AppState;
+use crate::channel::health::ProbeOutcome;
 use crate::channel::oauth::{OAuthApp, TokenGrant, TokenManager};
 use crate::channel::problem;
+use crate::channel::transport::SendFailure;
 use aikun_channels::adapters::qoder::{CN_GATEWAY, CN_OPENAPI, CN_SITE, gateway_for};
 
 const KIND: &str = aikun_channels::adapters::qoder::KIND;
@@ -489,16 +491,17 @@ pub async fn send_chat(
     provider: &aikun_channels::Provider,
     openai_body: &Value,
     ttfb_secs: u64,
-) -> Result<(reqwest::Response, f64), (Value, u16, f64)> {
+) -> Result<(reqwest::Response, f64), SendFailure> {
     let start = Instant::now();
     let access = provider.api_key.as_str();
     let uid = uid_for(client, provider, access).await;
     if uid.is_empty() {
-        return Err((
-            json!({"error":{"message":"Qoder 渠道缺少 uid，请重新在线登录","type":"upstream_error"}}),
-            502,
-            start.elapsed().as_millis() as f64,
-        ));
+        return Err(SendFailure {
+            body: json!({"error":{"message":"Qoder 渠道缺少 uid，请重新在线登录","type":"upstream_error"}}),
+            status: 502,
+            latency_ms: start.elapsed().as_millis() as f64,
+            detail: "qoder channel has no uid (re-login required)".to_string(),
+        });
     }
     let model_name = openai_body
         .get("model")
@@ -519,10 +522,9 @@ pub async fn send_chat(
             Ok(r) => r,
             Err(e) => {
                 tracing::warn!("qoder chat failed: {e}");
-                return Err((
-                    json!({"error":{"message":"Upstream request failed","type":"upstream_error"}}),
-                    502,
+                return Err(SendFailure::upstream_failed(
                     start.elapsed().as_millis() as f64,
+                    e,
                 ));
             }
         };
@@ -546,22 +548,24 @@ pub async fn send_chat(
                 tokio::time::sleep(Duration::from_secs(wait)).await;
                 continue;
             }
-            return Err((
-                json!({"error":{
+            return Err(SendFailure {
+                body: json!({"error":{
                     "message": format!("Qoder 正在排队(平台资源限制,前面 {} 个),约 {wait} 秒后重试", queue_len(&text)),
                     "type": "upstream_error"
                 }}),
-                429,
-                start.elapsed().as_millis() as f64,
-            ));
+                status: 429,
+                latency_ms: start.elapsed().as_millis() as f64,
+                detail: format!("qoder upstream queued the request (retry after {wait}s)"),
+            });
         }
         let detail = text.chars().take(300).collect::<String>();
         tracing::warn!("qoder 上游回了非流式体: {detail}");
-        return Err((
-            json!({"error":{"message": format!("Qoder 上游返回了非对话响应:{detail}"),"type":"upstream_error"}}),
-            502,
-            start.elapsed().as_millis() as f64,
-        ));
+        return Err(SendFailure {
+            body: json!({"error":{"message": format!("Qoder 上游返回了非对话响应:{detail}"),"type":"upstream_error"}}),
+            status: 502,
+            latency_ms: start.elapsed().as_millis() as f64,
+            detail: format!("qoder upstream returned a non-SSE body: {detail}"),
+        });
     }
 }
 
@@ -740,7 +744,7 @@ pub async fn probe_health(
     timeout_secs: u64,
     proxy_url: &str,
     connect_timeout_secs: u64,
-) -> (String, f64) {
+) -> ProbeOutcome {
     let start = Instant::now();
     let client = crate::channel::transport::cached_client(
         clients,
@@ -757,11 +761,14 @@ pub async fn probe_health(
         .await;
     let ms = start.elapsed().as_millis() as f64;
     match resp {
-        Ok(r) if r.status().is_success() => ("healthy".into(), ms),
+        Ok(r) if r.status().is_success() => ProbeOutcome::http("healthy", ms),
         Ok(r) if r.status().as_u16() == 401 || r.status().as_u16() == 403 => {
-            ("unhealthy".into(), ms)
+            ProbeOutcome::http("unhealthy", ms)
         }
-        _ => ("degraded".into(), ms),
+        // 传输层失败(连不上 / 超时)与其余 HTTP 状态(限流 / 5xx)都是 degraded,
+        // 但只有前者是"上游一个响应都没给"——出网中断的判断要分清。
+        Err(_) => ProbeOutcome::transport("degraded", ms),
+        Ok(_) => ProbeOutcome::http("degraded", ms),
     }
 }
 

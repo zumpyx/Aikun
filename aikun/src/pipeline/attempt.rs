@@ -26,11 +26,13 @@ use crate::channel::oauth::{CredentialError, RELOGIN_HINT, TokenManager};
 use crate::channel::selector::{
     spawn_pin_channel, spawn_record_failure, spawn_record_failure_with_reason, spawn_record_result,
 };
-use crate::channel::transport::{provider_secrets, send_raw, send_request};
+use crate::channel::transport::{SendFailure, provider_secrets, send_raw, send_request};
 use crate::models::Provider;
 use crate::pipeline::GatewayError;
 use crate::pipeline::context::RequestCtx;
 use crate::pipeline::dispatch::AttemptState;
+use crate::pipeline::error::transport_log_message;
+use crate::pipeline::stream::{StreamHandoff, idle_timeout};
 use aikun_protocol::{
     Protocol, convert_request, convert_response, extract_usage_any, valid_response_shape,
 };
@@ -39,14 +41,14 @@ use aikun_protocol::{
 pub(crate) enum AttemptOutcome {
     /// 最终客户端响应(非流式成功 / 致命错误已整形),候选迭代直接返回。
     Done(Response),
-    /// 流式移交:上游 200 + SSE。调用方(候选迭代)把整个 ctx move 进
-    /// SSE 生成器——移交后**不存在**再尝试的分支(9.4)。
+    /// 流式候选:上游 200 + SSE 头。调用方(候选迭代)先过首事件闸门
+    /// (`stream::first_event_gate`)——首个事件之前上游就断流 / 空流 / 超时
+    /// 的,回到候选迭代换渠道;过了闸门才把整个 ctx move 进 SSE 生成器。
+    /// 移交之后**不存在**再尝试的分支(9.4)。
     Stream {
         resp: reqwest::Response,
-        adapter: Arc<dyn crate::channel::ChannelAdapter>,
-        provider_protocol: Protocol,
-        provider_id: String,
-        idle_timeout_secs: i32,
+        /// 流转发单元要用的渠道侧参数。
+        handoff: StreamHandoff,
     },
     /// 本渠道失败(失败日志与渠道健康已记),交候选迭代分类。
     Failed(GatewayError),
@@ -127,8 +129,16 @@ pub(crate) async fn single_attempt(
     let send = send_upstream(state, ctx, provider, provider_protocol, upstream_body).await;
     let (resp, latency) = match send {
         Ok(v) => v,
-        Err((_err_body, status, latency)) => {
-            return transport_failure(state, ctx, provider, attempts, status, latency);
+        Err(f) => {
+            return transport_failure(
+                state,
+                ctx,
+                provider,
+                attempts,
+                f.status,
+                f.latency_ms,
+                f.detail,
+            );
         }
     };
     let mut resp = resp;
@@ -160,8 +170,16 @@ pub(crate) async fn single_attempt(
                         latency = l;
                         retried = Some(again);
                     }
-                    Err((_err_body, status, l)) => {
-                        return transport_failure(state, ctx, &again, attempts, status, l);
+                    Err(f) => {
+                        return transport_failure(
+                            state,
+                            ctx,
+                            &again,
+                            attempts,
+                            f.status,
+                            f.latency_ms,
+                            f.detail,
+                        );
                     }
                 }
             }
@@ -223,7 +241,8 @@ pub(crate) async fn single_attempt(
         }
         // 流式不在此记录成功:流结束时统一记一次(见 stream 模块),避免
         // 指标重复或自相矛盾。渠道亲和在交出 SSE 时就钉上:上游已经接受
-        // 了这条对话;流中途失败也不改钉,下一次仍先试这个渠道。
+        // 了这条对话;首事件之前断流或流中途失败都不改钉,下一次仍先试
+        // 这个渠道(被熔断冷却时选路自然跳过)。
         spawn_pin_channel(
             state.store.clone(),
             ctx.api_key_id.clone(),
@@ -234,10 +253,13 @@ pub(crate) async fn single_attempt(
         // 移交:整个 ctx 将被候选迭代 move 进 SSE 生成器。
         return AttemptOutcome::Stream {
             resp,
-            adapter,
-            provider_protocol,
-            provider_id: provider.id.clone(),
-            idle_timeout_secs: provider.timeout_secs,
+            handoff: StreamHandoff {
+                adapter,
+                provider_protocol,
+                provider_id: provider.id.clone(),
+                idle: idle_timeout(state, provider.timeout_secs),
+                started,
+            },
         };
     }
 
@@ -311,7 +333,7 @@ async fn send_upstream(
     provider: &Provider,
     provider_protocol: Protocol,
     upstream_body: Value,
-) -> Result<(reqwest::Response, f64), (Value, u16, f64)> {
+) -> Result<(reqwest::Response, f64), SendFailure> {
     match &ctx.conversion {
         crate::pipeline::context::Conversion::Passthrough { path } => {
             send_raw(
@@ -344,7 +366,9 @@ async fn send_upstream(
     }
 }
 
-/// 传输失败出口:渠道健康记一次失败 + 失败日志 + 合成 502(可换渠道)。
+/// 传输失败出口:渠道健康记一次失败 + 失败日志(带根因)+ 合成 502(可换渠道)。
+/// `detail` 是 [`crate::channel::transport::describe_error`] 的产物或超时说明
+/// (已剥 URL):随失败日志落库,分清 DNS / 连接被拒 / 超时。
 fn transport_failure(
     state: &AppState,
     ctx: &RequestCtx,
@@ -352,11 +376,57 @@ fn transport_failure(
     attempts: &mut AttemptState,
     status: u16,
     latency: f64,
+    detail: String,
 ) -> AttemptOutcome {
+    let error = GatewayError::transport_with_log(transport_log_message(&detail));
+    AttemptOutcome::Failed(record_transport_failure(
+        state, ctx, provider, attempts, status, latency, &error,
+    ))
+}
+
+/// 首事件闸门的失败出口:上游已回 200+SSE 头,但第一条完整事件之前就断流 /
+/// 空流 / 超时(见 `stream::first_event_gate`)。此刻还没向客户端写出任何字节,
+/// 与传输失败同口径——记渠道健康、带根因的失败日志、可换渠道的 502;不走
+/// 流内错误帧,也不会给客户端一个"200 之后才报错"的响应。
+pub(crate) fn stream_start_failure(
+    state: &AppState,
+    ctx: &RequestCtx,
+    provider: &Provider,
+    attempts: &mut AttemptState,
+    // 本次尝试的起点:闸门等待的时间计入延迟。
+    started: Instant,
+    detail: &str,
+) -> GatewayError {
+    let error = GatewayError::transport_with_log(format!(
+        "upstream stream error before first event: {detail}"
+    ));
+    record_transport_failure(
+        state,
+        ctx,
+        provider,
+        attempts,
+        502,
+        started.elapsed().as_millis() as f64,
+        &error,
+    )
+}
+
+/// 传输类失败(发送失败 / 首事件前断流)的公共记账:渠道健康一次 + 失败
+/// 日志(文案取 `error.log_message()`)。
+fn record_transport_failure(
+    state: &AppState,
+    ctx: &RequestCtx,
+    provider: &Provider,
+    attempts: &mut AttemptState,
+    status: u16,
+    latency: f64,
+    error: &GatewayError,
+) -> GatewayError {
     warn!(
         request_id = %ctx.request_id,
-        "Transport error from provider {}: status={} — failing over",
-        provider.name, status
+        "Transport error from provider {}: {} — failing over",
+        provider.name,
+        error.log_message().as_deref().unwrap_or("")
     );
     spawn_record_failure(
         state.store.clone(),
@@ -377,10 +447,10 @@ fn transport_failure(
             &ctx.request_type(),
             latency as i32,
             status as i32,
-            Some("upstream transport error".to_string()),
+            error.log_message(),
         ),
     );
-    AttemptOutcome::Failed(GatewayError::transport())
+    error.clone()
 }
 
 /// OAuth 托管渠道换发失败的出口(`started` 是本次尝试的起点,延迟按实际

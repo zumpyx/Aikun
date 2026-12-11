@@ -124,6 +124,38 @@ pub fn describe_error(e: reqwest::Error) -> String {
     out
 }
 
+/// [`send_request`] / [`send_raw`] / Qoder `send_chat` 的发送失败:合成错误体
+/// 给调用方(模型实测的结果展示)、状态码与延迟给记账,外加一条**只进日志**
+/// 的根因。以前根因只在发送点打一行终端日志,失败日志里只剩一句
+/// 「upstream transport error」——终端滚屏一冲就再也分不清那次失败是
+/// DNS、连接被拒还是超时。
+#[derive(Debug, Clone)]
+pub struct SendFailure {
+    /// 合成错误体(给客户端体 / 实测展示用,通用文案)。
+    pub body: Value,
+    pub status: u16,
+    pub latency_ms: f64,
+    /// 根因:错误链文案(已剥 URL)或超时说明。
+    pub detail: String,
+}
+
+impl SendFailure {
+    /// 合成 502「Upstream request failed」+ 根因。
+    pub fn upstream_failed(latency_ms: f64, detail: impl Into<String>) -> Self {
+        Self {
+            body: json!({
+                "error": {
+                    "message": "Upstream request failed",
+                    "type": "upstream_error"
+                }
+            }),
+            status: 502,
+            latency_ms,
+            detail: detail.into(),
+        }
+    }
+}
+
 /// 9.8 凭证脱敏:把文本中出现的密钥明文替换为 `***`。短于 4 个字符的
 /// "密钥"不替换(会把普通文本打烂,且无脱敏价值)。用于上游错误消息
 /// 进入日志 / request_logs / 客户端错误体前的最后一道出口过滤——
@@ -313,7 +345,8 @@ pub fn cached_client_for(
 
 /// Send a chat request to the provider and return the raw HTTP response.
 /// The caller decides whether to read it as JSON or as an SSE byte stream.
-/// On transport failure returns a synthetic (error_body, 502, latency).
+/// On transport failure returns a synthetic (body, 502, latency, root cause)
+/// as [`SendFailure`].
 ///
 /// Non-streaming requests use the provider's `timeout_secs`, falling back to
 /// the global `fallback_timeout_secs` (REQUEST_TIMEOUT_SECS) when the
@@ -332,7 +365,7 @@ pub async fn send_request(
     ttfb_timeout_secs: u64,
     offpeak_take: bool,
     bm_token: Option<&str>,
-) -> Result<(reqwest::Response, f64), (Value, u16, f64)> {
+) -> Result<(reqwest::Response, f64), SendFailure> {
     let start = Instant::now();
     // Streaming responses can run arbitrarily long — no overall timeout
     // (mid-stream stalls are bounded by the idle timeout in the stream reader).
@@ -536,15 +569,9 @@ pub async fn send_request(
                     "Request to {} timed out waiting for response headers ({}s)",
                     provider.name, ttfb_timeout_secs
                 );
-                return Err((
-                    json!({
-                        "error": {
-                            "message": "Upstream request failed",
-                            "type": "upstream_error"
-                        }
-                    }),
-                    502,
+                return Err(SendFailure::upstream_failed(
                     latency,
+                    format!("timed out waiting for response headers ({ttfb_timeout_secs}s)"),
                 ));
             }
         }
@@ -560,26 +587,20 @@ pub async fn send_request(
         Err(e) => {
             let latency = start.elapsed().as_millis() as f64;
             // 完整 reqwest 错误的 URL 可能带查询串凭证(key=…),剥离后
-            // 才进服务端日志(9.8);带上错误链根因(连接被拒 / DNS / 超时)。
-            warn!("Request to {} failed: {}", provider.name, describe_error(e));
+            // 才进服务端日志(9.8);带上错误链根因(连接被拒 / DNS / 超时),
+            // 根因随 SendFailure 一路带到失败日志的 error_message。
+            let detail = describe_error(e);
+            warn!("Request to {} failed: {}", provider.name, detail);
             // 返回终端用户的文案保持通用，避免泄露渠道拓扑
-            Err((
-                json!({
-                    "error": {
-                        "message": "Upstream request failed",
-                        "type": "upstream_error"
-                    }
-                }),
-                502,
-                latency,
-            ))
+            Err(SendFailure::upstream_failed(latency, detail))
         }
     }
 }
 
 /// 字节级透传发送(通用端点并入管线后的 NoConversion 形态):按适配器的
 /// OpenAI 鉴权头原样转发 body 到 `{openai_base_url}/<path>`,无协议转换、
-/// 无请求体修补。失败语义与 [`send_request`] 一致(合成 502 错误体)。
+/// 无请求体修补。失败语义与 [`send_request`] 一致(合成 502 错误体 +
+/// 根因,见 [`SendFailure`])。
 #[allow(clippy::too_many_arguments)]
 pub async fn send_raw(
     clients: &Mutex<HashMap<String, Client>>,
@@ -589,7 +610,7 @@ pub async fn send_raw(
     fallback_timeout_secs: u64,
     connect_timeout_secs: u64,
     ttfb_timeout_secs: u64,
-) -> Result<(reqwest::Response, f64), (Value, u16, f64)> {
+) -> Result<(reqwest::Response, f64), SendFailure> {
     let start = Instant::now();
     let timeout = if provider.timeout_secs > 0 {
         provider.timeout_secs as u64
@@ -638,18 +659,13 @@ pub async fn send_raw(
     match req.send().await {
         Ok(resp) => Ok((resp, start.elapsed().as_millis() as f64)),
         Err(e) => {
+            let latency = start.elapsed().as_millis() as f64;
+            let detail = describe_error(e);
             warn!(
                 "Passthrough request to {} failed: {}",
-                provider.name,
-                e.without_url()
+                provider.name, detail
             );
-            Err((
-                json!({
-                    "error": {"message": "Upstream request failed", "type": "upstream_error"}
-                }),
-                502,
-                start.elapsed().as_millis() as f64,
-            ))
+            Err(SendFailure::upstream_failed(latency, detail))
         }
     }
 }

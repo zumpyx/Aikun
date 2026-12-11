@@ -13,14 +13,12 @@ use futures_util::future::join_all;
 use serde_json::{Value, json};
 use tracing::{info, warn};
 
-use crate::channel::transport::{MAX_RESP_BODY, read_json_limited, send_request};
+use crate::channel::egress;
+use crate::channel::transport::{MAX_RESP_BODY, SendFailure, read_json_limited, send_request};
 use crate::models::Provider;
 use crate::store::AppStore;
 use aikun_protocol::{Protocol, parse_sse_events};
 use aikun_store::postgres::channels_store::ModelHealthRow;
-
-/// How often the background loop re-tests every (channel, model) pair.
-pub const MODEL_TEST_INTERVAL_SECS: u64 = 1800;
 
 /// 每轮实测的总时长预算：超时即取消本轮并记录未测组合。
 const ROUND_BUDGET_SECS: u64 = 600;
@@ -72,6 +70,24 @@ fn build_probe_body(
         body["stream"] = json!(true);
     }
     body
+}
+
+/// 发送失败的实测文案:错误体里自带消息的照旧(Qoder 排队 / 缺 uid 这类
+/// 自建体);合成的「Upstream request failed」后面跟上根因(DNS / 连接被拒 /
+/// 超时)——实测面板与 model_health.error 里要能看出为什么连不上,而不是
+/// 所有网络故障都长得一样。根因截断到 300 字符。
+fn send_failure_message(f: &SendFailure) -> String {
+    let message = crate::pipeline::error::upstream_message(&f.body)
+        .unwrap_or_else(|| "upstream request failed".to_string());
+    let detail = f.detail.trim();
+    if detail.is_empty() || message != "Upstream request failed" {
+        return message;
+    }
+    let mut out = format!("{message}: {detail}");
+    if out.chars().count() > 300 {
+        out = out.chars().take(299).collect::<String>() + "…";
+    }
+    out
 }
 
 /// Extract the visible text from a completed (non-stream) upstream body.
@@ -150,15 +166,12 @@ pub async fn probe_model(
     .await
     {
         Ok(v) => v,
-        Err((err_body, status, latency)) => {
+        Err(f) => {
             return ModelProbe {
                 ok: false,
-                latency_ms: latency,
-                status,
-                error: Some(
-                    crate::pipeline::error::upstream_message(&err_body)
-                        .unwrap_or_else(|| "upstream request failed".to_string()),
-                ),
+                latency_ms: f.latency_ms,
+                status: f.status,
+                error: Some(send_failure_message(&f)),
                 snippet: None,
                 response: None,
             };
@@ -382,7 +395,11 @@ pub async fn probe_model(
 
 /// Persist a probe outcome for one (channel, model) pair.
 /// 模型测试是真实推理请求,延迟有代表性:顺带按代理转发路径同款口径
-/// 更新渠道的 latency_ms / error_rate EMA(失败不会触发自动禁用)。
+/// 更新渠道的 latency_ms / error_rate EMA。实测失败**不计**连败、不进熔断
+/// (见 [`crate::channel::selector::record_probe_result`]):2026-12-11 实录,
+/// 出网中断期间的 6 轮巡检把 minimax 的 consecutive_failures 垫到 60、
+/// DeepSeek 到 12(阈值才 5)——巡检自己不禁用渠道,但恢复后真实请求只要
+/// 再失败一次就把渠道自动禁用。
 /// model_health UPSERT 与 EMA 写都是 async 数据库查询。
 pub async fn record_model_health(
     store: &AppStore,
@@ -417,7 +434,7 @@ pub async fn record_model_health(
     }
     // 排队不是渠道故障:不写失败计数,否则一轮批量测试就能把渠道测到自动禁用。
     if !queued {
-        crate::channel::selector::record_request_result(store, provider_id, latency_ms, ok).await;
+        crate::channel::selector::record_probe_result(store, provider_id, latency_ms, ok).await;
     }
     // 渠道健康跟这次实测对齐:有模型失败就不再保持「正常」,
     // 否则模型页会红、渠道页却绿。
@@ -459,8 +476,9 @@ async fn sync_channel_health(store: &AppStore, provider_id: &str) {
         .set_health(provider_id, status);
 }
 
-/// Background loop: every MODEL_TEST_INTERVAL_SECS, probe every active
-/// channel's every model with a tiny request and persist the results.
+/// Background loop: every `AIKUN_MODEL_TEST_INTERVAL_SECS` (default 30 min),
+/// probe every active channel's every model with a tiny request and persist
+/// the results. A round is skipped while egress appears down ([`egress`]).
 /// Each round runs with ROUND_WORKERS concurrent workers under a total
 /// ROUND_BUDGET_SECS budget so combinations are covered breadth-first
 /// instead of starving the tail sequentially.
@@ -471,10 +489,11 @@ pub async fn run_model_test_loop(
 ) {
     // Wait one interval before the first round — the health ping loop already
     // covers startup, and upstreams may still be warming up.
-    tokio::time::sleep(Duration::from_secs(MODEL_TEST_INTERVAL_SECS)).await;
+    let interval = Duration::from_secs(config.model_test_interval_secs);
+    tokio::time::sleep(interval).await;
     loop {
         run_model_test_round(&store, &config, &clients).await;
-        tokio::time::sleep(Duration::from_secs(MODEL_TEST_INTERVAL_SECS)).await;
+        tokio::time::sleep(interval).await;
     }
 }
 
@@ -486,6 +505,16 @@ async fn run_model_test_round(
     config: &Arc<crate::config::AppConfig>,
     clients: &Arc<Mutex<std::collections::HashMap<String, reqwest::Client>>>,
 ) {
+    // 出网中断(上一轮健康探测全部在传输层失败)就不测:测了只是把红叉刷满
+    // 面板、把 EMA 刷烂,恢复后还得等下一轮才变绿。管理端手点的测试不受
+    // 影响——那是用户主动要的结果。
+    if egress::is_down() {
+        info!(
+            "Model test round skipped: egress appears down \
+             (every health probe failed at the transport level)"
+        );
+        return;
+    }
     let providers: Vec<Provider> = match store.channels.active_channels().await {
         Ok(rows) => rows
             .into_iter()

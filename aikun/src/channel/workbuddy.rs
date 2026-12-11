@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::AppState;
+use crate::channel::health::ProbeOutcome;
 use crate::channel::oauth::{OAuthApp, TokenGrant, TokenManager};
 use crate::channel::problem;
 
@@ -776,7 +777,7 @@ pub async fn probe_health(
     timeout_secs: u64,
     proxy_url: &str,
     connect_timeout_secs: u64,
-) -> (String, f64) {
+) -> ProbeOutcome {
     let start = std::time::Instant::now();
     let client = crate::channel::transport::cached_client(
         clients,
@@ -797,11 +798,14 @@ pub async fn probe_health(
         .await;
     let ms = start.elapsed().as_millis() as f64;
     match resp {
-        Ok(r) if r.status().is_success() => ("healthy".into(), ms),
+        Ok(r) if r.status().is_success() => ProbeOutcome::http("healthy", ms),
         Ok(r) if r.status().as_u16() == 401 || r.status().as_u16() == 403 => {
-            ("unhealthy".into(), ms)
+            ProbeOutcome::http("unhealthy", ms)
         }
-        _ => ("degraded".into(), ms),
+        // 传输层失败(连不上 / 超时)与其余 HTTP 状态(限流 / 5xx)都是 degraded,
+        // 但只有前者是"上游一个响应都没给"——出网中断的判断要分清。
+        Err(_) => ProbeOutcome::transport("degraded", ms),
+        Ok(_) => ProbeOutcome::http("degraded", ms),
     }
 }
 

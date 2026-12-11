@@ -836,7 +836,7 @@ fn health_probe_ignores_proxy_for_kimi() {
         let clients: std::collections::HashMap<String, reqwest::Client> =
             std::collections::HashMap::new();
         let clients = std::sync::Mutex::new(clients);
-        let (status, _) = crate::channel::health::check_provider_health(
+        let outcome = crate::channel::health::check_provider_health(
             &clients,
             &format!("{}/coding/v1", server.base),
             "access-1",
@@ -847,7 +847,10 @@ fn health_probe_ignores_proxy_for_kimi() {
             15,
         )
         .await;
-        assert_eq!(status, "healthy", "代理不可达却探活成功 → 代理被忽略");
+        assert_eq!(
+            outcome.status, "healthy",
+            "代理不可达却探活成功 → 代理被忽略"
+        );
         let hits = server.requests_to("/coding/v1/models");
         assert_eq!(hits.len(), 1);
         assert_eq!(

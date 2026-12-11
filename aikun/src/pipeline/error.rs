@@ -59,9 +59,14 @@ pub(crate) enum GatewayError {
         /// 客户端错误体(已按客户端协议整形并脱敏)。
         client_body: Value,
     },
-    /// 传输失败(连接失败 / TTFB 超时 / 整体超时):合成 502。
+    /// 传输失败(连接失败 / TTFB 超时 / 整体超时 / 首个 SSE 事件前断流):
+    /// 合成 502。`log_message` 是带根因的日志文案,只进服务端日志与
+    /// request_logs,不进客户端体。
     #[error("upstream transport error")]
-    Transport { client_body: Value },
+    Transport {
+        client_body: Value,
+        log_message: String,
+    },
     /// 上游 200 但响应体不可用(读失败 / 超 8MB / 形状非法 / 非流式请求
     /// 回了 SSE):按 502 处理。
     #[error("upstream returned a response body that does not match its protocol")]
@@ -94,6 +99,17 @@ pub(crate) fn upstream_message(body: &serde_json::Value) -> Option<String> {
             .filter(|s| !s.is_empty())
             .map(str::to_string)
     })
+}
+
+/// 传输失败的日志文案:有根因时「upstream transport error: <根因>」,没有时
+/// 保持原文案。
+pub(crate) fn transport_log_message(detail: &str) -> String {
+    let detail = detail.trim();
+    if detail.is_empty() {
+        "upstream transport error".to_string()
+    } else {
+        format!("upstream transport error: {detail}")
+    }
 }
 
 impl GatewayError {
@@ -141,12 +157,22 @@ impl GatewayError {
         }
     }
 
-    /// 从传输失败构造(合成 502 错误体,与旧实现逐字一致)。
+    /// 从传输失败构造(合成 502 错误体,与旧实现逐字一致;日志文案不带根因)。
     pub(crate) fn transport() -> Self {
+        Self::transport_with_log("upstream transport error".to_string())
+    }
+
+    /// 同 [`GatewayError::transport`],日志文案带上根因(`transport::describe_error`
+    /// 的产物或超时说明)。只进日志:没有它,request_logs 里只剩一句
+    /// 「upstream transport error」,分不清是 DNS、连接被拒还是超时——2026-12-11
+    /// DeepSeek 的 8 条传输失败就这样丢了根因,而带根因的终端日志早被
+    /// tmux 滚屏冲掉了。
+    pub(crate) fn transport_with_log(log_message: String) -> Self {
         Self::Transport {
             client_body: serde_json::json!({
                 "error": {"message": "Upstream request failed", "type": "upstream_error"}
             }),
+            log_message,
         }
     }
 
@@ -216,7 +242,7 @@ impl GatewayError {
             GatewayError::OverallTimeout(_) => Some(self.to_string()),
             GatewayError::NoProvider(m) => Some(format!("no available provider for model '{m}'")),
             GatewayError::Upstream { log_message, .. } => Some(log_message.clone()),
-            GatewayError::Transport { .. } => Some("upstream transport error".to_string()),
+            GatewayError::Transport { log_message, .. } => Some(log_message.clone()),
             GatewayError::BadBody { detail, .. } => Some(detail.clone()),
         }
     }
@@ -286,7 +312,8 @@ impl GatewayError {
                 }
                 (self.status_code(), Json(client_body.clone())).into_response()
             }
-            GatewayError::Transport { client_body } | GatewayError::BadBody { client_body, .. } => {
+            GatewayError::Transport { client_body, .. }
+            | GatewayError::BadBody { client_body, .. } => {
                 (self.status_code(), Json(client_body.clone())).into_response()
             }
         }
@@ -413,6 +440,30 @@ mod tests {
         );
         assert_eq!(GatewayError::InsufficientBalance.log_status(), 402);
         assert_eq!(GatewayError::transport().log_status(), 502);
+    }
+
+    /// 传输失败的日志文案:无根因保持原文案(存量日志与前端筛选不受影响),
+    /// 有根因时跟在后面——request_logs 里要能看出是 DNS / 连接被拒 / 超时。
+    #[test]
+    fn transport_log_message_appends_root_cause() {
+        assert_eq!(
+            GatewayError::transport().log_message().as_deref(),
+            Some("upstream transport error")
+        );
+        let e = GatewayError::transport_with_log(transport_log_message("  "));
+        assert_eq!(e.log_message().as_deref(), Some("upstream transport error"));
+        let e = GatewayError::transport_with_log(transport_log_message(
+            "error sending request: client error (Connect): dns error",
+        ));
+        assert_eq!(
+            e.log_message().as_deref(),
+            Some(
+                "upstream transport error: error sending request: client error (Connect): dns error"
+            )
+        );
+        // 客户端体仍是通用文案,根因不外泄
+        assert_eq!(e.status_code(), 502);
+        assert_eq!(e.failure_kind(), FailureKind::Retryable);
     }
 
     #[tokio::test]

@@ -138,6 +138,7 @@ export AIKUN_JWT_SECRET=$(openssl rand -hex 32)
 | `--db-pool-size` | `AIKUN_DB_POOL_SIZE` | `16` | 连接池上限。要给同一实例上的其它客户端留出连接数 |
 | (仅环境变量) | `AIKUN_TEST_DATABASE_URL` | (空) | 测试与基准脚本用的连接串,指向一个**专门的测试库**(每个用例在其中新建临时 schema),不要指向正在使用的业务库 |
 | `--health-check-interval` | `AIKUN_HEALTH_CHECK_INTERVAL` | `30` | 健康检查间隔(秒) |
+| (仅环境变量) | `AIKUN_MODEL_TEST_INTERVAL_SECS` | `1800` | 后台模型实测间隔(秒):每轮探测所有启用渠道的每个模型;所有渠道都连不上(出网中断)时整轮跳过,不刷红叉也不动渠道健康度 |
 | `--max-retries` | `AIKUN_MAX_RETRIES` | `3` | 单请求最大渠道尝试次数 |
 | `--auto-disable-threshold` | `AIKUN_AUTO_DISABLE_THRESHOLD` | `5` | 连续失败自动禁用阈值 |
 | `--request-timeout-secs` | `AIKUN_REQUEST_TIMEOUT_SECS` | `120` | 单次上游请求超时(秒) |

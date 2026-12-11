@@ -13,6 +13,7 @@ mod store;
 mod zcode;
 
 use std::collections::HashMap;
+use std::io::IsTerminal;
 use std::sync::{Arc, Mutex};
 
 use axum::{
@@ -65,6 +66,10 @@ async fn async_main() {
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| "aikun=info,tower_http=info".into()),
         )
+        // 重定向到文件 / 管道(日志落盘、tee、systemd)时不带 ANSI 颜色码:
+        // 终端里照常有颜色。2026-12-12 实录:tmux 滚屏(上限 2000 行)是唯一
+        // 的日志去处,断网 3 小时的根因全被冲掉——日志要能干净地落盘。
+        .with_ansi(std::io::stdout().is_terminal())
         .init();
 
     let config = Arc::new(AppConfig::load());
@@ -1920,7 +1925,7 @@ impl providers_port::ProviderProbes for GatewayProbes {
             },
             None => (probe.api_key, probe.proxy_url),
         };
-        crate::channel::health::check_provider_health(
+        let out = crate::channel::health::check_provider_health(
             &self.clients,
             &probe.base_url,
             &api_key,
@@ -1930,7 +1935,8 @@ impl providers_port::ProviderProbes for GatewayProbes {
             &probe.channel_kind,
             self.config.connect_timeout_secs,
         )
-        .await
+        .await;
+        (out.status.to_string(), out.latency_ms)
     }
 
     async fn fetch_upstream_models(
@@ -2232,11 +2238,11 @@ impl providers_port::ProviderProbes for GatewayProbes {
                 )
                 .await
                 {
-                    Err((err_body, status, lat)) => {
-                        latency = lat;
+                    Err(f) => {
+                        latency = f.latency_ms;
                         fatal = Some((
-                            status,
-                            err_body["error"]["message"]
+                            f.status,
+                            f.body["error"]["message"]
                                 .as_str()
                                 .unwrap_or("upstream request failed")
                                 .to_string(),

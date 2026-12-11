@@ -8,6 +8,8 @@
 
 pub mod account_info;
 pub mod breaker;
+pub mod clock;
+pub mod egress;
 pub mod grok_build;
 pub mod health;
 pub mod kimi_code;

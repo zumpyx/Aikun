@@ -16,6 +16,8 @@ pub struct AppConfig {
     /// 连接池大小(默认 16)。
     pub db_pool_size: usize,
     pub health_check_interval: u64, // seconds
+    /// 后台模型实测的间隔(秒):每轮把所有启用渠道的每个模型探一遍。
+    pub model_test_interval_secs: u64,
     pub max_retries: u32,
     pub auto_disable_threshold: u32, // consecutive failures before auto-disable
     /// 渠道熔断阈值(9.5):连续计入健康的失败达到该次数 → 冷却期内
@@ -120,6 +122,7 @@ impl Default for AppConfig {
             db_schema: aikun_store::postgres::DEFAULT_SCHEMA.to_string(),
             db_pool_size: aikun_store::postgres::DEFAULT_POOL_SIZE,
             health_check_interval: 30,
+            model_test_interval_secs: 1800,
             max_retries: 3,
             auto_disable_threshold: 5,
             breaker_failure_threshold: 3,
@@ -414,6 +417,14 @@ impl AppConfig {
                 "health-check-interval",
                 5,
                 config.health_check_interval,
+            );
+        }
+        if let Some(val) = get("model-test-interval-secs", "AIKUN_MODEL_TEST_INTERVAL_SECS") {
+            config.model_test_interval_secs = parse_min(
+                &val,
+                "model-test-interval-secs",
+                5,
+                config.model_test_interval_secs,
             );
         }
         if let Some(val) = get("max-retries", "AIKUN_MAX_RETRIES") {

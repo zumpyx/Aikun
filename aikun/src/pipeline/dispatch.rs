@@ -2,11 +2,11 @@
 //! [`single_attempt`] 单次尝试 → 按 [`crate::pipeline::classify`] 的硬边界
 //! 决定"换下一条渠道 / 报错收尾"。
 //!
-//! 9.4 的结构保证:本循环唯一的续体(`continue`)发生在
-//! [`AttemptOutcome::Failed`] 且 [`failover_allowed`] 判定为
-//! `NextChannel` 时——该判定以 `ClientOutput::NotStarted` 为前提(流式
-//! 移交路径在 200+SSE 头时直接 `return`,ctx 已 move 进生成器,不存在
-//! "已向客户端写出后再 attempt"的分支)。
+//! 9.4 的结构保证:本循环的续体(`continue`)只发生在 [`failover_allowed`]
+//! 判定为 `NextChannel` 时——要么是 [`AttemptOutcome::Failed`],要么是流式
+//! 候选没过首事件闸门;两者都以 `ClientOutput::NotStarted` 为前提(流式
+//! 候选先过闸门,过了才把 ctx move 进生成器并 `return`,不存在"已向客户端
+//! 写出后再 attempt"的分支)。
 
 use std::collections::{HashMap, HashSet};
 
@@ -14,10 +14,11 @@ use tracing::debug;
 
 use crate::AppState;
 use crate::channel::selector::select_provider_async;
-use crate::pipeline::attempt::{AttemptOutcome, single_attempt};
+use crate::pipeline::attempt::{AttemptOutcome, single_attempt, stream_start_failure};
 use crate::pipeline::classify::{ClientOutput, FailoverDecision, failover_allowed};
 use crate::pipeline::context::RequestCtx;
 use crate::pipeline::error::GatewayError;
+use crate::pipeline::stream::{FirstEvent, first_event_gate, stream_response};
 
 /// 候选迭代在渠道之间携带的循环状态。
 pub(crate) struct AttemptState {
@@ -34,8 +35,8 @@ pub(crate) struct AttemptState {
 }
 
 /// 渠道重试/故障转移循环:依次尝试可用渠道,全部失败时返回最后一次上游
-/// 错误(或 503)。流式请求在拿到 200 + SSE 头后把整个 ctx move 进
-/// stream_response(见 [`AttemptOutcome::Stream`])。
+/// 错误(或 503)。流式请求拿到 200 + SSE 头后先过首事件闸门,放行才把
+/// 整个 ctx move 进 stream_response(见 [`AttemptOutcome::Stream`])。
 pub(crate) async fn attempt_loop(state: AppState, ctx: RequestCtx) -> axum::response::Response {
     let max_attempts = state.config.max_retries.max(1);
     let mut st = AttemptState {
@@ -112,24 +113,35 @@ pub(crate) async fn attempt_loop(state: AppState, ctx: RequestCtx) -> axum::resp
         // ---- 单次尝试 + 失败分类(硬边界判定唯一入口) ----
         match single_attempt(&state, &ctx, &provider, &mut st).await {
             AttemptOutcome::Done(resp) => return resp,
-            AttemptOutcome::Stream {
-                resp,
-                adapter,
-                provider_protocol,
-                provider_id,
-                idle_timeout_secs,
-            } => {
-                // 流式移交:ctx 被 move 进生成器,本循环随即返回——此后
-                // 上游失败只能由流转发单元报错收尾,不再选路(9.4)。
-                return super::stream::stream_response(
-                    state,
-                    ctx,
-                    resp,
-                    adapter,
-                    provider_protocol,
-                    provider_id,
-                    idle_timeout_secs,
-                );
+            AttemptOutcome::Stream { resp, handoff } => {
+                // 首事件闸门(与流转发循环同一个空闲上界):200+SSE 头之后、
+                // 第一条完整事件之前上游就断流 / 空流 / 超时的,此时还没向
+                // 客户端写出任何字节——记一次失败后回到循环换渠道,而不是
+                // 移交后给客户端一个流内错误帧。放行才移交:ctx 被 move 进
+                // 生成器,本循环随即返回,此后上游失败只能由流转发单元报错
+                // 收尾,不再选路(9.4)。
+                match first_event_gate(resp, handoff.idle).await {
+                    FirstEvent::Pass(body) => {
+                        return stream_response(state, ctx, body, handoff);
+                    }
+                    FirstEvent::Failed(detail) => {
+                        let err = stream_start_failure(
+                            &state,
+                            &ctx,
+                            &provider,
+                            &mut st,
+                            handoff.started,
+                            &detail,
+                        );
+                        st.last_error = Some(err.clone());
+                        match failover_allowed(err.failure_kind(), ClientOutput::NotStarted) {
+                            FailoverDecision::NextChannel => continue,
+                            FailoverDecision::FinishWithError => {
+                                return err.into_response(ctx.client_protocol);
+                            }
+                        }
+                    }
+                }
             }
             AttemptOutcome::Failed(err) => {
                 st.last_error = Some(err.clone());
