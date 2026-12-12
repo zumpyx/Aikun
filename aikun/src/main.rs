@@ -5,6 +5,7 @@ mod cache;
 mod channel;
 mod config;
 mod crypto;
+mod logging;
 mod mcp;
 mod models;
 mod pipeline;
@@ -13,7 +14,6 @@ mod store;
 mod zcode;
 
 use std::collections::HashMap;
-use std::io::IsTerminal;
 use std::sync::{Arc, Mutex};
 
 use axum::{
@@ -61,16 +61,7 @@ async fn main() {
 async fn async_main() {
     dotenvy::dotenv().ok();
 
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "aikun=info,tower_http=info".into()),
-        )
-        // 重定向到文件 / 管道(日志落盘、tee、systemd)时不带 ANSI 颜色码:
-        // 终端里照常有颜色。2026-12-12 实录:tmux 滚屏(上限 2000 行)是唯一
-        // 的日志去处,断网 3 小时的根因全被冲掉——日志要能干净地落盘。
-        .with_ansi(std::io::stdout().is_terminal())
-        .init();
+    logging::init();
 
     let config = Arc::new(AppConfig::load());
     info!("Starting Aikun on {}", config.host);

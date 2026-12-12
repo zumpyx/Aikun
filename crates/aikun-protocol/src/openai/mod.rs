@@ -3,6 +3,7 @@
 pub mod request;
 pub mod response;
 pub mod stream;
+pub mod tool_sequence;
 
 use serde_json::Value;
 

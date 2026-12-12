@@ -2,6 +2,7 @@
 
 use serde_json::{Map, Value, json};
 
+use crate::openai::tool_sequence::ToolSequence;
 #[allow(unused_imports)]
 use crate::*;
 
@@ -110,7 +111,7 @@ pub fn anthropic_req_to_openai(body: &Value) -> Value {
         _ => {}
     }
 
-    let mut messages: Vec<Value> = Vec::new();
+    let mut messages = ToolSequence::new();
 
     // system → system message
     match &body["system"] {
@@ -235,7 +236,8 @@ pub fn anthropic_req_to_openai(body: &Value) -> Value {
         }
     }
 
-    out.insert("messages".into(), json!(messages));
+    // 调用没有结果 / 结果找不到调用:整理成上游认可的结构(见 `openai::tool_sequence`)。
+    out.insert("messages".into(), json!(messages.finish()));
     Value::Object(out)
 }
 
@@ -268,6 +270,10 @@ mod tests {
         let body = json!({
             "model": "m",
             "messages": [
+                {"role": "user", "content": "run f"},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "t1", "name": "f", "input": {}}
+                ]},
                 {"role": "user", "content": [
                     {"type": "tool_result", "tool_use_id": "t1", "content": "result-text"},
                     {"type": "text", "text": "follow-up"}
@@ -280,15 +286,69 @@ mod tests {
         });
         let out = convert_request(&body, Protocol::Anthropic, Protocol::OpenAi);
         let msgs = out["messages"].as_array().unwrap();
+        assert_eq!(msgs[0], json!({"role": "user", "content": "run f"}));
+        assert_eq!(msgs[1]["tool_calls"][0]["id"], "t1");
         assert_eq!(
-            msgs[0],
+            msgs[2],
             json!({"role": "tool", "tool_call_id": "t1", "content": "result-text"})
         );
-        assert_eq!(msgs[1], json!({"role": "user", "content": "follow-up"}));
-        assert_eq!(msgs[2]["role"], "assistant");
+        assert_eq!(msgs[3], json!({"role": "user", "content": "follow-up"}));
+        assert_eq!(msgs[4]["role"], "assistant");
+        assert_eq!(msgs[4]["content"], "ok");
         assert_eq!(
-            msgs[2]["tool_calls"][0]["function"]["arguments"],
+            msgs[4]["tool_calls"][0]["function"]["arguments"],
             "{\"a\":1}"
+        );
+        assert_eq!(msgs.len(), 6, "{msgs:?}");
+    }
+
+    /// 用户中断了工具调用(tool_use 之后直接是新的一轮):补一条结果,上游不会
+    /// 因为"tool_calls 后面没跟 tool 消息"拒掉整个对话。
+    #[test]
+    fn request_anthropic_interrupted_tool_use_gets_a_result() {
+        let body = json!({
+            "model": "m",
+            "messages": [
+                {"role": "user", "content": "go"},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "t1", "name": "f", "input": {}}
+                ]},
+                {"role": "user", "content": "never mind, answer directly"}
+            ]
+        });
+        let out = convert_request(&body, Protocol::Anthropic, Protocol::OpenAi);
+        let msgs = out["messages"].as_array().unwrap();
+        assert_eq!(msgs[1]["tool_calls"][0]["id"], "t1");
+        assert_eq!(msgs[2]["role"], "tool");
+        assert_eq!(msgs[2]["tool_call_id"], "t1");
+        assert_eq!(
+            msgs[2]["content"],
+            crate::openai::tool_sequence::MISSING_TOOL_OUTPUT
+        );
+        assert_eq!(
+            msgs[3],
+            json!({"role": "user", "content": "never mind, answer directly"})
+        );
+        assert_eq!(msgs.len(), 4, "{msgs:?}");
+    }
+
+    /// 历史被裁到一半、开头的 tool_result 找不到对应的 tool_use:丢弃
+    /// (上游不认没有 tool_calls 的 tool 消息)。
+    #[test]
+    fn request_anthropic_orphan_tool_result_is_dropped() {
+        let body = json!({
+            "model": "m",
+            "messages": [
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "gone", "content": "orphan"},
+                    {"type": "text", "text": "follow-up"}
+                ]}
+            ]
+        });
+        let out = convert_request(&body, Protocol::Anthropic, Protocol::OpenAi);
+        assert_eq!(
+            out["messages"],
+            json!([{"role": "user", "content": "follow-up"}])
         );
     }
 

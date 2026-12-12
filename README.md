@@ -139,6 +139,8 @@ export AIKUN_JWT_SECRET=$(openssl rand -hex 32)
 | (仅环境变量) | `AIKUN_TEST_DATABASE_URL` | (空) | 测试与基准脚本用的连接串,指向一个**专门的测试库**(每个用例在其中新建临时 schema),不要指向正在使用的业务库 |
 | `--health-check-interval` | `AIKUN_HEALTH_CHECK_INTERVAL` | `30` | 健康检查间隔(秒) |
 | (仅环境变量) | `AIKUN_MODEL_TEST_INTERVAL_SECS` | `1800` | 后台模型实测间隔(秒):每轮探测所有启用渠道的每个模型;所有渠道都连不上(出网中断)时整轮跳过,不刷红叉也不动渠道健康度 |
+| (仅环境变量) | `AIKUN_LOG_FILE` | (空) | 运行日志在 stdout 之外同时写入这个文件(不带 ANSI 颜色码,按大小轮转)。以 `~` 开头时展开成 home 目录,上级目录自动创建;不设则只写 stdout。前台 / tmux 里手起时建议设上,终端回滚区留不住几行日志 |
+| (仅环境变量) | `AIKUN_LOG_MAX_MB` / `AIKUN_LOG_KEEP` | `64` / `5` | 单个日志文件的上限(MiB)与轮转后保留的旧文件份数:`aikun.log.1` 最新、`.5` 最旧 |
 | `--max-retries` | `AIKUN_MAX_RETRIES` | `3` | 单请求最大渠道尝试次数 |
 | `--auto-disable-threshold` | `AIKUN_AUTO_DISABLE_THRESHOLD` | `5` | 连续失败自动禁用阈值 |
 | `--request-timeout-secs` | `AIKUN_REQUEST_TIMEOUT_SECS` | `120` | 单次上游请求超时(秒) |

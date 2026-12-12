@@ -35,6 +35,7 @@ mod classify;
 pub(crate) mod context;
 mod dispatch;
 pub(crate) mod error;
+mod reasoning;
 mod stream;
 
 use context::{Conversion, RequestCtx};

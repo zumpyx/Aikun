@@ -2,6 +2,7 @@
 
 use serde_json::{Map, Value, json};
 
+use crate::openai::tool_sequence::ToolSequence;
 #[allow(unused_imports)]
 use crate::*;
 
@@ -71,22 +72,18 @@ pub fn responses_req_to_openai(body: &Value) -> Value {
         _ => {}
     }
 
-    let mut messages: Vec<Value> = Vec::new();
+    let mut seq = ToolSequence::new();
     if let Some(instr) = body["instructions"].as_str().filter(|i| !i.is_empty()) {
-        messages.push(json!({"role": "system", "content": instr}));
+        seq.push(json!({"role": "system", "content": instr}));
     }
     match &body["input"] {
         Value::String(s) => {
             if !s.is_empty() {
-                messages.push(json!({"role": "user", "content": s}));
+                seq.push(json!({"role": "user", "content": s}));
             }
         }
         Value::Array(items) => {
             // 连续的 function_call(并行工具调用)合并进同一条 assistant 消息。
-            // chat 协议要求带 tool_calls 的 assistant 消息后面紧跟每个 id 的
-            // tool 消息;逐条拆开时,前一条后面跟的是另一条 assistant,严格校验
-            // 的上游直接 400(DeepSeek:`An assistant message with 'tool_calls'
-            // must be followed by tool messages …`;2026-12-11 实录 4 次)。
             // 中间夹着没有 chat 对应物的项(reasoning / item_reference)不打断
             // 合并——它们本来就不产出消息。
             let mut pending_calls: Vec<Value> = Vec::new();
@@ -96,15 +93,21 @@ pub fn responses_req_to_openai(body: &Value) -> Value {
                     continue;
                 }
                 if responses_item_produces_message(item) {
-                    flush_tool_calls(&mut pending_calls, &mut messages);
+                    flush_tool_calls(&mut pending_calls, &mut seq);
                 }
-                responses_input_item_to_openai(item, &mut messages);
+                let mut produced = Vec::new();
+                responses_input_item_to_openai(item, &mut produced);
+                for msg in produced {
+                    seq.push(msg);
+                }
             }
-            flush_tool_calls(&mut pending_calls, &mut messages);
+            flush_tool_calls(&mut pending_calls, &mut seq);
         }
         _ => {}
     }
-    out.insert("messages".into(), json!(messages));
+    // 调用没有结果 / 结果找不到调用 / 文本夹在中间:整理成上游认可的结构
+    // (见 `openai::tool_sequence`)。
+    out.insert("messages".into(), json!(seq.finish()));
 
     Value::Object(out)
 }
@@ -134,11 +137,11 @@ fn responses_item_produces_message(item: &Value) -> bool {
 }
 
 /// 把攒下的连续 function_call 落成一条 assistant 消息(多个 = 并行工具调用)。
-fn flush_tool_calls(pending: &mut Vec<Value>, messages: &mut Vec<Value>) {
+fn flush_tool_calls(pending: &mut Vec<Value>, seq: &mut ToolSequence) {
     if pending.is_empty() {
         return;
     }
-    messages.push(json!({
+    seq.push(json!({
         "role": "assistant",
         "content": "",
         "tool_calls": std::mem::take(pending),
@@ -221,6 +224,7 @@ pub fn responses_content_to_openai_parts(content: &Value) -> Vec<Value> {
 mod tests {
     #[allow(unused_imports)]
     use super::*;
+    use crate::openai::tool_sequence::MISSING_TOOL_OUTPUT;
     #[allow(unused_imports)]
     use crate::test_util::{out_types, sse, sse_typed};
     #[test]
@@ -342,6 +346,65 @@ mod tests {
         assert_eq!(msgs[2]["tool_call_id"], "c2");
         assert_eq!(msgs[3]["tool_calls"][0]["id"], "c3");
         assert_eq!(msgs[4]["tool_call_id"], "c3");
+    }
+
+    /// 工具调用没有结果(用户中断)就进入了下一轮:补一条结果;结果找不到
+    /// 调用(历史被裁剪):丢弃。2026-12-11 实录:DeepSeek 对前者直接 400
+    /// (`An assistant message with 'tool_calls' must be followed by tool
+    /// messages …`),同一对话连续 4 次卡死。
+    #[test]
+    fn request_responses_dangling_and_orphan_tool_items_are_normalized() {
+        let body = json!({
+            "model": "m",
+            "input": [
+                {"type": "function_call_output", "call_id": "lost", "output": "orphan"},
+                {"type": "message", "role": "user", "content": [
+                    {"type": "input_text", "text": "run it"}
+                ]},
+                {"type": "function_call", "call_id": "c1", "name": "f", "arguments": "{}"},
+                {"type": "message", "role": "user", "content": [
+                    {"type": "input_text", "text": "actually, never mind"}
+                ]}
+            ]
+        });
+        let out = convert_request(&body, Protocol::Responses, Protocol::OpenAi);
+        assert_eq!(
+            out["messages"],
+            json!([
+                {"role": "user", "content": "run it"},
+                {"role": "assistant", "content": "", "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "c1", "content": MISSING_TOOL_OUTPUT},
+                {"role": "user", "content": "actually, never mind"}
+            ])
+        );
+    }
+
+    /// 调用与结果之间夹了一条消息:结果先跟上去,夹着的消息排在其后。
+    #[test]
+    fn request_responses_message_between_call_and_output_is_reordered() {
+        let body = json!({
+            "model": "m",
+            "input": [
+                {"type": "function_call", "call_id": "c1", "name": "f", "arguments": "{}"},
+                {"type": "message", "role": "assistant", "content": [
+                    {"type": "output_text", "text": "meanwhile"}
+                ]},
+                {"type": "function_call_output", "call_id": "c1", "output": "one"}
+            ]
+        });
+        let out = convert_request(&body, Protocol::Responses, Protocol::OpenAi);
+        assert_eq!(
+            out["messages"],
+            json!([
+                {"role": "assistant", "content": "", "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "c1", "content": "one"},
+                {"role": "assistant", "content": "meanwhile"}
+            ])
+        );
     }
 
     #[test]

@@ -268,6 +268,7 @@ pub(super) fn stream_response(
         started,
     } = handoff;
     let client_protocol = ctx.client_protocol;
+    let body_prefetched_len = body.prefetched.len() as u64;
     let client_wants_usage = ctx.body["stream_options"]["include_usage"]
         .as_bool()
         .unwrap_or(false);
@@ -318,6 +319,14 @@ pub(super) fn stream_response(
         let mut upstream = std::pin::pin!(byte_stream);
         let mut queued: Option<(u64, u64)> = None;
         let mut queue_checked = false;
+        // 已经从上游读到的字节数(含闸门预读的那段):流中途断开时写进失败日志,
+        // "读了多少、断了多少次事件之后断的"一眼可辨。
+        let mut received: u64 = body_prefetched_len;
+        // 思考模式工具调用的推理采集(见 `pipeline::reasoning`):只对 OpenAI 形状
+        // 的上游、且请求里带了工具时才做,免得每条流都白解析一遍。
+        let mut reasoning_capture = (provider_protocol == Protocol::OpenAi
+            && ctx.body["tools"].as_array().is_some_and(|t| !t.is_empty()))
+        .then(crate::pipeline::reasoning::ReasoningCapture::new);
         'stream: loop {
             // 取消优先(9.2):关停 / 客户端断开触发的取消立即跳出,走下方
             // 统一收尾——已捕获 usage 照常记账,而不是被 30s 强杀跳过收尾丢账。
@@ -345,6 +354,7 @@ pub(super) fn stream_response(
             };
             match item {
                 Ok(bytes) => {
+                    received += bytes.len() as u64;
                     buf.extend_from_slice(&bytes);
                     for mut ev in parse_sse_events(&mut buf) {
                         // Qoder 被平台限流时,排队信封会混在 SSE 里发下来。
@@ -363,6 +373,9 @@ pub(super) fn stream_response(
                             }
                         }
                         adapter.normalize_stream_event(provider_protocol, &mut ev);
+                        if let Some(capture) = reasoning_capture.as_mut() {
+                            capture.feed(&ev);
+                        }
                         events += 1;
                         for out in converter.push(&ev) {
                             if !ttft_recorded {
@@ -401,13 +414,16 @@ pub(super) fn stream_response(
                     // 这里至少是 1——"第几个事件之后断的"一眼可辨,首事件
                     // 之前的断流已由闸门在移交前换渠道,不会走到这里。
                     let described = crate::channel::transport::describe_error(e);
-                    warn!(
-                        "Upstream stream error from {} after {events} event(s): {}",
-                        provider_id, described
+                    // 带上事件数、已读字节、耗时:过了首事件闸门之后这里至少是
+                    // 1 个事件——"读了多少、第几个事件之后断的"一眼可辨;首事件
+                    // 之前的断流已由闸门在移交前换渠道,不会走到这里。
+                    let detail = format!(
+                        "upstream stream error after {events} event(s), {} in {:.1}s: {described}",
+                        describe_bytes(received),
+                        start.elapsed().as_secs_f64()
                     );
-                    stream_error = Some(format!(
-                        "upstream stream error after {events} event(s): {described}"
-                    ));
+                    warn!("Upstream stream error from {}: {detail}", provider_id);
+                    stream_error = Some(detail);
                     break;
                 }
             }
@@ -419,6 +435,9 @@ pub(super) fn stream_response(
             && let Some(mut ev) = parse_sse_remaining(&mut buf)
         {
             adapter.normalize_stream_event(provider_protocol, &mut ev);
+            if let Some(capture) = reasoning_capture.as_mut() {
+                capture.feed(&ev);
+            }
             events += 1;
             for out in converter.push(&ev) {
                 if !ttft_recorded {
@@ -462,6 +481,10 @@ pub(super) fn stream_response(
             return;
         }
 
+        // 正常收尾:推理与工具调用都齐,记下推理供下一轮回填(见 `reasoning`)。
+        if let Some(capture) = reasoning_capture.take() {
+            capture.commit(&provider_id);
+        }
         for out in converter.finish() {
             yield Ok(to_axum_event(out));
         }
@@ -488,6 +511,18 @@ pub(super) fn stream_response(
         axum::http::HeaderValue::from_static("no"),
     );
     resp
+}
+
+/// 字节数的人话写法:不到 1 KB 写字节数,往上写 KB / MB(一位小数)。
+fn describe_bytes(bytes: u64) -> String {
+    let kb = bytes as f64 / 1024.0;
+    if kb < 1.0 {
+        format!("{bytes} B")
+    } else if kb < 1024.0 {
+        format!("{kb:.1} KB")
+    } else {
+        format!("{:.1} MB", kb / 1024.0)
+    }
 }
 
 /// 记账收尾单元:按 [`StreamOutcome`] 落渠道健康与 request_logs,并标记
@@ -818,6 +853,15 @@ mod tests {
     }
 
     /// 9.2:空闲超时的三段取值(全局覆盖 / 渠道级 / legacy 回退)。
+    /// 失败日志里的字节数:不到 1 KB 写字节,往上 KB / MB。
+    #[test]
+    fn describe_bytes_uses_readable_units() {
+        assert_eq!(describe_bytes(0), "0 B");
+        assert_eq!(describe_bytes(1023), "1023 B");
+        assert_eq!(describe_bytes(1536), "1.5 KB");
+        assert_eq!(describe_bytes(5 * 1024 * 1024), "5.0 MB");
+    }
+
     #[test]
     fn idle_timeout_prefers_global_then_provider() {
         // 直接构造最小 AppState 成本高,这里验证纯逻辑:借助 config 默认值

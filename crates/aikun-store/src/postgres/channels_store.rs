@@ -171,6 +171,14 @@ pub trait ChannelStore: Send + Sync {
     /// 模型级健康 UPSERT(主键 (provider_id, model))。
     async fn upsert_model_health(&self, row: ModelHealthRow) -> Result<(), StoreError>;
 
+    /// 清掉渠道下已不在模型清单里的模型的健康记录,返回删除的行数
+    /// (模型清单变更时由 [`Self::apply_provider_patch`] 自动调用)。
+    async fn prune_model_health(
+        &self,
+        provider_id: &str,
+        keep_models: &[String],
+    ) -> Result<u64, StoreError>;
+
     /// 某渠道的全部模型健康;渠道删除前的清理也用它拿 id 集。
     async fn list_model_health(&self, provider_id: &str)
     -> Result<Vec<ModelHealthRow>, StoreError>;
@@ -1162,6 +1170,24 @@ impl ChannelStore for PgChannels {
         Ok(())
     }
 
+    async fn prune_model_health(
+        &self,
+        provider_id: &str,
+        keep_models: &[String],
+    ) -> Result<u64, StoreError> {
+        let removed = self
+            .pool
+            .client()
+            .await?
+            .execute(
+                "DELETE FROM model_health
+                 WHERE provider_id = $1 AND NOT (model = ANY($2))",
+                &[&provider_id, &keep_models],
+            )
+            .await?;
+        Ok(removed)
+    }
+
     async fn list_model_health(
         &self,
         provider_id: &str,
@@ -1443,6 +1469,12 @@ impl ChannelStore for PgChannels {
         id: &str,
         patch: StoredProviderPatch,
     ) -> Result<Option<Provider>, StoreError> {
+        // 本次若改了模型清单:先记下新清单(下面的 if let 会把字段 move 掉),
+        // 更新成功后据此清掉已不在清单里的模型的健康记录。
+        let new_models = patch
+            .models_json
+            .as_deref()
+            .and_then(|v| serde_json::from_str::<Vec<String>>(v).ok());
         let mut sets = SetClause::default();
         if let Some(v) = patch.name {
             sets.set("name", "text", v);
@@ -1505,7 +1537,18 @@ impl ChannelStore for PgChannels {
             sets.set("is_active", "boolean", active);
             Self::clear_disable_state_on_reenable(&mut sets, active);
         }
-        self.apply_sets(id, sets).await
+        let updated = self.apply_sets(id, sets).await?;
+        if let (Some(_), Some(keep)) = (&updated, new_models.as_deref()) {
+            // 模型清单变了:已不在清单里的模型,健康记录一并清掉——否则面板上
+            // 一直挂着已下架模型的红叉,实测轮次也不会再去更新它。
+            let removed = self.prune_model_health(id, keep).await?;
+            if removed > 0 {
+                tracing::info!(
+                    "Removed {removed} model-health row(s) of provider {id} for models no longer listed"
+                );
+            }
+        }
+        Ok(updated)
     }
 
     async fn list_providers_by_priority(
@@ -2452,6 +2495,84 @@ mod tests {
 
         // 删除渠道 ⇒ model_health 级联清理。
         assert!(store.delete_provider(&p.id).await.unwrap());
+        assert!(store.list_model_health(&p.id).await.unwrap().is_empty());
+    }
+
+    /// 渠道的模型清单里删掉某个模型后,它的健康记录跟着清掉;清单里还在的与
+    /// 其它渠道的记录不动;没动清单的 PATCH 不触发清理。2026-12-12 实录:MiniMax
+    /// 下架了 M2 / M2.1,从清单里拿掉之后面板上仍一直挂着这两个模型的红叉。
+    #[tokio::test]
+    async fn removing_a_model_from_the_list_prunes_its_health_rows() {
+        let (_db, store) = fixture().await;
+        let p = store
+            .create_provider(new_provider("p1", "sk-1"))
+            .await
+            .unwrap();
+        let other = store
+            .create_provider(new_provider("p2", "sk-2"))
+            .await
+            .unwrap();
+        let row = |model: &str, provider_id: &str| ModelHealthRow {
+            provider_id: provider_id.into(),
+            model: model.into(),
+            status: "unhealthy".into(),
+            latency_ms: 0.0,
+            error: "retired".into(),
+            checked_at: None,
+        };
+        for (provider_id, model) in [
+            (&p.id, "MiniMax-M2"),
+            (&p.id, "MiniMax-M2.5"),
+            (&other.id, "MiniMax-M2"),
+        ] {
+            store
+                .upsert_model_health(row(model, provider_id))
+                .await
+                .unwrap();
+        }
+
+        // 只改备注:清单没动,不清理
+        store
+            .apply_provider_patch(
+                &p.id,
+                StoredProviderPatch {
+                    note: Some("keep".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(store.list_model_health(&p.id).await.unwrap().len(), 2);
+
+        // 清单里去掉 M2:M2 的记录清掉,别的不动
+        let updated = store
+            .apply_provider_patch(
+                &p.id,
+                StoredProviderPatch {
+                    models_json: Some(r#"["MiniMax-M2.5"]"#.into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .expect("渠道存在");
+        assert_eq!(updated.models, r#"["MiniMax-M2.5"]"#);
+        let left = store.list_model_health(&p.id).await.unwrap();
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert_eq!(left[0].model, "MiniMax-M2.5");
+        assert_eq!(store.list_model_health(&other.id).await.unwrap().len(), 1);
+
+        // 清空清单:该渠道的记录全清
+        store
+            .apply_provider_patch(
+                &p.id,
+                StoredProviderPatch {
+                    models_json: Some("[]".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
         assert!(store.list_model_health(&p.id).await.unwrap().is_empty());
     }
 

@@ -95,7 +95,7 @@ pub(crate) async fn single_attempt(
     // ---- 协议选择与上游体构造 ----
     // 透传模式:无转换,恒按 OpenAI(字节级转发无法跨协议);标准模式按
     // 渠道声明选协议。
-    let (provider_protocol, upstream_body) = match &ctx.conversion {
+    let (provider_protocol, mut upstream_body) = match &ctx.conversion {
         crate::pipeline::context::Conversion::Passthrough { .. } => {
             let mut upstream_body = ctx.body.clone();
             super::apply_model_mapping(provider, &mut upstream_body);
@@ -110,6 +110,19 @@ pub(crate) async fn single_attempt(
             (provider_protocol, upstream_body)
         }
     };
+    // 思考模式的上游(DeepSeek 等)要求把推理连同 tool_calls 传回去:客户端按别的
+    // 协议对话、没把 `reasoning_content` 带回来的,按 tool_call id 补上
+    // (见 [`super::reasoning`])。
+    if provider_protocol == Protocol::OpenAi {
+        let patched = super::reasoning::restore(provider, &mut upstream_body);
+        if patched > 0 {
+            debug!(
+                request_id = %ctx.request_id,
+                "Restored reasoning_content on {patched} tool-call message(s) for provider {}",
+                provider.name
+            );
+        }
+    }
     let adapter = aikun_channels::adapter_for(provider);
 
     debug!(
@@ -267,6 +280,8 @@ pub(crate) async fn single_attempt(
     let err_body: serde_json::Value = super::read_json_limited(resp)
         .await
         .unwrap_or_else(|_| serde_json::json!({"error": {"message": "upstream error"}}));
+    // 上游嫌没把推理传回来:记住它要这个字段(见 `reasoning`)。
+    super::reasoning::note_required_if_rejected(&provider.id, status, &err_body);
     let error = GatewayError::upstream(
         err_body,
         status,
@@ -650,6 +665,8 @@ async fn non_stream_success(
     };
 
     // ---- 成功:记账(计费级,await)→ 响应 ----
+    // 推理 + 工具调用的非流式响应:记下推理,供下一轮回填(见 `reasoning`)。
+    super::reasoning::capture_message(provider_protocol, &provider.id, &resp_body);
     spawn_record_result(state.store.clone(), provider.id.clone(), latency, true);
     spawn_pin_channel(
         state.store.clone(),

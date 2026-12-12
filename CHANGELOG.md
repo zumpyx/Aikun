@@ -15,11 +15,16 @@
 - **出网中断时跳过后台模型实测**。一轮健康检查里所有渠道（至少 2 个）都在传输层失败（连不上 / DNS / 超时，一个 HTTP 响应都没有）时，判定为本机出网断了：日志明确写出「出网链路疑似中断」（恢复时再报一次），后台模型实测整轮跳过，不再把红叉刷满面板、把错误率刷烂。渠道健康态照常如实记为不健康；管理端手点的实测不受影响。
 - **系统时钟与上游差太多时告警**。以上游响应的 `Date` 头为参照，偏差超过 2 分钟时在日志里告警一次（对上之后报一次恢复）。闲时免费窗口、OAuth 凭证有效期、TLS 证书校验都按本机时钟算——2026-12-12 实录，正式机时钟落后 6 小时 48 分，此前没有任何日志提到。
 - **Responses 客户端的并行工具调用不再 400**。连续多个 `function_call` 此前被拆成多条各带一个 `tool_calls` 的 assistant 消息，严格校验的上游（DeepSeek：`insufficient tool messages following tool_calls message`）直接拒绝；现在合并进同一条 assistant 消息。
+- **思考模式的工具调用不再因为缺 `reasoning_content` 而 400**。DeepSeek 的思考模式要求每一轮把模型的推理连同 `tool_calls` 传回去，而按 Anthropic / Responses 协议对话的客户端未必会带（网关转出去的 thinking 块，客户端可能不回传）：2026-12-10～12-11 实录，同一个工具循环连续 7 次 `The reasoning_content in the thinking mode must be passed back to the API.`。现在网关在上游的响应里同时看到推理和工具调用时，按 `tool_call.id` 把推理记在内存里（保留 30 分钟，按渠道隔离）；之后的请求里带 `tool_calls` 却没有 `reasoning_content` 的 assistant 消息，按 id 补回去。客户端自己带回来的原样保留；只对 DeepSeek 官方域名生效，其它上游被同样的话拒过一次之后才生效。
+- **工具调用的结构不合法时网关先整理，再发给上游**。协议转换由网关做，产出的对话却可能不满足上游的硬约束——调用没有结果（用户中断了工具调用就直接发了下一句）、结果找不到调用（历史被裁剪过）、文本夹在调用与结果之间。OpenAI / DeepSeek / Anthropic 对这些一律 400，整个对话就此卡死。现在转换到 OpenAI / Anthropic 上游之前统一整理：缺的结果补一条 `[The tool call was interrupted before it returned a result]`，孤儿结果丢弃，夹在中间的消息排到结果之后；合法的对话一个字节不动。
+- **渠道的模型清单里删掉模型后，它的实测记录一并清掉**。此前记录留在库里，面板上一直挂着已下架模型的红叉（2026-12-12 实录：MiniMax 下架 `MiniMax-M2` / `M2.1`，上游回 `is no longer available. (2069)`，从清单里拿掉之后红叉仍在）。
+- **流中途失败的日志带上已读字节数与耗时**（`upstream stream error after 42 event(s), 18.4 KB in 12.3s: …`）：同一个错误码是「刚连上就断」还是「输出到一半被掐」，一眼可辨。
 
 ### 工程（流式转发与运维）
 
 - 新增环境变量 `AIKUN_MODEL_TEST_INTERVAL_SECS`（默认 `1800`）：后台模型实测的间隔（秒），下限 5。
 - stdout 不是终端时（重定向到文件、管道）日志不再带 ANSI 颜色码，便于落盘。
+- 新增环境变量 `AIKUN_LOG_FILE`：运行日志在 stdout 之外同时写入指定文件（按大小轮转，`AIKUN_LOG_MAX_MB` 默认 64、`AIKUN_LOG_KEEP` 默认保留 5 份）。此前日志只有 stdout，部署在 tmux 前台时全落在终端回滚区里（默认 2000 行），出事时段一行都留不下来。
 - 测试夹具复用 HTTP 连接：此前夹具每次 API 调用新建一个客户端，一个用例约 200 条 TCP 连接，全量套件在 macOS 上会把临时端口耗尽而随机失败。
 
 ### 变更（数据库：SurrealDB → PostgreSQL）
