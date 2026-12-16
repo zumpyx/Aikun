@@ -277,11 +277,15 @@ pub(crate) async fn single_attempt(
     }
 
     // ---- 上游返回 HTTP 错误 ----
+    // Retry-After 要在读走响应体之前取;错误体读取后仍可用于判断是限流
+    // 还是额度不足。
+    let retry_after = crate::channel::cooldown::retry_after_secs(resp.headers());
     let err_body: serde_json::Value = super::read_json_limited(resp)
         .await
         .unwrap_or_else(|_| serde_json::json!({"error": {"message": "upstream error"}}));
     // 上游嫌没把推理传回来:记住它要这个字段(见 `reasoning`)。
     super::reasoning::note_required_if_rejected(&provider.id, status, &err_body);
+    let cooldown_kind = crate::channel::cooldown::classify(status, &err_body);
     let error = GatewayError::upstream(
         err_body,
         status,
@@ -291,7 +295,8 @@ pub(crate) async fn single_attempt(
     );
     // 托管渠道的 401/403:换发成功后上游仍拒,说明账号侧已不认这份登录,
     // 禁用原因与日志写明重新在线登录(客户端响应照旧掩码为 502)。
-    let relogin = authed.is_some() && (status == 401 || status == 403);
+    // 额度类 403 不是凭证失效:由下方冷却路径处理,不自动禁用。
+    let relogin = authed.is_some() && (status == 401 || status == 403) && cooldown_kind.is_none();
     // 4xx 大多是我们发的请求不被上游接受(模型不可用、头不全、参数不合规),
     // 只记 "upstream error" 没法定位;把上游体(已脱敏)截一段一起记下来。
     let snippet = upstream_snippet(&error, status);
@@ -314,15 +319,47 @@ pub(crate) async fn single_attempt(
         status,
         log_message.clone().unwrap_or_default()
     );
-    spawn_record_failure_with_reason(
-        state.store.clone(),
-        provider.id.clone(),
-        latency,
-        status,
-        threshold,
-        attempts.failure_counted.insert(provider.id.clone()),
-        relogin.then_some(RELOGIN_HINT),
-    );
+    if let Some(kind) = cooldown_kind {
+        // 限流/额度不足:进入临时冷却并到期自动恢复,不计连败、不禁用。
+        let reason = match &snippet {
+            Some(s) => format!("上游返回 {status} ({}): {s}", kind.as_str()),
+            None => format!("上游返回 {status} ({})", kind.as_str()),
+        };
+        crate::channel::cooldown::spawn_apply(state, provider, kind, retry_after, reason);
+        if status == 403 {
+            // 额度类 403 误触「401/403 立即禁用」是旧行为的风险点;按
+            // 上游故障只记 EMA、不计连败(0 + count=false 不累加),不禁用。
+            spawn_record_failure_with_reason(
+                state.store.clone(),
+                provider.id.clone(),
+                latency,
+                0,
+                threshold,
+                false,
+                None,
+            );
+        } else {
+            spawn_record_failure_with_reason(
+                state.store.clone(),
+                provider.id.clone(),
+                latency,
+                status,
+                threshold,
+                attempts.failure_counted.insert(provider.id.clone()),
+                None,
+            );
+        }
+    } else {
+        spawn_record_failure_with_reason(
+            state.store.clone(),
+            provider.id.clone(),
+            latency,
+            status,
+            threshold,
+            attempts.failure_counted.insert(provider.id.clone()),
+            relogin.then_some(RELOGIN_HINT),
+        );
+    }
     spawn_request_log(
         state,
         RequestLogParams::failure(
@@ -821,6 +858,15 @@ fn queued_failure(
         429,
         state.config.auto_disable_threshold,
         attempts.failure_counted.insert(provider.id.clone()),
+    );
+    // 排队也是平台的限流信号:按等待秒数做一次临时冷却,避免下一次请求
+    // 立刻又撞进同一个队列;到期自动恢复。
+    crate::channel::cooldown::spawn_apply(
+        state,
+        provider,
+        crate::channel::cooldown::CooldownKind::RateLimit,
+        Some(wait_secs),
+        format!("上游排队,约 {wait_secs} 秒后重试(队列 {queue_len})"),
     );
     spawn_request_log(
         state,

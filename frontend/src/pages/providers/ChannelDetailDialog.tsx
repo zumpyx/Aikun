@@ -15,7 +15,8 @@ import { MiniMaxAccountPanel } from './MiniMaxAccount'
 import { GrokAccountPanel } from './GrokAccount'
 import { KimiAccountPanel } from './KimiAccount'
 import type { AccountPanelError } from './AccountPanelShared'
-import type { ProviderDetail } from './types'
+import { ModelPickerDialog } from './ModelPicker'
+import { cooldownLabel, cooldownLeftSecs, coolingDown, fmtDuration, type ProviderDetail } from './types'
 
 // ---- 账号信息(订阅 / 5h·周额度 / 重置次数) ----
 
@@ -89,6 +90,16 @@ function bucketLabel(show?: string): string {
   return s
 }
 
+/// 每秒刷新一次的当前时间(冷却剩余时间的倒计时用)。
+function useNow(intervalMs = 1000): number {
+  const [now, setNow] = useState(() => Date.now())
+  useEffect(() => {
+    const t = window.setInterval(() => setNow(Date.now()), intervalMs)
+    return () => window.clearInterval(t)
+  }, [intervalMs])
+  return now
+}
+
 // ---- 详情 ----
 
 export function ChannelDetailDialog({ target, onClose, onDone, onClaim, claiming }: {
@@ -115,6 +126,10 @@ export function ChannelDetailDialog({ target, onClose, onDone, onClaim, claiming
   const [resetBusy, setResetBusy] = useState<string | null>(null)
   const [fetching, setFetching] = useState(false)
   const [pullingModels, setPullingModels] = useState(false)
+  // 拉到上游目录后弹出的勾选窗(确认后才写回渠道)
+  const [modelPicker, setModelPicker] = useState<string[] | null>(null)
+  const [clearingCooldown, setClearingCooldown] = useState(false)
+  const now = useNow()
   const [testingModel, setTestingModel] = useState<string | null>(null)
   const [modelResult, setModelResult] = useState<Record<string, string>>({})
 
@@ -200,8 +215,8 @@ export function ChannelDetailDialog({ target, onClose, onDone, onClaim, claiming
     }
   }
 
-  // 从上游拉模型并写回渠道。协议按渠道默认协议(responses 复用 openai 地址与
-  // 鉴权);编辑态同理带 provider_id 回退库存密钥 / 代理。
+  // 从上游拉模型目录,再由勾选窗决定保留哪些(不再整表覆盖)。协议按渠道默认
+  // 协议(responses 复用 openai 地址与鉴权);编辑态同理带 provider_id 回退库存密钥 / 代理。
   const pullModels = async () => {
     setPullingModels(true)
     try {
@@ -219,16 +234,35 @@ export function ChannelDetailDialog({ target, onClose, onDone, onClaim, claiming
         sonnerToast.error(errMsg(r) || '上游没有返回模型')
         return
       }
-      const models = r.data.models!
-      const u = await api('PATCH', `/api/providers/${target.id}`, { models })
-      if (u.ok) {
-        sonnerToast.success(`已同步 ${models.length} 个模型`)
-        invalidate()
-      } else {
-        sonnerToast.error(errMsg(u))
-      }
+      setModelPicker(r.data.models!)
     } finally {
       setPullingModels(false)
+    }
+  }
+  // 勾选窗确认:把最终清单写回渠道。
+  const applyModels = async (models: string[]) => {
+    setModelPicker(null)
+    const u = await api('PATCH', `/api/providers/${target.id}`, { models })
+    if (u.ok) {
+      sonnerToast.success(`已保存 ${models.length} 个模型`)
+      invalidate()
+    } else {
+      sonnerToast.error(errMsg(u))
+    }
+  }
+  // 手动解除限流/额度冷却(到期本来也会自动恢复)。
+  const clearCooldown = async () => {
+    setClearingCooldown(true)
+    try {
+      const r = await api('PATCH', `/api/providers/${target.id}`, { clear_cooldown: true })
+      if (r.ok) {
+        sonnerToast.success(`${target.name}:已解除冷却`)
+        invalidate()
+      } else {
+        sonnerToast.error(errMsg(r))
+      }
+    } finally {
+      setClearingCooldown(false)
     }
   }
 
@@ -312,6 +346,29 @@ export function ChannelDetailDialog({ target, onClose, onDone, onClaim, claiming
               <span className="text-muted-foreground">优先级 / 权重</span><span>{target.priority} / {target.weight}</span>
               <span className="text-muted-foreground">状态</span>
               <span>{!target.is_active ? '已禁用' : `${healthLabel(target.health_status)}${target.latency_ms > 0 ? ` · ${Math.round(target.latency_ms)}ms` : ''}`}</span>
+              {/* 限流/额度不足的临时冷却:与「禁用」是两套状态,到期自动恢复 */}
+              {coolingDown(target) && (
+                <>
+                  <span className="text-muted-foreground">冷却中</span>
+                  <span className="flex flex-wrap items-center gap-2">
+                    <Badge tone="warn" title={target.cooldown_reason ?? ''}>
+                      {cooldownLabel(target.cooldown_kind)}冷却 · 剩余 {fmtDuration(cooldownLeftSecs(target, now))}
+                    </Badge>
+                    <Button size="sm" variant="outline" disabled={clearingCooldown} onClick={() => void clearCooldown()}>
+                      {clearingCooldown ? '解除中…' : '解除冷却'}
+                    </Button>
+                    {target.cooldown_reason && (
+                      <span className="w-full text-xs text-muted-foreground">{target.cooldown_reason}</span>
+                    )}
+                  </span>
+                </>
+              )}
+              <span className="text-muted-foreground">冷却时长</span>
+              <span className="text-xs text-muted-foreground">
+                限流 {target.rate_limit_cooldown_secs ? `${target.rate_limit_cooldown_secs} 秒` : '默认'}
+                {' / '}额度不足 {target.quota_cooldown_secs ? `${target.quota_cooldown_secs} 秒` : '默认'}
+                (上游 Retry-After 优先;在「编辑」里改)
+              </span>
               {/* 自动禁用的原因(凭证失效的订阅渠道会在这里写明需要重新在线登录) */}
               {!target.is_active && target.disabled_reason && (
                 <>
@@ -397,14 +454,14 @@ export function ChannelDetailDialog({ target, onClose, onDone, onClaim, claiming
           {/* 逐模型测试(zcode 另标注闲时 / 订阅) */}
           <section className="space-y-1.5">
             <div className="flex items-center justify-between">
-              <h4 className="font-medium">可用模型</h4>
+              <h4 className="font-medium">可用模型 <span className="text-xs font-normal text-muted-foreground">({lanes.length})</span></h4>
               <Button size="sm" variant="outline" disabled={pullingModels} onClick={() => void pullModels()}>
                 {pullingModels ? '获取中…' : '获取模型'}
               </Button>
             </div>
             {lanes.length === 0 ? (
               <p className="rounded-md border border-dashed p-2 text-xs text-muted-foreground">
-                暂无模型。点右上角「获取模型」从上游同步,或在「编辑」里手动填写。
+                暂无模型。点右上角「获取模型」从上游同步后勾选,或在「编辑」里手动添加。
               </p>
             ) : lanes.map((lane) => {
               const testing = testingModel === lane.key
@@ -435,6 +492,16 @@ export function ChannelDetailDialog({ target, onClose, onDone, onClaim, claiming
             )}
           </section>
         </div>
+        {modelPicker && (
+          <ModelPickerDialog
+            open
+            onOpenChange={(v) => { if (!v) setModelPicker(null) }}
+            title={`选择模型 · ${target.name}`}
+            fetched={modelPicker}
+            selected={models}
+            onConfirm={(next) => void applyModels(next)}
+          />
+        )}
       </DialogContent>
     </Dialog>
   )

@@ -10,6 +10,7 @@ import { Input, Textarea } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { sonnerToast } from '@/lib/toast'
 import { ProxyField } from './ProxyField'
+import { ModelsEditor } from './ModelPicker'
 import { isOAuthManaged, type BuiltinDef } from './registry'
 
 const keyList = (v: string) => v.split('\n').map((s) => s.trim()).filter(Boolean)
@@ -27,7 +28,10 @@ export function AccountBatchDialog({ def, onOpenChange, onOnlineLogin }: {
   const [keys, setKeys] = useState('')
   // 新建时的代理初值:Grok Build 默认 7897,其余直连(ProxyField 挂载后会再同步一次)
   const [proxyUrl, setProxyUrl] = useState(def.defaultProxy ?? '')
-  const [models, setModels] = useState('')
+  const [models, setModels] = useState<string[]>([])
+  // 最近一次从上游拉到的目录(勾选窗用;未拉过为 null)
+  const [fetched, setFetched] = useState<string[] | null>(null)
+  const [fetching, setFetching] = useState(false)
   const [modelsStatus, setModelsStatus] = useState(
     def.kind === 'zcode'
       ? '可留空。建号后会自动获取账号信息并写入模型'
@@ -41,27 +45,37 @@ export function AccountBatchDialog({ def, onOpenChange, onOnlineLogin }: {
   const [weight, setWeight] = useState('1.0')
   const [busy, setBusy] = useState(false)
 
-  const pullModels = async () => {
+  // 拉上游目录;成功返回目录(ModelsEditor 随即弹勾选窗),失败返回 null。
+  const pullModels = async (): Promise<string[] | null> => {
     if (oauthManaged) {
       // 拿粘贴的 refresh token 去 /models 换发一次就会把它轮换掉,新值又没处落库
       setModelsStatus('订阅渠道请先创建,再到「详情」里点「获取模型」')
-      return
+      return null
     }
     const key = keyList(keys)[0]
-    if (!key) return setModelsStatus('请先粘贴凭证')
+    if (!key) {
+      setModelsStatus('请先粘贴凭证')
+      return null
+    }
+    setFetching(true)
     setModelsStatus('正在从上游获取模型…')
-    const r = await api<{ models?: string[] }>('POST', '/api/providers/fetch-models', {
-      base_url: def.anthropic_base_url || def.openai_base_url,
-      api_key: key,
-      protocol: def.default_protocol,
-      channel_kind: def.kind,
-      proxy_url: proxyUrl,
-    })
-    if (r.ok && (r.data.models ?? []).length > 0) {
-      setModels(r.data.models!.join(', '))
-      setModelsStatus(`已获取 ${r.data.models!.length} 个模型`)
-    } else {
-      setModelsStatus(errMsg(r) || '未能获取，可手动填写')
+    try {
+      const r = await api<{ models?: string[] }>('POST', '/api/providers/fetch-models', {
+        base_url: def.anthropic_base_url || def.openai_base_url,
+        api_key: key,
+        protocol: def.default_protocol,
+        channel_kind: def.kind,
+        proxy_url: proxyUrl,
+      })
+      if (r.ok && (r.data.models ?? []).length > 0) {
+        setFetched(r.data.models!)
+        setModelsStatus(`已获取 ${r.data.models!.length} 个模型,勾选要开放的`)
+        return r.data.models!
+      }
+      setModelsStatus(errMsg(r) || '未能获取，可手动添加')
+      return null
+    } finally {
+      setFetching(false)
     }
   }
 
@@ -70,7 +84,7 @@ export function AccountBatchDialog({ def, onOpenChange, onOnlineLogin }: {
     if (list.length === 0) return sonnerToast.error('请至少粘贴一个凭证(每行一个)')
     setBusy(true)
     try {
-      const parsed = models.split(',').map((s) => s.trim()).filter(Boolean)
+      const parsed = models
       const r = await api<{ created?: number; failed?: { index: number; message?: string; code?: string }[] }>(
         'POST', '/api/providers/batch', {
           name: def.name,
@@ -121,22 +135,16 @@ export function AccountBatchDialog({ def, onOpenChange, onOnlineLogin }: {
             onChange={(v) => setProxyUrl(v ?? '')}
             hint={def.proxyIgnored ? '该类型一律直连,选了代理也会被网关忽略' : undefined}
           />
-          <div className="space-y-1.5">
-            <Label>模型(逗号分隔)</Label>
-            <div className="flex gap-2">
-              <Input
-                className="flex-1"
-                value={models}
-                onChange={(e) => setModels(e.target.value)}
-                placeholder={oauthManaged ? `留空则使用默认模型(${def.defaultModels?.join(' / ') ?? '-'})` : '留空则建号后自动获取'}
-              />
-              {/* OAuth 托管类型不在建号前拉模型(见 pullModels);建好后在「详情」里拉 */}
-              {!oauthManaged && (
-                <Button type="button" variant="outline" size="sm" onClick={() => void pullModels()}>获取模型</Button>
-              )}
-            </div>
-            <p className="text-xs text-muted-foreground">{modelsStatus}</p>
-          </div>
+          {/* OAuth 托管类型不在建号前拉模型(见 pullModels);建好后在「详情」里拉 */}
+          <ModelsEditor
+            models={models}
+            onChange={setModels}
+            fetched={fetched}
+            onFetch={pullModels}
+            fetching={fetching}
+            canFetch={!oauthManaged}
+            hint={`${modelsStatus}${oauthManaged ? `;留空则使用默认模型(${def.defaultModels?.join(' / ') ?? '-'})` : ';留空则建号后自动获取'}`}
+          />
           <div className="grid grid-cols-2 gap-2">
             <div className="space-y-1.5">
               <Label>优先级</Label>

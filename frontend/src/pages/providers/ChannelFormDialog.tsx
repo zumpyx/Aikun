@@ -11,6 +11,7 @@ import { Input, Textarea } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { sonnerToast } from '@/lib/toast'
 import { PROXY_KEEP, ProxyField } from './ProxyField'
+import { ModelsEditor, mergeModels, splitModelInput } from './ModelPicker'
 import { QUICK_FILLS, isOAuthManaged, type BuiltinDef, type QuickFill } from './registry'
 import type { ProviderDetail } from './types'
 
@@ -36,6 +37,12 @@ interface FormState {
   modelsAuto: string
   modelsStatus: string
   balanceStatus: string
+  /** 最近一次从上游拉到的模型目录(未拉过为 null) */
+  fetched: string[] | null
+  fetching: boolean
+  /** 每渠道冷却时长覆盖(秒);0 = 全局默认 */
+  rateLimitCooldown: string
+  quotaCooldown: string
 }
 
 const toInt = (v: string, d: number) => { const n = parseInt(v, 10); return Number.isNaN(n) ? d : n }
@@ -72,6 +79,10 @@ function initialForm(def: BuiltinDef | null, editing: ProviderDetail | null): Fo
     proxy: editing ? PROXY_KEEP : (def?.defaultProxy ?? ''),
     mapping: editing?.model_mapping && Object.keys(editing.model_mapping).length > 0 ? JSON.stringify(editing.model_mapping) : '',
     modelsAuto: '',
+    fetched: null,
+    fetching: false,
+    rateLimitCooldown: String(editing?.rate_limit_cooldown_secs ?? 0),
+    quotaCooldown: String(editing?.quota_cooldown_secs ?? 0),
     modelsStatus: def && !editing
       ? oauthDefaults.length > 0
         ? `默认 ${oauthDefaults.join(' / ')};创建后在「详情」里点「获取模型」同步上游目录`
@@ -115,6 +126,9 @@ function buildBody(form: FormState, batch: boolean, def: BuiltinDef | null, edit
     weight: toNum(form.weight, 1.0),
     max_retries: toInt(form.retries, 3),
     timeout_secs: toInt(form.timeout, 120),
+    // 限流 / 额度不足的冷却时长覆盖:0 = 用全局默认(上游 Retry-After 优先)
+    rate_limit_cooldown_secs: Math.min(86_400, Math.max(0, toInt(form.rateLimitCooldown, 0))),
+    quota_cooldown_secs: Math.min(86_400, Math.max(0, toInt(form.quotaCooldown, 0))),
     proxy_url: form.proxy,
   }
   if (batch) body.api_keys = keyList(form.key)
@@ -276,7 +290,10 @@ function ChannelFormFields({ form, setForm, batch, def, editing, noteLocked }: {
     }
   })
 
-  const pullModels = async () => {
+  // 从上游拉模型目录。explicit=true 是用户点「获取模型列表」:拉到后由
+  // ModelsEditor 弹出勾选窗,不直接改动清单;false 是填 Key 后的自动拉取:
+  // 人没改过模型框时直接整表填入(一键获取),改过就不动。
+  const fetchUpstream = async (explicit: boolean): Promise<string[] | null> => {
     const proto = form.protocols.includes(form.defaultProtocol) ? form.defaultProtocol : 'openai'
     const apiKey = batch ? keyList(form.key)[0] ?? '' : form.key.trim()
     // OAuth 托管类型(Grok Build / Kimi Code)的凭证是 refresh token:拿它换 access token
@@ -290,29 +307,43 @@ function ChannelFormFields({ form, setForm, batch, def, editing, noteLocked }: {
           ? '已填入新的 refresh token:请先保存,再到「详情」里点「获取模型」'
           : '订阅渠道请先创建,再到「详情」里点「获取模型」',
       }))
-      return
+      return null
     }
     if (apiKey.length < 8 && !editing?.id) {
       setForm((f) => ({ ...f, modelsStatus: def ? '填入 API Key 后会自动从官方拉取最新模型' : '' }))
-      return
+      return null
     }
-    if (!apiKey && !editing?.id) return
-    setForm((f) => ({ ...f, modelsStatus: '正在获取最新模型…' }))
-    const r = await api<{ models?: string[] }>('POST', '/api/providers/fetch-models', {
-      base_url: def ? (def.anthropic_base_url || def.openai_base_url) : urlFor(proto),
-      api_key: apiKey,
-      protocol: proto,
-      proxy_url: form.proxy === PROXY_KEEP ? '' : form.proxy.trim(),
-      channel_kind: def ? def.kind : form.kind,
-      // provider_id 只在编辑态带(回退库存密钥/代理)。生成路由按 spec 校验,
-      // 该字段是非空 string:新建态发 null 会被 422 request_validation_failed 拒绝。
-      ...(editing?.id ? { provider_id: editing.id } : {}),
-    })
-    if (r.ok && (r.data.models ?? []).length > 0) {
-      const text = r.data.models!.join(', ')
-      setForm((f) => ({ ...f, models: text, modelsAuto: text, modelsStatus: `已获取 ${r.data.models!.length} 个模型（官方当前列表）` }))
-    } else {
+    if (!apiKey && !editing?.id) return null
+    setForm((f) => ({ ...f, modelsStatus: '正在获取最新模型…', fetching: true }))
+    try {
+      const r = await api<{ models?: string[] }>('POST', '/api/providers/fetch-models', {
+        base_url: def ? (def.anthropic_base_url || def.openai_base_url) : urlFor(proto),
+        api_key: apiKey,
+        protocol: proto,
+        proxy_url: form.proxy === PROXY_KEEP ? '' : form.proxy.trim(),
+        channel_kind: def ? def.kind : form.kind,
+        // provider_id 只在编辑态带(回退库存密钥/代理)。生成路由按 spec 校验,
+        // 该字段是非空 string:新建态发 null 会被 422 request_validation_failed 拒绝。
+        ...(editing?.id ? { provider_id: editing.id } : {}),
+      })
+      if (r.ok && (r.data.models ?? []).length > 0) {
+        const list = r.data.models!
+        const text = list.join(', ')
+        setForm((f) => ({
+          ...f,
+          fetched: list,
+          modelsStatus: `已获取 ${list.length} 个模型（官方当前列表），可勾选只保留要开放的`,
+          // 自动拉取且人没改过模型框:一键填入全部
+          ...(!explicit && !(f.models.trim() && f.models.trim() !== f.modelsAuto)
+            ? { models: mergeModels(splitModelInput(f.models), list).join(', '), modelsAuto: text }
+            : {}),
+        }))
+        return list
+      }
       setForm((f) => ({ ...f, modelsStatus: errMsg(r) || '未能获取模型列表，可点「获取模型列表」重试' }))
+      return null
+    } finally {
+      setForm((f) => ({ ...f, fetching: false }))
     }
   }
 
@@ -325,7 +356,7 @@ function ChannelFormFields({ form, setForm, batch, def, editing, noteLocked }: {
     if (oauthManaged || !form.key.trim()) return
     const t = window.setTimeout(() => {
       const manual = form.models.trim() && form.models.trim() !== form.modelsAuto
-      if (!manual) void pullModels()
+      if (!manual) void fetchUpstream(false)
     }, 600)
     return () => window.clearTimeout(t)
   }, [form.key])
@@ -449,19 +480,14 @@ function ChannelFormFields({ form, setForm, batch, def, editing, noteLocked }: {
           />
         </div>
       )}
-      <div className="space-y-1.5">
-        <Label>模型（逗号分隔）</Label>
-        <div className="flex gap-2">
-          <Input
-            className="flex-1"
-            value={form.models}
-            onChange={(e) => setForm((f) => ({ ...f, models: e.target.value }))}
-            placeholder={oauthManaged ? '留空则使用默认模型' : '留空则在填写 Key 后自动获取'}
-          />
-          <Button type="button" variant="outline" className="shrink-0" onClick={() => void pullModels()}>获取模型列表</Button>
-        </div>
-        {form.modelsStatus && <p className="text-xs text-muted-foreground">{form.modelsStatus}</p>}
-      </div>
+      <ModelsEditor
+        models={modelList(form.models)}
+        onChange={(ms) => setForm((f) => ({ ...f, models: ms.join(', ') }))}
+        fetched={form.fetched}
+        onFetch={() => fetchUpstream(true)}
+        fetching={form.fetching}
+        hint={form.modelsStatus || (oauthManaged ? '留空则使用默认模型' : undefined)}
+      />
       {(def?.balance_url || form.balanceUrl.trim()) && (
         <div className="flex items-center gap-2">
           <Button type="button" variant="outline" onClick={() => void pullBalance()}>查询余额</Button>
@@ -474,6 +500,17 @@ function ChannelFormFields({ form, setForm, batch, def, editing, noteLocked }: {
         <div className="space-y-1.5"><Label>最大重试</Label><Input type="number" value={form.retries} onChange={(e) => setForm((f) => ({ ...f, retries: e.target.value }))} /></div>
         <div className="space-y-1.5"><Label>超时(秒)</Label><Input type="number" value={form.timeout} onChange={(e) => setForm((f) => ({ ...f, timeout: e.target.value }))} /></div>
       </div>
+      <div className="grid grid-cols-2 gap-3">
+        <div className="space-y-1.5">
+          <Label>限流后冷却(秒)</Label>
+          <Input type="number" min={0} max={86400} value={form.rateLimitCooldown} onChange={(e) => setForm((f) => ({ ...f, rateLimitCooldown: e.target.value }))} />
+        </div>
+        <div className="space-y-1.5">
+          <Label>额度不足后冷却(秒)</Label>
+          <Input type="number" min={0} max={86400} value={form.quotaCooldown} onChange={(e) => setForm((f) => ({ ...f, quotaCooldown: e.target.value }))} />
+        </div>
+      </div>
+      <p className="text-xs text-muted-foreground">上游限流(429)或额度不足(402 / 余额不足)时渠道临时退出选路,到期自动恢复;0 = 用全局默认(限流 5 分钟、额度不足 10 分钟),上游给了 Retry-After 则以它为准。</p>
       <ProxyField
         initial={editing ? PROXY_KEEP : (def?.defaultProxy ?? '')}
         onChange={(v) => setForm((f) => ({ ...f, proxy: v ?? PROXY_KEEP }))}

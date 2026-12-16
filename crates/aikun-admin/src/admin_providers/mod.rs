@@ -126,6 +126,10 @@ pub struct ProviderConfig {
     pub website_url: String,
     pub channel_kind: String,
     pub balance_url: String,
+    /// 每渠道限流冷却时长(秒);0 = 全局默认。
+    pub rate_limit_cooldown_secs: i64,
+    /// 每渠道额度不足冷却时长(秒);0 = 全局默认。
+    pub quota_cooldown_secs: i64,
 }
 
 /// 部分更新载荷:`Some` 字段才进 SET(等价旧实现的动态 SQL);全 None =
@@ -156,6 +160,11 @@ pub struct ProviderPatch {
     pub model_mapping_json: Option<String>,
     pub protocols_json: Option<String>,
     pub default_protocol: Option<String>,
+    /// 每渠道冷却时长覆盖(秒);Some(0) = 恢复为全局默认。
+    pub rate_limit_cooldown_secs: Option<i64>,
+    pub quota_cooldown_secs: Option<i64>,
+    /// 手动解除限流/额度冷却(到期本来也会自动恢复)。
+    pub clear_cooldown: bool,
 }
 
 impl ProviderPatch {
@@ -181,6 +190,9 @@ impl ProviderPatch {
             && self.model_mapping_json.is_none()
             && self.protocols_json.is_none()
             && self.default_protocol.is_none()
+            && self.rate_limit_cooldown_secs.is_none()
+            && self.quota_cooldown_secs.is_none()
+            && !self.clear_cooldown
     }
 }
 
@@ -638,6 +650,11 @@ fn to_api_provider(row: &ChannelRow) -> ApiProvider {
         website_url: Some(row.website_url.clone()),
         channel_kind: Some(row.channel_kind.clone()),
         balance_url: Some(row.balance_url.clone()),
+        cooldown_until: Some(row.cooldown_until.as_deref().map(crate::parse_db_time)),
+        cooldown_kind: Some(row.cooldown_kind.clone()),
+        cooldown_reason: Some(row.cooldown_reason.clone()),
+        rate_limit_cooldown_secs: Some(i64::from(row.rate_limit_cooldown_secs)),
+        quota_cooldown_secs: Some(i64::from(row.quota_cooldown_secs)),
         created_at: crate::parse_db_time(&row.created_at),
         updated_at: crate::parse_db_time(&row.updated_at),
     }
@@ -677,6 +694,15 @@ fn fresh_row_from_config(id: &str, config: &ProviderConfig) -> ChannelRow {
         channel_kind: config.channel_kind.clone(),
         balance_url: config.balance_url.clone(),
         credit_balance: None,
+        cooldown_until: None,
+        cooldown_kind: String::new(),
+        cooldown_reason: String::new(),
+        rate_limit_cooldown_secs: config
+            .rate_limit_cooldown_secs
+            .clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+        quota_cooldown_secs: config
+            .quota_cooldown_secs
+            .clamp(i32::MIN as i64, i32::MAX as i64) as i32,
     }
 }
 
@@ -701,6 +727,8 @@ struct ProviderCandidate {
     website_url: Option<String>,
     channel_kind: Option<String>,
     balance_url: Option<String>,
+    rate_limit_cooldown_secs: Option<i64>,
+    quota_cooldown_secs: Option<i64>,
 }
 
 impl ProviderCandidate {
@@ -731,6 +759,8 @@ impl ProviderCandidate {
             website_url: b.website_url.clone(),
             channel_kind: b.channel_kind.clone(),
             balance_url: b.balance_url.clone(),
+            rate_limit_cooldown_secs: b.rate_limit_cooldown_secs,
+            quota_cooldown_secs: b.quota_cooldown_secs,
         }
     }
 
@@ -773,6 +803,8 @@ impl ProviderCandidate {
             website_url: shared.website_url.clone(),
             channel_kind: shared.channel_kind.clone(),
             balance_url: shared.balance_url.clone(),
+            rate_limit_cooldown_secs: shared.rate_limit_cooldown_secs,
+            quota_cooldown_secs: shared.quota_cooldown_secs,
         }
     }
 }
@@ -898,6 +930,11 @@ fn validate_candidate(cand: &ProviderCandidate) -> Result<ProviderConfig, Proble
             &format!("channel_kind 仅支持: {}", channel_kind_names()),
         ));
     }
+    let rate_limit_cooldown_secs =
+        valid_cooldown_secs(cand.rate_limit_cooldown_secs, "rate_limit_cooldown_secs")
+            .map_err(|detail| bad("invalid_cooldown_secs", &detail))?;
+    let quota_cooldown_secs = valid_cooldown_secs(cand.quota_cooldown_secs, "quota_cooldown_secs")
+        .map_err(|detail| bad("invalid_cooldown_secs", &detail))?;
     Ok(ProviderConfig {
         name,
         provider_type,
@@ -930,7 +967,19 @@ fn validate_candidate(cand: &ProviderCandidate) -> Result<ProviderConfig, Proble
             .unwrap_or_default()
             .trim()
             .to_string(),
+        rate_limit_cooldown_secs,
+        quota_cooldown_secs,
     })
+}
+
+/// 每渠道冷却时长覆盖的合法区间:0(全局默认)..=86400(一天)。
+/// 入参缺省按 0;越界按 400 处理,不静默夹取(管理端填错要立刻知道)。
+fn valid_cooldown_secs(value: Option<i64>, field: &str) -> Result<i64, String> {
+    match value {
+        None => Ok(0),
+        Some(v) if (0..=86_400).contains(&v) => Ok(v),
+        Some(v) => Err(format!("{field} 必须在 0..=86400 之间(当前 {v})")),
+    }
 }
 
 /// create / 批量项共用的"加密 + 查重 + 落库"尾段。Ok(新行) / Err(problem)。
@@ -1265,6 +1314,25 @@ impl AdminProvidersService {
                     .unwrap_or_else(|_| "{}".to_string()),
             );
         }
+        // 每渠道冷却时长覆盖(0 = 全局默认)与手动解除冷却。
+        for (field, value) in [
+            ("rate_limit_cooldown_secs", body.rate_limit_cooldown_secs),
+            ("quota_cooldown_secs", body.quota_cooldown_secs),
+        ] {
+            if let Some(secs) = value {
+                match valid_cooldown_secs(Some(secs), field) {
+                    Ok(v) => {
+                        if field == "rate_limit_cooldown_secs" {
+                            patch.rate_limit_cooldown_secs = Some(v);
+                        } else {
+                            patch.quota_cooldown_secs = Some(v);
+                        }
+                    }
+                    Err(detail) => return bad("invalid_cooldown_secs", &detail),
+                }
+            }
+        }
+        patch.clear_cooldown = body.clear_cooldown.unwrap_or(false);
 
         // protocols / default_protocol / 两路地址任一被改动时,联动校验要
         // 对"库存值 + 本次改动"的最终状态进行(旧实现同):改协议列表可能
@@ -1526,6 +1594,8 @@ impl AdminProvidersService {
                 weight: Some(row.weight),
                 max_retries: Some(i64::from(row.max_retries)),
                 timeout_secs: Some(i64::from(row.timeout_secs)),
+                rate_limit_cooldown_secs: Some(i64::from(row.rate_limit_cooldown_secs)),
+                quota_cooldown_secs: Some(i64::from(row.quota_cooldown_secs)),
             })
             .collect();
         AdminExportProvidersServerResponse::Ok(serde_json::json!({
@@ -1588,6 +1658,8 @@ impl AdminProvidersService {
                 website_url: item.website_url.clone(),
                 channel_kind: item.channel_kind.clone(),
                 balance_url: item.balance_url.clone(),
+                rate_limit_cooldown_secs: item.rate_limit_cooldown_secs,
+                quota_cooldown_secs: item.quota_cooldown_secs,
             };
             // zcode 渠道：若未带区域标记，按 website_url 补全，保证调度可靠
             if cand.channel_kind.as_deref() == Some("zcode") {
@@ -2177,6 +2249,8 @@ mod tests {
             website_url: None,
             channel_kind: None,
             balance_url: None,
+            rate_limit_cooldown_secs: None,
+            quota_cooldown_secs: None,
         }
     }
 
@@ -2200,6 +2274,28 @@ mod tests {
         assert_eq!(config.channel_kind, ""); // generic
         // 尾部斜杠归一
         assert_eq!(config.openai_base_url, "http://127.0.0.1:1");
+    }
+
+    /// 每渠道冷却时长覆盖:缺省 = 0(全局默认);0..=86400 合法,越界 400。
+    #[test]
+    fn candidate_validates_cooldown_override_range() {
+        let config = validate_candidate(&candidate()).expect("valid candidate");
+        assert_eq!(config.rate_limit_cooldown_secs, 0);
+        assert_eq!(config.quota_cooldown_secs, 0);
+
+        let mut c = candidate();
+        c.rate_limit_cooldown_secs = Some(300);
+        c.quota_cooldown_secs = Some(86_400);
+        let config = validate_candidate(&c).expect("边界内合法");
+        assert_eq!(config.rate_limit_cooldown_secs, 300);
+        assert_eq!(config.quota_cooldown_secs, 86_400);
+
+        let mut c = candidate();
+        c.rate_limit_cooldown_secs = Some(86_401);
+        assert_eq!(err_code(c), "invalid_cooldown_secs");
+        let mut c = candidate();
+        c.quota_cooldown_secs = Some(-1);
+        assert_eq!(err_code(c), "invalid_cooldown_secs");
     }
 
     #[test]

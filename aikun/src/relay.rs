@@ -17,12 +17,13 @@
 use axum::{
     Json,
     extract::Request,
-    http::{HeaderValue, StatusCode, header},
+    http::{HeaderValue, Method, StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Response},
 };
 use serde::Serialize;
 use serde_json::{Value, json};
+use tracing::debug;
 
 use aikun_openapi::openapi::server::api::ProxyApi;
 use aikun_openapi::openapi::server::errors::{
@@ -93,6 +94,116 @@ fn unauthorized() -> Response {
         Json(json!({"error": "unauthorized", "message": "Not authenticated"})),
     )
         .into_response()
+}
+
+// ---- 路径别名:带不带 /v1 都能调 ------------------------------------------
+//
+// 客户端配置 Base URL 时最容易出错的就是路径前缀:有的填 `https://gw/v1`,
+// 有的填 `https://gw`,SDK 再各自拼上 `/chat/completions` 或 `/v1/chat/…`,
+// 于是同一个端点会以 `/v1/x`、`/x`、`/v1/v1/x` 三种形态打进来。之前只有
+// 精确的 `/v1/x` 能命中,其余两种直接 404。这里在路由之前把路径规范化:
+// 去掉全部前导 `/v1/` 段,再补回恰好一个 `/v1`——**只对已知代理端点改写**
+// (chat/completions、messages、responses、models、embeddings、moderations、
+// images/generations、rerank、mcp),其它路径(/api/**、前端页面、静态资源)
+// 原样放行,不会被误吸进代理面。
+//
+// GET 的改写额外避开浏览器导航:管理端的模型页就是 `/models`(history 路由),
+// 刷新页面时浏览器发的是 `GET /models` + `Accept: text/html` /
+// `Sec-Fetch-Mode: navigate`,这种请求要照常回落到前端;SDK 调 `GET /models`
+// 没有这些特征,才会被改写到 `/v1/models`。POST 没有页面会用到,一律改写。
+
+/// 已知代理端点(去掉 /v1 前缀后的形态)。
+const RELAY_ENDPOINTS: &[&str] = &[
+    "/chat/completions",
+    "/messages",
+    "/responses",
+    "/models",
+    "/embeddings",
+    "/moderations",
+    "/images/generations",
+    "/rerank",
+    "/mcp",
+];
+
+/// 带子路径的代理端点前缀(`/v1/mcp/{server_key}`)。
+const RELAY_ENDPOINT_PREFIXES: &[&str] = &["/mcp/"];
+
+/// 把请求路径规范化为代理面的规范形态;不是代理端点返回 None。
+pub(crate) fn normalize_relay_path(path: &str) -> Option<String> {
+    let mut rest = path;
+    // 去掉前导 "/v1"(保留其后的斜杠),所以 "/v1/models" 变成 "/models",
+    // "/v1/v1/models" 同样变成 "/models"。
+    while rest.starts_with("/v1/") {
+        rest = &rest[3..];
+    }
+    if rest == "/v1" {
+        rest = "";
+    }
+    // 末尾斜杠:axum 不匹配 `/v1/models/`,顺手去掉(根路径除外)。
+    if rest.len() > 1 {
+        rest = rest.trim_end_matches('/');
+    }
+    let hit = RELAY_ENDPOINTS.contains(&rest)
+        || RELAY_ENDPOINT_PREFIXES
+            .iter()
+            .any(|p| rest.starts_with(p) && rest.len() > p.len());
+    hit.then(|| format!("/v1{rest}"))
+}
+
+/// 浏览器导航(GET + 导航特征):要回落到前端页面,不做代理面改写。
+fn is_browser_navigation(req: &Request) -> bool {
+    if req.method() != Method::GET {
+        return false;
+    }
+    let headers = req.headers();
+    let navigate = headers
+        .get("sec-fetch-mode")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("navigate"));
+    let wants_html = headers
+        .get(axum::http::header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim_start().starts_with("text/html"));
+    navigate || wants_html
+}
+
+/// 路径别名中间件。
+///
+/// **必须套在整个 Router 的外面**(main.rs 用 `tower::ServiceBuilder` 包好后
+/// 再 `into_make_service_with_connect_info`):axum 的 `Router::layer` 是逐路由
+/// 包装,匹配之后才运行,在那里改写路径救不回已经判定的 404——2026-12-16
+/// 实录:e2e 里 `/chat/completions` 一直 404,就是因为它落到了 fallback,
+/// fallback 里的改写没人再路由。
+pub async fn relay_path_aliases(req: Request, next: Next) -> Response {
+    if is_browser_navigation(&req) {
+        return next.run(req).await;
+    }
+    let original = req.uri().path().to_string();
+    let Some(normalized) = normalize_relay_path(&original) else {
+        return next.run(req).await;
+    };
+    if normalized == original {
+        return next.run(req).await;
+    }
+    let mut req = req;
+    let mut parts = req.uri().clone().into_parts();
+    let target = match parts.path_and_query.as_ref() {
+        Some(pq) => match pq.query() {
+            Some(q) => format!("{normalized}?{q}"),
+            None => normalized.clone(),
+        },
+        None => normalized.clone(),
+    };
+    match target.parse::<axum::http::uri::PathAndQuery>() {
+        Ok(pq) => parts.path_and_query = Some(pq),
+        Err(_) => return next.run(req).await,
+    }
+    match axum::http::Uri::from_parts(parts) {
+        Ok(uri) => *req.uri_mut() = uri,
+        Err(_) => return next.run(req).await,
+    }
+    debug!("Relay path alias: {original} → {normalized}");
+    next.run(req).await
 }
 
 /// 生成校验链的 problem+json 错误体 → OpenAI 厂商格式改写中间件。
@@ -288,5 +399,108 @@ impl RelayService {
             }
             Err(()) => unauthorized(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 带不带 /v1、重复 /v1、末尾斜杠都归一到恰好一个 /v1 前缀。
+    #[test]
+    fn relay_path_aliases_normalize_to_single_v1() {
+        for (input, expected) in [
+            ("/chat/completions", "/v1/chat/completions"),
+            ("/v1/chat/completions", "/v1/chat/completions"),
+            ("/v1/v1/chat/completions", "/v1/chat/completions"),
+            ("/v1/v1/v1/messages", "/v1/messages"),
+            ("/models", "/v1/models"),
+            ("/models/", "/v1/models"),
+            ("/v1/models/", "/v1/models"),
+            ("/responses", "/v1/responses"),
+            ("/embeddings", "/v1/embeddings"),
+            ("/images/generations", "/v1/images/generations"),
+            ("/moderations", "/v1/moderations"),
+            ("/rerank", "/v1/rerank"),
+            ("/mcp", "/v1/mcp"),
+            ("/mcp/", "/v1/mcp"),
+            ("/mcp/fs", "/v1/mcp/fs"),
+            ("/v1/mcp/fs", "/v1/mcp/fs"),
+        ] {
+            assert_eq!(
+                normalize_relay_path(input).as_deref(),
+                Some(expected),
+                "input={input}"
+            );
+        }
+    }
+
+    /// 非代理端点一律不改写:管理面 API、前端页面路由、静态资源、未知路径。
+    #[test]
+    fn relay_path_aliases_leave_other_paths_alone() {
+        for path in [
+            "/",
+            "/api/providers",
+            "/api/models/prices",
+            "/v1/api/providers",
+            "/static/js/app.js",
+            "/providers",
+            "/wallet",
+            "/docs",
+            "/v1",
+            "/v1/",
+            "/v1beta/chat/completions",
+            "/v1/files",
+            "/files",
+            "/completions",
+            "/chat/completions/extra",
+        ] {
+            assert!(normalize_relay_path(path).is_none(), "path={path}");
+        }
+    }
+
+    /// 浏览器导航(管理端模型页就是 /models)不改写;SDK 的 GET /models 改写。
+    #[test]
+    fn browser_navigation_is_not_rewritten() {
+        let nav = Request::builder()
+            .method(Method::GET)
+            .uri("/models")
+            .header(header::ACCEPT, "text/html,application/xhtml+xml,*/*;q=0.8")
+            .header("sec-fetch-mode", "navigate")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert!(is_browser_navigation(&nav));
+        let nav_accept_only = Request::builder()
+            .method(Method::GET)
+            .uri("/models")
+            .header(header::ACCEPT, "text/html")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert!(is_browser_navigation(&nav_accept_only));
+
+        let sdk = Request::builder()
+            .method(Method::GET)
+            .uri("/models")
+            .header(header::ACCEPT, "application/json")
+            .header(header::AUTHORIZATION, "Bearer sk-x")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert!(!is_browser_navigation(&sdk));
+        let sdk_any = Request::builder()
+            .method(Method::GET)
+            .uri("/models")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert!(!is_browser_navigation(&sdk_any));
+
+        // POST 没有页面会用到:即便带导航特征也照常改写
+        let post = Request::builder()
+            .method(Method::POST)
+            .uri("/chat/completions")
+            .header("sec-fetch-mode", "navigate")
+            .header(header::ACCEPT, "text/html")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert!(!is_browser_navigation(&post));
     }
 }

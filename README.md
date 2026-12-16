@@ -15,7 +15,7 @@
 ## 特性
 
 - **多协议接入**:同时暴露 OpenAI(`/v1/chat/completions`)、OpenAI Responses(`/v1/responses`,可用于 codex)与 Anthropic(`/v1/messages`)兼容端点。请求在网关内部自动转换为渠道的原生协议,双向转换覆盖流式、工具调用与图片;embeddings / moderations / images / rerank 端点按模型选路字节级透传(仅 openai 协议渠道,无协议转换)
-- **多渠道聚合**:同一模型可挂多个渠道。第一次按延迟、优先级、权重、健康度加权选路,之后同一把 API Key 请求同一个模型会固定走这个渠道(上游提示缓存按渠道分开,中途换渠道等于缓存作废);这个渠道失败、不健康或解不开密钥时才切换,切换成功后改钉到新渠道。连续失败或凭证失效(401/403)自动禁用渠道;支持按 API Key 批量添加(每行一个 key 各建一个渠道,保留 key↔账号 1:1 对应,重复 key 按哈希自动拒绝)
+- **多渠道聚合**:同一模型可挂多个渠道。第一次按延迟、优先级、权重、健康度加权选路,之后同一把 API Key 请求同一个模型会固定走这个渠道(上游提示缓存按渠道分开,中途换渠道等于缓存作废);这个渠道失败、不健康或解不开密钥时才切换,切换成功后改钉到新渠道。连续失败或凭证失效(401/403)自动禁用渠道;上游限流或额度不足时渠道**临时冷却**(默认限流 5 分钟、额度不足 10 分钟,上游 `Retry-After` 优先,每渠道可覆盖),到期自动恢复,期间的请求直接走其它渠道;支持按 API Key 批量添加(每行一个 key 各建一个渠道,保留 key↔账号 1:1 对应,重复 key 按哈希自动拒绝)
 - **渠道级代理**:每个渠道可单独配置 Socks5 / HTTP 代理,并可一键创建渠道副本,方便管理同渠道的多个账号
 - **计费与兑换码**:按模型价格表实时计费(整数微元记账,无浮点漂移);余额不足即 402 拒绝请求;管理员可批量生成兑换码,用户在钱包页自助充值,并查看当前在售模型的只读价格
 - **Key 限额**:每把 API Key 可独立配置每分钟请求数、每日 Token 额度与并发请求上限
@@ -138,11 +138,13 @@ export AIKUN_JWT_SECRET=$(openssl rand -hex 32)
 | `--db-pool-size` | `AIKUN_DB_POOL_SIZE` | `16` | 连接池上限。要给同一实例上的其它客户端留出连接数 |
 | (仅环境变量) | `AIKUN_TEST_DATABASE_URL` | (空) | 测试与基准脚本用的连接串,指向一个**专门的测试库**(每个用例在其中新建临时 schema),不要指向正在使用的业务库 |
 | `--health-check-interval` | `AIKUN_HEALTH_CHECK_INTERVAL` | `30` | 健康检查间隔(秒) |
-| (仅环境变量) | `AIKUN_MODEL_TEST_INTERVAL_SECS` | `1800` | 后台模型实测间隔(秒):每轮探测所有启用渠道的每个模型;所有渠道都连不上(出网中断)时整轮跳过,不刷红叉也不动渠道健康度 |
+| (仅环境变量) | `AIKUN_MODEL_TEST_INTERVAL_SECS` | `1800` | 后台模型实测间隔(秒):每轮探测所有启用渠道的每个模型;所有渠道都连不上(出网中断)时整轮跳过,不刷红叉也不动渠道健康度;每轮顺带清掉已到期的渠道冷却 |
 | (仅环境变量) | `AIKUN_LOG_FILE` | (空) | 运行日志在 stdout 之外同时写入这个文件(不带 ANSI 颜色码,按大小轮转)。以 `~` 开头时展开成 home 目录,上级目录自动创建;不设则只写 stdout。前台 / tmux 里手起时建议设上,终端回滚区留不住几行日志 |
 | (仅环境变量) | `AIKUN_LOG_MAX_MB` / `AIKUN_LOG_KEEP` | `64` / `5` | 单个日志文件的上限(MiB)与轮转后保留的旧文件份数:`aikun.log.1` 最新、`.5` 最旧 |
 | `--max-retries` | `AIKUN_MAX_RETRIES` | `3` | 单请求最大渠道尝试次数 |
 | `--auto-disable-threshold` | `AIKUN_AUTO_DISABLE_THRESHOLD` | `5` | 连续失败自动禁用阈值 |
+| `--rate-limit-cooldown-secs` | `AIKUN_RATE_LIMIT_COOLDOWN_SECS` | `300` | 渠道被上游限流(429)后的默认冷却时长(秒):冷却期内不参与选路、不计连败、不禁用,到期自动恢复。上游给了 `Retry-After` 以它为准;渠道上可单独覆盖 |
+| `--quota-cooldown-secs` | `AIKUN_QUOTA_COOLDOWN_SECS` | `600` | 渠道额度不足(402、错误体写明余额/额度不足的 403/429)后的默认冷却时长(秒),规则同上 |
 | `--request-timeout-secs` | `AIKUN_REQUEST_TIMEOUT_SECS` | `120` | 单次上游请求超时(秒) |
 | `--log-retention-days` | `AIKUN_LOG_RETENTION_DAYS` | `30` | 请求日志保留天数 |
 | `--cors-allowed-origins` | `AIKUN_CORS_ALLOWED_ORIGINS` | (空,仅同源) | CORS 白名单,逗号分隔 |
@@ -193,13 +195,17 @@ curl http://localhost:3000/v1/responses \
   -d '{"model": "gpt-5", "input": "hi", "stream": true}'
 ```
 
+**路径里的 `/v1` 可带可不带**:每个代理端点都同时接受 `https://网关/v1/chat/completions`、`https://网关/chat/completions`,客户端把 base_url 填成带 `/v1` 的地址、SDK 又拼了一层 `/v1` 也没问题(`/v1/v1/chat/completions`)。只对代理端点生效,管理端页面与 `/api/**` 不受影响。
+
+**模型名一律小写对外**:`/v1/models`、价目表等对外只暴露小写模型名(各渠道写法不同也只列一个);库内保留各渠道自己的写法用于转发,请求仍大小写不敏感。
+
 渠道勾选 `Responses` 支持协议时按原生透传(复用该渠道的 OpenAI Base URL,保留 reasoning 等 responses 专有特性);未勾选时自动降级为协议转换——openai 渠道转成 `/chat/completions`,anthropic 渠道经组合转换承接。
 
 **协议转换边界**:跨协议转换时部分对方协议特有的字段会被静默丢弃——OpenAI→Anthropic 丢 `response_format`/`logit_bias`/`n`/`seed`/两个 penalty,`max_tokens` 缺省 4096(长输出需显式设置);Anthropic→OpenAI 丢 `top_k`/`metadata`。`reasoning_content` 与 Anthropic 的 `thinking` 块会互相转发(可选的 `reasoning_signature` 一并带上),内容块上的 `cache_control` 会保留;请求体里已经有的 `thinking` 对象原样带到对端,不会根据 `reasoning_effort` 生成 `budget_tokens`。这些是中转站和部分官方兼容接口使用的扩展,官方 `api.openai.com` 遇到不认识的字段可能返回 400。Responses→chat/completions 仍丢 `store`/`include`/`reasoning`/`previous_response_id` 与 `web_search` 等内置工具。客户端与渠道同协议时不转换。
 
 API Key 的 `expires_at` 建议传带时区的 RFC3339;无时区的输入(如 `2026-08-01 12:00`)按 **UTC** 解释。
 
-管理端功能:渠道管理(预设渠道点选名称、只填 Key，模型列表向官方实时拉取；也可自定义 Base URL；一键获取模型列表、创建副本、按 key 批量添加)、模型健康矩阵、请求测试(流式/非流式)、API Key 管理(每分钟限流 / 每日额度 / 并发上限)、日志统计、用户管理(仅管理员创建,支持批量)、计费(价格表、余额调账)、兑换码批量生成。
+管理端功能:渠道管理(预设渠道点选名称、只填 Key，模型列表向官方实时拉取；也可自定义 Base URL；一键获取模型列表后勾选要开放的模型、逐个增删模型,给同一上游的不同账号只开部分模型;创建副本、按 key 批量添加;渠道冷却状态与每渠道冷却时长)、模型健康矩阵、请求测试(流式/非流式)、API Key 管理(每分钟限流 / 每日额度 / 并发上限)、日志统计、用户管理(仅管理员创建,支持批量)、计费(价格表、余额调账)、兑换码批量生成。
 
 ## 架构与扩展
 

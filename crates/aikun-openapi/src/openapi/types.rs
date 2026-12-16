@@ -481,6 +481,9 @@ pub struct UpdateProviderRequest {
     pub balance_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub channel_kind: Option<String>,
+    ///true = 手动解除限流/额度冷却(到期本来也会自动恢复)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clear_cooldown: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_protocol: Option<UpdateProviderRequestDefaultProtocol>,
     ///true 顺带清自动禁用状态(disabled_reason、consecutive_failures)
@@ -509,6 +512,14 @@ pub struct UpdateProviderRequest {
     ///空串 = 清除代理
     #[serde(skip_serializing_if = "Option::is_none")]
     pub proxy_url: Option<String>,
+    ///每渠道额度不足冷却时长(秒);0 = 全局默认
+    ///Constraint: minimum=0, maximum=86400
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quota_cooldown_secs: Option<i64>,
+    ///每渠道限流冷却时长(秒);0 = 全局默认
+    ///Constraint: minimum=0, maximum=86400
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rate_limit_cooldown_secs: Option<i64>,
     ///Constraint: minimum=1, maximum=600
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<i64>,
@@ -880,6 +891,21 @@ pub struct Provider {
     ///适配器 kind(见 GET /api/channel-kinds);空 = generic
     #[serde(skip_serializing_if = "Option::is_none")]
     pub channel_kind: Option<String>,
+    ///冷却类型:rate_limit / quota;空串 = 无冷却
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cooldown_kind: Option<String>,
+    ///最近一次进入冷却的原因(管理端展示)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cooldown_reason: Option<String>,
+    /**限流/额度不足冷却截止时间(null = 未冷却)。到期后选路自动恢复,
+    不改变 is_active。与 disabled_reason 是两套状态:手动禁用才看 is_active。
+    */
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        default,
+        deserialize_with = "tri_state_serde::deserialize"
+    )]
+    pub cooldown_until: Option<Option<chrono::DateTime<chrono::Utc>>>,
     pub created_at: chrono::DateTime<chrono::Utc>,
     ///上行流量协议;必须已在 protocols 内
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -922,6 +948,12 @@ pub struct Provider {
     ///出参脱敏(只回显 host:port);入参空串(PATCH)= 清除代理
     #[serde(skip_serializing_if = "Option::is_none")]
     pub proxy_url: Option<String>,
+    ///每渠道额度不足冷却时长(秒);0 = 使用全局默认,上游 Retry-After 优先
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quota_cooldown_secs: Option<i64>,
+    ///每渠道限流冷却时长(秒);0 = 使用全局默认,上游 Retry-After 优先
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rate_limit_cooldown_secs: Option<i64>,
     ///1..=600(0 = 无超时会卡死探针,拒绝)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<i64>,
@@ -1690,6 +1722,14 @@ pub struct CreateProvidersBatchRequest {
     pub provider_type: Option<CreateProvidersBatchRequestProviderType>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub proxy_url: Option<String>,
+    ///每渠道额度不足冷却时长(秒);0 = 全局默认
+    ///Constraint: minimum=0, maximum=86400
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quota_cooldown_secs: Option<i64>,
+    ///每渠道限流冷却时长(秒);0 = 全局默认
+    ///Constraint: minimum=0, maximum=86400
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rate_limit_cooldown_secs: Option<i64>,
     ///Constraint: minimum=1, maximum=600
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<i64>,
@@ -1717,6 +1757,8 @@ impl CreateProvidersBatchRequest {
             protocols: None,
             provider_type: None,
             proxy_url: None,
+            quota_cooldown_secs: None,
+            rate_limit_cooldown_secs: None,
             timeout_secs: None,
             website_url: None,
             weight: None,
@@ -1817,6 +1859,20 @@ impl CreateProvidersBatchRequestBuilder {
     #[must_use]
     pub fn proxy_url(mut self, proxy_url: String) -> Self {
         self.value.proxy_url = Some(proxy_url);
+        self
+    }
+    #[doc = concat!("Set the optional `", "quota_cooldown_secs", "` request field.")]
+    #[must_use]
+    pub fn quota_cooldown_secs(mut self, quota_cooldown_secs: i64) -> Self {
+        self.value.quota_cooldown_secs = Some(quota_cooldown_secs);
+        self
+    }
+    #[doc = concat!(
+        "Set the optional `", "rate_limit_cooldown_secs", "` request field."
+    )]
+    #[must_use]
+    pub fn rate_limit_cooldown_secs(mut self, rate_limit_cooldown_secs: i64) -> Self {
+        self.value.rate_limit_cooldown_secs = Some(rate_limit_cooldown_secs);
         self
     }
     #[doc = concat!("Set the optional `", "timeout_secs", "` request field.")]
@@ -1972,6 +2028,14 @@ pub struct CreateProviderRequest {
     pub provider_type: Option<CreateProviderRequestProviderType>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub proxy_url: Option<String>,
+    ///每渠道额度不足冷却时长(秒);0 = 全局默认
+    ///Constraint: minimum=0, maximum=86400
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quota_cooldown_secs: Option<i64>,
+    ///每渠道限流冷却时长(秒);0 = 全局默认
+    ///Constraint: minimum=0, maximum=86400
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rate_limit_cooldown_secs: Option<i64>,
     ///Constraint: minimum=1, maximum=600
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<i64>,
@@ -1999,6 +2063,8 @@ impl CreateProviderRequest {
             protocols: None,
             provider_type: None,
             proxy_url: None,
+            quota_cooldown_secs: None,
+            rate_limit_cooldown_secs: None,
             timeout_secs: None,
             website_url: None,
             weight: None,
@@ -2099,6 +2165,20 @@ impl CreateProviderRequestBuilder {
     #[must_use]
     pub fn proxy_url(mut self, proxy_url: String) -> Self {
         self.value.proxy_url = Some(proxy_url);
+        self
+    }
+    #[doc = concat!("Set the optional `", "quota_cooldown_secs", "` request field.")]
+    #[must_use]
+    pub fn quota_cooldown_secs(mut self, quota_cooldown_secs: i64) -> Self {
+        self.value.quota_cooldown_secs = Some(quota_cooldown_secs);
+        self
+    }
+    #[doc = concat!(
+        "Set the optional `", "rate_limit_cooldown_secs", "` request field."
+    )]
+    #[must_use]
+    pub fn rate_limit_cooldown_secs(mut self, rate_limit_cooldown_secs: i64) -> Self {
+        self.value.rate_limit_cooldown_secs = Some(rate_limit_cooldown_secs);
         self
     }
     #[doc = concat!("Set the optional `", "timeout_secs", "` request field.")]
@@ -2511,6 +2591,12 @@ pub struct ProviderExportItem {
     pub provider_type: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub proxy_url: Option<String>,
+    ///每渠道额度不足冷却时长(秒);0 / 缺省 = 全局默认
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quota_cooldown_secs: Option<i64>,
+    ///每渠道限流冷却时长(秒);0 / 缺省 = 全局默认
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rate_limit_cooldown_secs: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]

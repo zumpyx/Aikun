@@ -168,7 +168,9 @@ impl TopologySnapshot {
     }
 
     /// 启用且非 unhealthy 渠道可服务的全部模型名(去重排序;含
-    /// model_mapping 的请求侧 key)。与旧 `list_available_models` 同口径。
+    /// model_mapping 的请求侧 key)。**对外统一小写**并忽略大小写去重:
+    /// 各渠道写法不一致时,对外只暴露一个稳定的小写模型名。库内仍保留
+    /// 渠道原始写法用于向上游转发。
     pub fn available_models(&self) -> Vec<String> {
         let mut models: Vec<String> = Vec::new();
         for e in self.entries().iter() {
@@ -176,8 +178,9 @@ impl TopologySnapshot {
                 continue;
             }
             for m in e.models.iter().chain(e.mapping_keys.iter()) {
-                if !models.contains(m) {
-                    models.push(m.clone());
+                let lower = m.to_lowercase();
+                if !models.contains(&lower) {
+                    models.push(lower);
                 }
             }
         }
@@ -237,6 +240,22 @@ impl TopologySnapshot {
     /// 后台健康检查回写健康态(不进 EMA;与 health.rs 的 UPDATE 同列)。
     pub(crate) fn set_health(&self, provider_id: &str, status: &str) {
         self.with_provider_mut(provider_id, |p| p.health_status = status.to_string());
+    }
+
+    /// 冷却状态镜像(与 selector 的落库同字段):限流/额度不足后下一请求
+    /// 立即跳过。None 表示清除冷却。
+    pub(crate) fn set_cooldown(
+        &self,
+        provider_id: &str,
+        until: Option<String>,
+        kind: &str,
+        reason: &str,
+    ) {
+        self.with_provider_mut(provider_id, |p| {
+            p.cooldown_until = until;
+            p.cooldown_kind = kind.to_string();
+            p.cooldown_reason = reason.to_string();
+        });
     }
 
     /// 在写锁内定位并修改单条渠道(条目 Vec 独占持有,闭包内可变借用)。
@@ -360,6 +379,11 @@ mod tests {
         let p = |models: &str, mapping: &str| {
             ChannelEntry::new(Provider {
                 credit_balance: None,
+                cooldown_until: None,
+                cooldown_kind: String::new(),
+                cooldown_reason: String::new(),
+                rate_limit_cooldown_secs: 0,
+                quota_cooldown_secs: 0,
                 id: "p".into(),
                 name: "p".into(),
                 provider_type: "openai".into(),
@@ -415,6 +439,11 @@ mod tests {
         let p = |models: &str, mapping: &str| {
             ChannelEntry::new(Provider {
                 credit_balance: None,
+                cooldown_until: None,
+                cooldown_kind: String::new(),
+                cooldown_reason: String::new(),
+                rate_limit_cooldown_secs: 0,
+                quota_cooldown_secs: 0,
                 id: "p".into(),
                 name: "p".into(),
                 provider_type: "openai".into(),
@@ -461,6 +490,11 @@ mod tests {
     fn canonical_model_resolves_case_variants() {
         let provider = |id: &str, models: &str, mapping: &str| Provider {
             credit_balance: None,
+            cooldown_until: None,
+            cooldown_kind: String::new(),
+            cooldown_reason: String::new(),
+            rate_limit_cooldown_secs: 0,
+            quota_cooldown_secs: 0,
             id: id.into(),
             name: id.into(),
             provider_type: "openai".into(),
@@ -535,6 +569,11 @@ mod tests {
     fn mirror_ema_matches_sql_formula() {
         let snap = TopologySnapshot::from_providers(vec![Provider {
             credit_balance: None,
+            cooldown_until: None,
+            cooldown_kind: String::new(),
+            cooldown_reason: String::new(),
+            rate_limit_cooldown_secs: 0,
+            quota_cooldown_secs: 0,
             id: "p".into(),
             name: "p".into(),
             provider_type: "openai".into(),
@@ -599,6 +638,11 @@ mod tests {
         let mk = |id: &str, models: &str, health: &str, timeout: i32| {
             ChannelEntry::new(Provider {
                 credit_balance: None,
+                cooldown_until: None,
+                cooldown_kind: String::new(),
+                cooldown_reason: String::new(),
+                rate_limit_cooldown_secs: 0,
+                quota_cooldown_secs: 0,
                 id: id.into(),
                 name: id.into(),
                 provider_type: "openai".into(),
@@ -642,5 +686,78 @@ mod tests {
         assert_eq!(snap.max_timeout_secs(), 300);
         // unhealthy 渠道不计入;映射 key 并入
         assert_eq!(snap.available_models(), vec!["emb-", "gpt-4"]);
+    }
+
+    /// 对外模型列表统一小写并按小写去重;渠道写法原样保留在条目里
+    /// (发往上游的写法仍按渠道清单);冷却状态镜像后选路可见。
+    #[test]
+    fn available_models_are_lowercase_and_deduplicated() {
+        let p = |id: &str, models: &str| Provider {
+            credit_balance: None,
+            cooldown_until: None,
+            cooldown_kind: String::new(),
+            cooldown_reason: String::new(),
+            rate_limit_cooldown_secs: 0,
+            quota_cooldown_secs: 0,
+            id: id.into(),
+            name: id.into(),
+            provider_type: "openai".into(),
+            openai_base_url: "http://x".into(),
+            anthropic_base_url: String::new(),
+            api_key: "k".into(),
+            key_decrypt_failed: false,
+            models: models.into(),
+            priority: 0,
+            weight: 1.0,
+            is_active: true,
+            health_status: "healthy".into(),
+            latency_ms: 0.0,
+            error_rate: 0.0,
+            last_health_check: None,
+            max_retries: 3,
+            timeout_secs: 60,
+            created_at: String::new(),
+            updated_at: String::new(),
+            proxy_url: String::new(),
+            model_mapping: String::new(),
+            consecutive_failures: 0,
+            disabled_reason: String::new(),
+            protocols: "[\"openai\"]".into(),
+            default_protocol: "openai".into(),
+            note: String::new(),
+            website_url: String::new(),
+            channel_kind: String::new(),
+            balance_url: String::new(),
+        };
+        let snap = TopologySnapshot::from_providers(vec![
+            p("a", r#"["MiniMax-M3","gpt-4o"]"#),
+            p("b", r#"["minimax-m3","Claude-3"]"#),
+        ]);
+        assert_eq!(
+            snap.available_models(),
+            vec!["claude-3", "gpt-4o", "minimax-m3"]
+        );
+        // 条目里的清单仍是渠道自己的写法
+        let entries = snap.entries();
+        assert_eq!(entries[0].models, vec!["MiniMax-M3", "gpt-4o"]);
+        assert_eq!(entries[1].models, vec!["minimax-m3", "Claude-3"]);
+        drop(entries);
+
+        // 冷却镜像:set 后条目带截止时间与原因;清除后恢复
+        let until = (chrono::Utc::now() + chrono::Duration::seconds(60)).to_rfc3339();
+        snap.set_cooldown("a", Some(until.clone()), "rate_limit", "上游 429");
+        let entries = snap.entries();
+        assert_eq!(
+            entries[0].provider.cooldown_until.as_deref(),
+            Some(until.as_str())
+        );
+        assert_eq!(entries[0].provider.cooldown_kind, "rate_limit");
+        assert_eq!(entries[0].provider.cooldown_reason, "上游 429");
+        assert!(crate::channel::cooldown::is_active(&entries[0].provider));
+        drop(entries);
+        snap.set_cooldown("a", None, "", "");
+        let entries = snap.entries();
+        assert!(entries[0].provider.cooldown_until.is_none());
+        assert!(!crate::channel::cooldown::is_active(&entries[0].provider));
     }
 }

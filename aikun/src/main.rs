@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use axum::{
-    Json, Router, middleware,
+    Json, Router, ServiceExt, middleware,
     response::IntoResponse,
     routing::{get, post},
 };
@@ -421,9 +421,17 @@ async fn async_main() {
         .expect("Failed to bind address");
 
     info!("Server listening on {}", config.host);
+    // 路径别名(/x、/v1/v1/x → /v1/x)必须在路由匹配**之前**改写 URI。axum 的
+    // `Router::layer` 是逐路由包装,匹配之后才运行,做不到;按 axum 文档的做法
+    // 用 ServiceBuilder 把中间件套在整个 Router 外面,再包成 make service
+    // (保留 ConnectInfo)。访问日志在 Router 内侧的 TraceLayer,别名请求记录
+    // 的是改写后的规范路径(原始路径见 debug 日志 "Relay path alias")。
+    let svc = tower::ServiceBuilder::new()
+        .layer(middleware::from_fn(relay::relay_path_aliases))
+        .service(app);
     axum::serve(
         listener,
-        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        svc.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
     .with_graceful_shutdown(shutdown_signal(shutdown_token))
     .await
@@ -1639,6 +1647,8 @@ impl providers_port::ProviderStore for PgProviderStore {
                 website_url: c.website_url,
                 channel_kind: c.channel_kind,
                 balance_url: c.balance_url,
+                rate_limit_cooldown_secs: c.rate_limit_cooldown_secs,
+                quota_cooldown_secs: c.quota_cooldown_secs,
             }))
     }
 
@@ -1672,6 +1682,8 @@ impl providers_port::ProviderStore for PgProviderStore {
                     website_url: config.website_url.clone(),
                     channel_kind: config.channel_kind.clone(),
                     balance_url: config.balance_url.clone(),
+                    rate_limit_cooldown_secs: config.rate_limit_cooldown_secs,
+                    quota_cooldown_secs: config.quota_cooldown_secs,
                 },
             )
             .await
@@ -1713,6 +1725,9 @@ impl providers_port::ProviderStore for PgProviderStore {
             model_mapping_json: patch.model_mapping_json.clone(),
             protocols_json: patch.protocols_json.clone(),
             default_protocol: patch.default_protocol.clone(),
+            rate_limit_cooldown_secs: patch.rate_limit_cooldown_secs,
+            quota_cooldown_secs: patch.quota_cooldown_secs,
+            clear_cooldown: patch.clear_cooldown,
         };
         match self.store.channels.apply_provider_patch(id, stored).await {
             Ok(Some(_)) => Ok(1),
@@ -2557,6 +2572,9 @@ async fn minimax_account_info(
                 note: None,
                 website_url: None,
                 balance_url: None,
+                rate_limit_cooldown_secs: None,
+                quota_cooldown_secs: None,
+                clear_cooldown: false,
             };
             let _ = state.store.channels.update_provider(&id, patch).await;
         }

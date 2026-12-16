@@ -167,9 +167,10 @@ export default function Models() {
   }
 
   const provMap: Record<string, ProviderRow[]> = {}
-  for (const p of providers.data) for (const m of p.models ?? []) (provMap[m] ??= []).push(p)
+  // /v1/models 对外统一小写;渠道清单保留各自写法,按小写归并后才能对上
+  for (const p of providers.data) for (const m of p.models ?? []) (provMap[m.toLowerCase()] ??= []).push(p)
   const healthMap: Record<string, HealthRow> = {}
-  for (const h of health.data ?? []) healthMap[`${h.provider_id}|${h.model}`] = h
+  for (const h of health.data ?? []) healthMap[`${h.provider_id}|${h.model.toLowerCase()}`] = h
   const priceMap = new Map<string, PriceRow>()
   for (const p of prices.data ?? []) priceMap.set(p.model.toLowerCase(), p)
 
@@ -193,7 +194,7 @@ export default function Models() {
           <THead><TR><TH className="w-[28%]">模型 ID</TH><TH>输入价</TH><TH>输出价</TH><TH>渠道健康（每个方块代表一个支持渠道）</TH></TR></THead>
           <TBody>
             {data.map((m) => {
-              const provs = provMap[m.id] ?? []
+              const provs = provMap[m.id.toLowerCase()] ?? []
               const price = priceMap.get(m.id.toLowerCase())
               return (
                 <TR key={m.id}>
@@ -209,7 +210,7 @@ export default function Models() {
                         style={{ gridTemplateColumns: `repeat(${Math.min(12, Math.max(4, Math.ceil(Math.sqrt(provs.length))))}, 10px)` }}
                       >
                         {provs.map((p) => {
-                          const h = healthMap[`${p.id}|${m.id}`]
+                          const h = healthMap[`${p.id}|${m.id.toLowerCase()}`]
                           const kind = cellKind(p, h)
                           const pct = healthPct(p, h)
                           const tip = `${p.name}\n健康度 ${pct}%\n${kind === 'ok' ? '正常' : kind === 'limited' ? '限速' : kind === 'bad' ? '故障' : '未测/禁用'}${h?.latency_ms ? ` · ${Math.round(h.latency_ms)}ms` : ''}${h?.error ? `\n${h.error}` : ''}`

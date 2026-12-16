@@ -610,6 +610,11 @@ fn channel_name_suffix_variants() {
 fn bare() -> Provider {
     Provider {
         credit_balance: None,
+        cooldown_until: None,
+        cooldown_kind: String::new(),
+        cooldown_reason: String::new(),
+        rate_limit_cooldown_secs: 0,
+        quota_cooldown_secs: 0,
         id: "p".into(),
         name: "p".into(),
         provider_type: "anthropic".into(),

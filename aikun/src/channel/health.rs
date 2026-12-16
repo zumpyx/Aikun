@@ -232,6 +232,18 @@ async fn run_health_check_round(
     // Enforce the log retention policy on every round.
     purge_old_request_logs(store, config.log_retention_days).await;
 
+    // 到期的限流/额度冷却自动恢复:清掉运行态标记(选路本身也按时间
+    // 判定,这里只是让管理端展示与库内状态及时收口)。
+    match store
+        .channels
+        .clear_expired_provider_cooldowns(&chrono::Utc::now().to_rfc3339())
+        .await
+    {
+        Ok(n) if n > 0 => info!("Cleared {n} expired channel cooldown(s)"),
+        Ok(_) => {}
+        Err(e) => tracing::warn!("Failed to clear expired channel cooldowns: {e}"),
+    }
+
     // 启用渠道快照(api_key 为密文,出库解密一次;协议选择口径与旧
     // SQL 的 COALESCE(NULLIF(default_protocol,''), provider_type) 一致)。
     // 保留完整渠道行:OAuth 托管渠道换 access token 要用渠道行本身。

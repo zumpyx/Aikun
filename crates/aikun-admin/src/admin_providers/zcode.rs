@@ -273,6 +273,8 @@ impl AdminProvidersService {
                     ),
                     channel_kind: Some("zcode".into()),
                     balance_url: None,
+                    rate_limit_cooldown_secs: None,
+                    quota_cooldown_secs: None,
                 };
                 match validate_candidate(&cand) {
                     Ok(config) => match insert_checked(self.store.as_ref(), &cand, config).await {

@@ -159,7 +159,18 @@ pub(crate) async fn attempt_loop(state: AppState, ctx: RequestCtx) -> axum::resp
     match st.last_error {
         Some(err) => err.into_response(ctx.client_protocol),
         None => {
-            let err = GatewayError::NoProvider(ctx.model.clone());
+            // 一个渠道都没试就选不出来:全部候选都在限流/额度冷却中时回
+            // 429 + Retry-After(渠道没坏,等冷却到期就恢复),而不是 503。
+            let err =
+                match crate::channel::selector::cooldown_wait(&state.store, &ctx.model, &st.tried)
+                    .await
+                {
+                    Some(secs) => GatewayError::CooldownRetry {
+                        model: ctx.model.clone(),
+                        retry_after_secs: secs,
+                    },
+                    None => GatewayError::NoProvider(ctx.model.clone()),
+                };
             crate::billing::ledger::spawn_request_log(
                 &state,
                 crate::billing::ledger::RequestLogParams::failure(
@@ -170,7 +181,7 @@ pub(crate) async fn attempt_loop(state: AppState, ctx: RequestCtx) -> axum::resp
                     &ctx.model,
                     &ctx.request_type(),
                     0,
-                    503,
+                    err.log_status(),
                     err.log_message(),
                 ),
             );
@@ -194,6 +205,11 @@ mod tests {
     fn provider_with_protocols(protocols: &str, provider_type: &str) -> crate::models::Provider {
         crate::models::Provider {
             credit_balance: None,
+            cooldown_until: None,
+            cooldown_kind: String::new(),
+            cooldown_reason: String::new(),
+            rate_limit_cooldown_secs: 0,
+            quota_cooldown_secs: 0,
             id: "p".into(),
             name: "p".into(),
             provider_type: provider_type.into(),

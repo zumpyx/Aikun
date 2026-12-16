@@ -37,6 +37,8 @@ pub fn free_port() -> u16 {
 
 pub enum Scripted {
     Json(u16, Value),
+    /// 带自定义响应头的 JSON(如 429 + Retry-After):冷却类断言用。
+    JsonWithHeaders(u16, Vec<(String, String)>, Value),
     /// body 原样返回,content-type: text/event-stream。
     Sse(String),
     /// 延迟 delay 后按 Json 返回:模拟慢上游,用于并发/超时类断言。
@@ -103,6 +105,21 @@ impl MockUpstream {
             .lock()
             .unwrap()
             .push_back(Scripted::Json(status, body));
+    }
+
+    pub fn push_json_with_headers(&self, status: u16, headers: &[(&str, &str)], body: Value) {
+        self.state
+            .script
+            .lock()
+            .unwrap()
+            .push_back(Scripted::JsonWithHeaders(
+                status,
+                headers
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+                body,
+            ));
     }
 
     pub fn push_sse(&self, body: &str) {
@@ -196,6 +213,22 @@ async fn mock_handler(
             axum::Json(v),
         )
             .into_response(),
+        Some(Scripted::JsonWithHeaders(status, extra, v)) => {
+            let mut r = (
+                axum::http::StatusCode::from_u16(status).unwrap(),
+                axum::Json(v),
+            )
+                .into_response();
+            for (k, v) in extra {
+                if let (Ok(name), Ok(value)) = (
+                    axum::http::HeaderName::from_bytes(k.as_bytes()),
+                    axum::http::HeaderValue::from_str(&v),
+                ) {
+                    r.headers_mut().insert(name, value);
+                }
+            }
+            r
+        }
         Some(Scripted::Sse(body)) => (
             [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
             body,

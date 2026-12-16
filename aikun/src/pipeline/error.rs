@@ -46,6 +46,15 @@ pub(crate) enum GatewayError {
     /// 没有任何渠道能服务该模型(503)。
     #[error("No available provider for model '{0}'. Check provider configuration.")]
     NoProvider(String),
+    /// 该模型的全部渠道都在限流/额度不足的冷却中(429 + Retry-After):
+    /// 渠道没坏,等冷却到期就恢复,与 503「没有可用渠道」区分开。
+    #[error(
+        "All providers for model '{model}' are cooling down (rate limited or out of quota); retry after {retry_after_secs}s"
+    )]
+    CooldownRetry {
+        model: String,
+        retry_after_secs: u64,
+    },
     /// 上游返回 HTTP 错误。`body`/`status` 为上游原文(状态码供分类),
     /// `client_body` 为脱敏后的客户端错误体。
     #[error("upstream returned {status}")]
@@ -201,7 +210,8 @@ impl GatewayError {
             | GatewayError::InsufficientBalance
             | GatewayError::KeyLimit(_)
             | GatewayError::OverallTimeout(_)
-            | GatewayError::NoProvider(_) => FailureKind::Fatal,
+            | GatewayError::NoProvider(_)
+            | GatewayError::CooldownRetry { .. } => FailureKind::Fatal,
         }
     }
 
@@ -214,6 +224,7 @@ impl GatewayError {
             GatewayError::KeyLimit(_) => StatusCode::TOO_MANY_REQUESTS,
             GatewayError::OverallTimeout(_) => StatusCode::GATEWAY_TIMEOUT,
             GatewayError::NoProvider(_) => StatusCode::SERVICE_UNAVAILABLE,
+            GatewayError::CooldownRetry { .. } => StatusCode::TOO_MANY_REQUESTS,
             GatewayError::Upstream { status, .. } => {
                 // 上游 401/403 是渠道凭证失败,不是客户端请求的错:
                 // 穷尽后对客户端一律掩码为 502(见 into_response 注释)。
@@ -241,6 +252,12 @@ impl GatewayError {
             GatewayError::KeyLimit(_) => Some(self.to_string()),
             GatewayError::OverallTimeout(_) => Some(self.to_string()),
             GatewayError::NoProvider(m) => Some(format!("no available provider for model '{m}'")),
+            GatewayError::CooldownRetry {
+                model,
+                retry_after_secs,
+            } => Some(format!(
+                "all providers for model '{model}' are cooling down (rate limited or out of quota), retry after {retry_after_secs}s"
+            )),
             GatewayError::Upstream { log_message, .. } => Some(log_message.clone()),
             GatewayError::Transport { log_message, .. } => Some(log_message.clone()),
             GatewayError::BadBody { detail, .. } => Some(detail.clone()),
@@ -265,16 +282,25 @@ impl GatewayError {
             | GatewayError::InsufficientBalance
             | GatewayError::KeyLimit(_)
             | GatewayError::OverallTimeout(_)
-            | GatewayError::NoProvider(_) => {
+            | GatewayError::NoProvider(_)
+            | GatewayError::CooldownRetry { .. } => {
                 let err_type = match &self {
                     GatewayError::MissingModel => "invalid_request_error",
                     GatewayError::ModelNotAllowed(_) => "model_not_allowed",
                     GatewayError::InsufficientBalance => "insufficient_quota",
-                    GatewayError::KeyLimit(_) => "rate_limit_error",
+                    GatewayError::KeyLimit(_) | GatewayError::CooldownRetry { .. } => {
+                        "rate_limit_error"
+                    }
                     GatewayError::OverallTimeout(_) => "timeout_error",
                     _ => "provider_unavailable",
                 };
                 let message = match &self {
+                    GatewayError::CooldownRetry {
+                        model,
+                        retry_after_secs,
+                    } => format!(
+                        "All providers for model '{model}' are cooling down (rate limited or out of quota). Retry after {retry_after_secs}s."
+                    ),
                     GatewayError::NoProvider(m) => {
                         format!(
                             "No available provider for model '{m}'. Check provider configuration."
@@ -286,11 +312,21 @@ impl GatewayError {
                     }
                     other => other.to_string(),
                 };
-                (
+                let mut resp = (
                     self.status_code(),
                     Json(protocol_error(client_protocol, err_type, &message)),
                 )
-                    .into_response()
+                    .into_response();
+                // 标准 Retry-After(秒):SDK / 客户端据此等待,不必靠猜。
+                if let GatewayError::CooldownRetry {
+                    retry_after_secs, ..
+                } = &self
+                    && let Ok(v) = retry_after_secs.to_string().parse()
+                {
+                    resp.headers_mut()
+                        .insert(axum::http::header::RETRY_AFTER, v);
+                }
+                resp
             }
             GatewayError::Upstream {
                 status,

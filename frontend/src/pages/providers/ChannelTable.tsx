@@ -6,13 +6,32 @@ import { Badge } from '@/components/ui/badge'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Table, TBody, TD, TH, THead, TR } from '@/components/ui/table'
 import { healthLabel } from '@/lib/utils'
-import type { ProviderDetail } from './types'
+import { cooldownLabel, coolingDown, type ProviderDetail } from './types'
 import { typeLabel } from './registry'
+
+/** 冷却截止的本地时刻(跨天带日期),列表里不做逐秒倒计时。 */
+function cooldownEnd(until: string): string {
+  const d = new Date(until)
+  if (Number.isNaN(d.getTime())) return ''
+  const sameDay = d.toDateString() === new Date().toDateString()
+  return d.toLocaleString('zh-CN', { hour12: false, ...(sameDay ? {} : { month: 'numeric', day: 'numeric' }), hour: '2-digit', minute: '2-digit' })
+}
 
 export function StatusBadge({ p }: { p: ProviderDetail }) {
   if (!p.is_active) return <Badge tone="destructive" title={p.disabled_reason || '已手动禁用'}>已禁用</Badge>
   const tone = p.health_status === 'healthy' ? 'success' : p.health_status === 'degraded' ? 'warn' : p.health_status === 'down' ? 'destructive' : 'muted'
-  return <Badge tone={tone} title={p.disabled_reason ?? ''}>{healthLabel(p.health_status)}</Badge>
+  // 限流/额度不足的临时冷却与禁用是两套状态:渠道仍启用,只是到期前不参与选路
+  const cooling = coolingDown(p)
+  return (
+    <span className="inline-flex flex-wrap gap-1">
+      <Badge tone={tone} title={p.disabled_reason ?? ''}>{healthLabel(p.health_status)}</Badge>
+      {cooling && (
+        <Badge tone="warn" title={`${p.cooldown_reason ?? ''}${p.cooldown_reason ? '\n' : ''}到期自动恢复`}>
+          {cooldownLabel(p.cooldown_kind)}冷却至 {cooldownEnd(p.cooldown_until!)}
+        </Badge>
+      )}
+    </span>
+  )
 }
 
 /** 模型单元格:前两个 + 「+N」。 */

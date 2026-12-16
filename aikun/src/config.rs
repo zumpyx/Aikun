@@ -25,6 +25,12 @@ pub struct AppConfig {
     pub breaker_failure_threshold: u32,
     /// 渠道熔断冷却时长(秒,9.5);到期恢复可选(半开)。
     pub breaker_cooldown_secs: u64,
+    /// 渠道被上游限流(429 rate limit)后的默认冷却时长(秒)。
+    /// 渠道可用 rate_limit_cooldown_secs 覆盖;上游 Retry-After 优先。
+    pub rate_limit_cooldown_secs: u64,
+    /// 渠道额度不足(429/402/403 quota)后的默认冷却时长(秒)。
+    /// 渠道可用 quota_cooldown_secs 覆盖;上游 Retry-After 优先。
+    pub quota_cooldown_secs: u64,
     /// ZCode 每日自动领取免费额度(签到任务;渠道串行,2s 间隔)。
     pub zcode_auto_claim: bool,
     /// 自动领取时刻(北京时间整点,0..=23;实际在该点后 10 分钟跑,
@@ -127,6 +133,8 @@ impl Default for AppConfig {
             auto_disable_threshold: 5,
             breaker_failure_threshold: 3,
             breaker_cooldown_secs: 30,
+            rate_limit_cooldown_secs: 300,
+            quota_cooldown_secs: 600,
             zcode_auto_claim: true,
             zcode_claim_hour: 7,
             minimax_auto_checkin: true,
@@ -214,6 +222,16 @@ const SETTINGS: &[(&str, &str, &str)] = &[
         "breaker-cooldown-secs",
         "AIKUN_BREAKER_COOLDOWN_SECS",
         "渠道熔断冷却时长(秒,≥1,默认 30);到期恢复可选(半开)",
+    ),
+    (
+        "rate-limit-cooldown-secs",
+        "AIKUN_RATE_LIMIT_COOLDOWN_SECS",
+        "渠道被上游限流后的默认冷却时长(秒,默认 300=5 分钟;渠道可覆盖,Retry-After 优先)",
+    ),
+    (
+        "quota-cooldown-secs",
+        "AIKUN_QUOTA_COOLDOWN_SECS",
+        "渠道额度不足后的默认冷却时长(秒,默认 600=10 分钟;渠道可覆盖,Retry-After 优先)",
     ),
     (
         "zcode-auto-claim",
@@ -456,6 +474,19 @@ impl AppConfig {
                 1,
                 config.breaker_cooldown_secs,
             );
+        }
+        if let Some(val) = get("rate-limit-cooldown-secs", "AIKUN_RATE_LIMIT_COOLDOWN_SECS") {
+            config.rate_limit_cooldown_secs = parse_min(
+                &val,
+                "rate-limit-cooldown-secs",
+                1,
+                config.rate_limit_cooldown_secs,
+            )
+            .min(86_400);
+        }
+        if let Some(val) = get("quota-cooldown-secs", "AIKUN_QUOTA_COOLDOWN_SECS") {
+            config.quota_cooldown_secs =
+                parse_min(&val, "quota-cooldown-secs", 1, config.quota_cooldown_secs).min(86_400);
         }
         if let Some(val) = get("zcode-auto-claim", "AIKUN_ZCODE_AUTO_CLAIM") {
             config.zcode_auto_claim = matches!(

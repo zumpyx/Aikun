@@ -5,8 +5,8 @@ use rand::Rng;
 
 use aikun_store::postgres::channels_store::{AttemptRecorded, AttemptResult, ChannelStore};
 
-use crate::channel::breaker;
 use crate::channel::registry::{self, ChannelEntry};
+use crate::channel::{breaker, cooldown};
 use crate::crypto::KeyCipher;
 use crate::models::Provider;
 use crate::store::AppStore;
@@ -85,6 +85,7 @@ fn weighted_pick(candidates: &[&Provider]) -> Option<Provider> {
 fn pinned_usable(p: &Provider, exclude: &HashSet<String>, cipher: &KeyCipher) -> bool {
     p.health_status != "unhealthy"
         && !credit_exhausted(p)
+        && !cooldown::is_active(p)
         && !exclude.contains(&p.id)
         && !(p.api_key.starts_with(crate::crypto::ENC_PREFIX)
             && cipher.decrypt(&p.api_key).is_none())
@@ -161,6 +162,19 @@ pub async fn select_provider(
         return None;
     }
 
+    // 限流 / 额度不足冷却:冷却窗口内的渠道直接退出选路,到期自动恢复。
+    // 与熔断不同,这里不回退「全部冷却时忽略」——冷却就是上游明确让
+    // 我们暂时别打,硬打只会继续吃 429/额度错误。
+    let ready: Vec<&ChannelEntry> = candidates
+        .iter()
+        .copied()
+        .filter(|e| !cooldown::is_active(&e.provider))
+        .collect();
+    if ready.is_empty() {
+        return None;
+    }
+    candidates = ready;
+
     // 熔断过滤(9.5):冷却中的渠道优先跳过;全部被熔断时回退为忽略
     // 熔断(加权照常)——熔断是短周期"优先跳过",不是硬墙,不能因它
     // 把请求打成 503。回退选中并成功会立即清零(record_success)。
@@ -213,6 +227,47 @@ fn decrypt_provider(p: &Provider, cipher: &KeyCipher) -> Provider {
     }
     out.api_key = crate::crypto::decrypt_or_plain(cipher, &out.api_key);
     out
+}
+
+/// 该模型的全部候选渠道(排除本请求已试过的)是否都在限流/额度冷却中;
+/// 是则返回最近的恢复时间(秒,向上取整,至少 1)。候选为空返回 None
+/// (那是「没有渠道」,由调用方按 503 处理)。
+pub async fn cooldown_wait(
+    store: &AppStore,
+    model: &str,
+    exclude: &HashSet<String>,
+) -> Option<u64> {
+    let snap = registry::shared().current(store).await;
+    let now = chrono::Utc::now();
+    let mut soonest: Option<chrono::DateTime<chrono::Utc>> = None;
+    let mut candidates = 0usize;
+    for e in snap.entries().iter() {
+        if !e.supports_model(model) || exclude.contains(&e.provider.id) {
+            continue;
+        }
+        candidates += 1;
+        let until = e
+            .provider
+            .cooldown_until
+            .as_deref()
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .map(|t| t.with_timezone(&chrono::Utc))?;
+        if until <= now {
+            return None;
+        }
+        soonest = Some(match soonest {
+            Some(prev) if prev < until => prev,
+            _ => until,
+        });
+    }
+    // unhealthy / 积分见底的渠道本就不会被选中,这里只回答「冷却」:
+    // 全部候选都在冷却才算。
+    soonest
+        .map(|until| {
+            let secs = (until - now).num_milliseconds();
+            ((secs + 999) / 1000).max(1) as u64
+        })
+        .filter(|_| candidates > 0)
 }
 
 /// List all unique models available across all active providers.
@@ -510,6 +565,11 @@ mod tests {
     fn provider(models: &str, mapping: &str) -> Provider {
         Provider {
             credit_balance: None,
+            cooldown_until: None,
+            cooldown_kind: String::new(),
+            cooldown_reason: String::new(),
+            rate_limit_cooldown_secs: 0,
+            quota_cooldown_secs: 0,
             id: "p".into(),
             name: "p".into(),
             provider_type: "openai".into(),

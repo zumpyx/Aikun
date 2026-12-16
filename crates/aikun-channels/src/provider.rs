@@ -60,6 +60,22 @@ pub struct Provider {
     /// None = 没抓过账号信息,不参与积分闸门。
     #[serde(default)]
     pub credit_balance: Option<f64>,
+    /// 冷却截止时间(RFC3339)。限流/额度不足触发,到期后选路自动恢复;
+    /// None = 未在冷却。不改变 is_active。
+    #[serde(default)]
+    pub cooldown_until: Option<String>,
+    /// 冷却类型:rate_limit / quota;空串 = 无冷却。
+    #[serde(default)]
+    pub cooldown_kind: String,
+    /// 冷却原因(给管理端展示)。
+    #[serde(default)]
+    pub cooldown_reason: String,
+    /// 每渠道限流冷却时长(秒);0 = 使用全局默认。
+    #[serde(default)]
+    pub rate_limit_cooldown_secs: i32,
+    /// 每渠道额度不足冷却时长(秒);0 = 使用全局默认。
+    #[serde(default)]
+    pub quota_cooldown_secs: i32,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -232,6 +248,11 @@ pub(crate) mod tests {
             api_key: "k".into(),
             key_decrypt_failed: false,
             credit_balance: None,
+            cooldown_until: None,
+            cooldown_kind: String::new(),
+            cooldown_reason: String::new(),
+            rate_limit_cooldown_secs: 0,
+            quota_cooldown_secs: 0,
             models: "[]".into(),
             priority: 0,
             weight: 1.0,

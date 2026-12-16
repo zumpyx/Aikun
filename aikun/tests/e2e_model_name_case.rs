@@ -326,13 +326,14 @@ async fn cache_is_shared_across_case_variants() {
     );
 }
 
-/// /v1/models 只列渠道清单里的写法;key 的模型白名单过滤同样忽略大小写。
+/// /v1/models 对外一律小写(库内保留渠道写法);key 的模型白名单过滤同样忽略大小写。
 #[tokio::test]
-async fn model_list_shows_channel_spelling_and_whitelist_ignores_case() {
+async fn model_list_is_lowercase_and_whitelist_ignores_case() {
     let (mock, app, user, _pid) = setup(&[MODEL], None, &[]).await;
+    let lower = MODEL.to_lowercase();
 
     let all = listed_models(&app, &user.api_key).await;
-    assert_eq!(all, vec![MODEL.to_string()], "只列清单写法");
+    assert_eq!(all, vec![lower.clone()], "对外统一小写");
 
     // 白名单条目写成小写:放行任意大小写的 MiniMax-M3,/v1/models 也能列出它
     let restricted = app
@@ -357,7 +358,7 @@ async fn model_list_shows_channel_spelling_and_whitelist_ignores_case() {
 
     assert_eq!(
         listed_models(&app, &restricted_key).await,
-        vec![MODEL.to_string()]
+        vec![lower.clone()]
     );
     mock.push_json(200, openai_completion("ok"));
     let resp = chat(&app, &restricted_key, "MINIMAX-M3").await;
@@ -386,10 +387,44 @@ async fn model_list_shows_channel_spelling_and_whitelist_ignores_case() {
     );
     assert_eq!(
         listed_models(&app, &restricted_key).await,
-        vec![MODEL.to_string()]
+        vec![lower.clone()]
     );
     assert!(
         mock2.requests().is_empty(),
         "被白名单拒绝的请求不应触达上游"
+    );
+}
+
+/// 各渠道对同一模型的写法不同(大小写各异)时,对外只列一个小写条目;
+/// 按小写请求照常能调通(发往上游的写法由被选中渠道的清单决定)。
+#[tokio::test]
+async fn model_list_dedupes_case_variants_in_lowercase() {
+    let (_mock, app, user, _pid) = setup(&[MODEL], None, &[]).await;
+    let mock2 = MockUpstream::start().await;
+    app.seed_provider(&ProviderSeed {
+        name: "p-lower",
+        base_url: &mock2.base,
+        models: &["minimax-m3", "GPT-4o"],
+        ..ProviderSeed::default()
+    })
+    .await;
+
+    let all = listed_models(&app, &user.api_key).await;
+    assert_eq!(all, vec!["gpt-4o".to_string(), "minimax-m3".to_string()]);
+
+    // 两个渠道任选其一都能接住小写请求
+    let resp = chat(&app, &user.api_key, "minimax-m3").await;
+    assert_eq!(
+        resp.status(),
+        200,
+        "{}",
+        resp.text().await.unwrap_or_default()
+    );
+    let resp = chat(&app, &user.api_key, "gpt-4o").await;
+    assert_eq!(
+        resp.status(),
+        200,
+        "{}",
+        resp.text().await.unwrap_or_default()
     );
 }
