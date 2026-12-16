@@ -25,6 +25,9 @@ export interface ProviderDetail {
   disabled_reason?: string | null
   latency_ms: number
   error_rate?: number | null
+  /** 当前连续失败次数(成功清零;429/客户端 4xx 不计) */
+  consecutive_failures?: number | null
+  last_health_check?: string | null
   /** 限流/额度不足冷却截止(RFC3339);null = 未冷却。到期自动恢复,不改 is_active */
   cooldown_until?: string | null
   /** 冷却类型:rate_limit / quota;空串 = 无冷却 */
@@ -64,4 +67,32 @@ export function fmtDuration(secs: number): string {
 /** 冷却类型的中文标签。 */
 export function cooldownLabel(kind?: string | null): string {
   return kind === 'quota' ? '额度不足' : kind === 'rate_limit' ? '限流' : '冷却'
+}
+
+/** 渠道状态筛选:把一条渠道归入用户看得懂的状态集合(可同时命中多个)。 */
+export type ChannelStatusFilter =
+  | 'all' | 'enabled' | 'disabled' | 'cooling' | 'healthy' | 'degraded' | 'unhealthy' | 'unknown'
+
+export function matchesStatusFilter(p: ProviderDetail, filter: ChannelStatusFilter): boolean {
+  switch (filter) {
+    case 'all': return true
+    case 'enabled': return p.is_active
+    case 'disabled': return !p.is_active
+    case 'cooling': return coolingDown(p)
+    case 'healthy': return p.health_status === 'healthy'
+    case 'degraded': return p.health_status === 'degraded'
+    case 'unhealthy': return p.health_status === 'unhealthy' || p.health_status === 'down'
+    case 'unknown': return !['healthy', 'degraded', 'unhealthy', 'down'].includes(p.health_status)
+  }
+}
+
+export const STATUS_FILTER_LABELS: Record<ChannelStatusFilter, string> = {
+  all: '全部状态',
+  enabled: '启用中',
+  disabled: '已禁用',
+  cooling: '冷却中',
+  healthy: '健康',
+  degraded: '降级',
+  unhealthy: '故障',
+  unknown: '未测',
 }

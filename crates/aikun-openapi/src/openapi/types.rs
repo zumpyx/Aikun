@@ -520,6 +520,11 @@ pub struct UpdateProviderRequest {
     ///Constraint: minimum=0, maximum=86400
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rate_limit_cooldown_secs: Option<i64>,
+    /**true = 重置运行态状态:清冷却、连败计数、错误率、延迟,健康状态回到
+    unknown;被自动禁用的渠道顺带重新启用,手动禁用的保持禁用。
+    */
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reset_state: Option<bool>,
     ///Constraint: minimum=1, maximum=600
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<i64>,
@@ -776,7 +781,7 @@ pub struct ProvidersBulkResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub succeeded: Option<i64>,
 }
-///批量启停/删除请求。
+///批量状态操作请求(逐项执行,部分失败不回滚)。clear_cooldown / reset_state 语义同 PATCH 渠道的同名字段。
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ProvidersBulkRequest {
     pub action: ProvidersBulkRequestAction,
@@ -792,6 +797,10 @@ pub enum ProvidersBulkRequestAction {
     Disable,
     #[serde(rename = "delete")]
     Delete,
+    #[serde(rename = "clear_cooldown")]
+    ClearCooldown,
+    #[serde(rename = "reset_state")]
+    ResetState,
 }
 impl ProvidersBulkRequestAction {
     pub fn as_str(&self) -> &'static str {
@@ -799,6 +808,8 @@ impl ProvidersBulkRequestAction {
             Self::Enable => "enable",
             Self::Disable => "disable",
             Self::Delete => "delete",
+            Self::ClearCooldown => "clear_cooldown",
+            Self::ResetState => "reset_state",
         }
     }
 }
@@ -891,6 +902,9 @@ pub struct Provider {
     ///适配器 kind(见 GET /api/channel-kinds);空 = generic
     #[serde(skip_serializing_if = "Option::is_none")]
     pub channel_kind: Option<String>,
+    ///当前连续失败次数(成功清零;429/客户端 4xx 不计;达到阈值自动禁用)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub consecutive_failures: Option<i64>,
     ///冷却类型:rate_limit / quota;空串 = 无冷却
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cooldown_kind: Option<String>,

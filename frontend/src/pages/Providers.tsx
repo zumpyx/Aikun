@@ -21,7 +21,7 @@ import {
   builtinDefFor, sectionOf, type BuiltinDef, type SectionId,
 } from './providers/registry'
 import { ActivitySchedule } from './providers/ActivitySchedule'
-import type { ProviderDetail } from './providers/types'
+import { coolingDown, matchesStatusFilter, STATUS_FILTER_LABELS, type ChannelStatusFilter, type ProviderDetail } from './providers/types'
 
 /** 接口单页上限 200;超出部分不显示(页面顶部有提示)。 */
 const PAGE_SIZE = 200
@@ -41,6 +41,7 @@ export default function Providers() {
   const [testing, setTesting] = useState<string | null>(null)
   const [claiming, setClaiming] = useState<Set<string>>(new Set())
   const [claimingAll, setClaimingAll] = useState(false)
+  const [statusFilter, setStatusFilter] = useState<ChannelStatusFilter>('all')
 
   const list = useQuery({
     queryKey: ['channels'],
@@ -49,11 +50,14 @@ export default function Providers() {
       return r.ok ? r.data : { items: [], total: 0 }
     },
   })
-  const rows = list.data?.items ?? []
+  const allRows = list.data?.items ?? []
+  // 状态筛选(客户端过滤):按「启用/禁用/冷却/健康/降级/故障/未测」筛选,
+  // 各区块只统计命中项;多选集合不因筛选丢失。
+  const rows = statusFilter === 'all' ? allRows : allRows.filter((p) => matchesStatusFilter(p, statusFilter))
   // 被删掉的渠道不再留在多选集合里(rows 每次渲染都是新数组,以 list.data 为准)
   useEffect(() => {
     setSelected((prev) => {
-      const next = new Set([...prev].filter((id) => rows.some((r) => r.id === id)))
+      const next = new Set([...prev].filter((id) => allRows.some((r) => r.id === id)))
       return next.size === prev.size ? prev : next
     })
   }, [list.data])
@@ -83,7 +87,7 @@ export default function Providers() {
     return next
   })
   const bulk = useMutation({
-    mutationFn: async (p: { action: 'enable' | 'disable' | 'delete'; ids: string[] }) =>
+    mutationFn: async (p: { action: 'enable' | 'disable' | 'delete' | 'clear_cooldown' | 'reset_state'; ids: string[] }) =>
       await api<{ requested?: number; succeeded?: number; failed?: { code: string; message?: string }[] }>('POST', '/api/providers/bulk', p),
     onSuccess: (r) => {
       if (r.ok) {
@@ -94,7 +98,7 @@ export default function Providers() {
     },
   })
   const selIds = [...selected]
-  const bulkBtn = (action: 'enable' | 'disable' | 'delete', label: string, variant?: 'default' | 'destructive') => (
+  const bulkBtn = (action: 'enable' | 'disable' | 'delete' | 'clear_cooldown' | 'reset_state', label: string, variant?: 'default' | 'destructive') => (
     <Button size="sm" variant={variant ?? 'outline'} disabled={selected.size === 0 || bulk.isPending}
       onClick={() => { if (action !== 'delete' || confirm(`确定删除所选 ${selected.size} 个渠道吗?(不可恢复)`)) bulk.mutate({ action, ids: selIds }) }}>
       {label}{selected.size > 0 ? `(${selected.size})` : ''}
@@ -248,15 +252,28 @@ export default function Providers() {
           <h2 className="text-xl font-bold">渠道管理</h2>
           <p className="text-sm text-muted-foreground">内置应用与自定义渠道同级,按优先级统一选路</p>
         </div>
-        <div className="flex flex-wrap gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <select
+            aria-label="按状态筛选"
+            value={statusFilter}
+            onChange={(e) => setStatusFilter(e.target.value as ChannelStatusFilter)}
+            className="h-9 rounded-md border border-border bg-card px-2 text-sm shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
+          >
+            {(Object.keys(STATUS_FILTER_LABELS) as ChannelStatusFilter[]).map((k) => (
+              <option key={k} value={k}>{STATUS_FILTER_LABELS[k]}</option>
+            ))}
+          </select>
           <Button variant="outline" onClick={() => void doExport()}>导出</Button>
           <Button variant="outline" onClick={() => setDialog({ kind: 'import' })}>导入</Button>
           <Button onClick={() => setDialog({ kind: 'picker' })}>+ 添加渠道</Button>
         </div>
       </div>
 
-      {(list.data?.total ?? 0) > rows.length && (
-        <p className="text-xs text-amber-600">共 {list.data?.total} 条渠道,当前只显示前 {rows.length} 条。</p>
+      {(list.data?.total ?? 0) > allRows.length && (
+        <p className="text-xs text-amber-600">共 {list.data?.total} 条渠道,当前只显示前 {allRows.length} 条。</p>
+      )}
+      {statusFilter !== 'all' && (
+        <p className="text-xs text-muted-foreground">状态筛选:{STATUS_FILTER_LABELS[statusFilter]} · 命中 {rows.length}/{allRows.length} 个渠道</p>
       )}
 
       {selected.size > 0 && (
@@ -265,6 +282,8 @@ export default function Providers() {
             <span className="text-sm text-muted-foreground">已选 {selected.size} 项:</span>
             {bulkBtn('enable', '启用')}
             {bulkBtn('disable', '禁用')}
+            {bulkBtn('clear_cooldown', '清除冷却')}
+            {bulkBtn('reset_state', '重置状态')}
             {bulkBtn('delete', '删除', 'destructive')}
             <Button size="sm" variant="ghost" onClick={() => setSelected(new Set())}>取消选择</Button>
           </CardContent>
@@ -408,6 +427,7 @@ function Section({ title, desc, rows, unit, toolbar, footnote, children }: {
   children: React.ReactNode
 }) {
   const healthy = rows.filter((p) => p.health_status === 'healthy').length
+  const cooling = rows.filter((p) => coolingDown(p)).length
   // 还没探测过(未知)不算故障:只有确有禁用 / 降级 / 故障的渠道时才标红
   const hasTrouble = rows.some((p) => !p.is_active || p.health_status === 'degraded' || p.health_status === 'down')
   const healthTone = healthy === rows.length ? 'success' : healthy > 0 ? 'warn' : hasTrouble ? 'destructive' : 'muted'
@@ -423,6 +443,7 @@ function Section({ title, desc, rows, unit, toolbar, footnote, children }: {
                 {healthy}/{rows.length} 健康
               </Badge>
             )}
+            {cooling > 0 && <Badge tone="warn">{cooling} 冷却中</Badge>}
           </div>
           <p className="mt-0.5 text-xs text-muted-foreground">{desc}</p>
         </div>

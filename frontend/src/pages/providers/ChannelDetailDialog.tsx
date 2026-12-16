@@ -15,7 +15,7 @@ import { MiniMaxAccountPanel } from './MiniMaxAccount'
 import { GrokAccountPanel } from './GrokAccount'
 import { KimiAccountPanel } from './KimiAccount'
 import type { AccountPanelError } from './AccountPanelShared'
-import { ModelPickerDialog } from './ModelPicker'
+import { ModelPickerDialog, mergeModels, splitModelInput } from './ModelPicker'
 import { cooldownLabel, cooldownLeftSecs, coolingDown, fmtDuration, type ProviderDetail } from './types'
 
 // ---- 账号信息(订阅 / 5h·周额度 / 重置次数) ----
@@ -129,6 +129,9 @@ export function ChannelDetailDialog({ target, onClose, onDone, onClaim, claiming
   // 拉到上游目录后弹出的勾选窗(确认后才写回渠道)
   const [modelPicker, setModelPicker] = useState<string[] | null>(null)
   const [clearingCooldown, setClearingCooldown] = useState(false)
+  const [resetting, setResetting] = useState(false)
+  const [savingModels, setSavingModels] = useState(false)
+  const [newModel, setNewModel] = useState('')
   const now = useNow()
   const [testingModel, setTestingModel] = useState<string | null>(null)
   const [modelResult, setModelResult] = useState<Record<string, string>>({})
@@ -239,15 +242,51 @@ export function ChannelDetailDialog({ target, onClose, onDone, onClaim, claiming
       setPullingModels(false)
     }
   }
-  // 勾选窗确认:把最终清单写回渠道。
+  // 写回模型清单(勾选窗确认 / 详情里手动添加、删除共用)。
   const applyModels = async (models: string[]) => {
-    setModelPicker(null)
-    const u = await api('PATCH', `/api/providers/${target.id}`, { models })
-    if (u.ok) {
-      sonnerToast.success(`已保存 ${models.length} 个模型`)
-      invalidate()
-    } else {
-      sonnerToast.error(errMsg(u))
+    setSavingModels(true)
+    try {
+      const u = await api('PATCH', `/api/providers/${target.id}`, { models })
+      if (u.ok) {
+        sonnerToast.success(`已保存 ${models.length} 个模型`)
+        invalidate()
+      } else {
+        sonnerToast.error(errMsg(u))
+      }
+    } finally {
+      setModelPicker(null)
+      setSavingModels(false)
+    }
+  }
+  // 手动添加(逗号分隔多个)与逐个删除:不必进「编辑」弹窗。
+  const addModels = () => {
+    const items = splitModelInput(newModel)
+    if (items.length === 0) return
+    const next = mergeModels(target.models ?? [], items)
+    if (next.length === (target.models ?? []).length) {
+      setNewModel('')
+      return sonnerToast.info('这些模型已在清单里')
+    }
+    setNewModel('')
+    void applyModels(next)
+  }
+  const removeModel = (model: string) => {
+    void applyModels((target.models ?? []).filter((m) => m !== model))
+  }
+  // 重置运行态:清冷却 / 连败 / 错误率 / 延迟,健康回未测;自动禁用的会重新启用。
+  const resetState = async () => {
+    if (!confirm(`重置「${target.name}」的运行状态?\n清空冷却、连败计数、错误率与延迟,健康状态回到「未测」;被自动禁用的渠道会重新启用,手动禁用的保持禁用。`)) return
+    setResetting(true)
+    try {
+      const r = await api('PATCH', `/api/providers/${target.id}`, { reset_state: true })
+      if (r.ok) {
+        sonnerToast.success(`${target.name}:状态已重置`)
+        invalidate()
+      } else {
+        sonnerToast.error(errMsg(r))
+      }
+    } finally {
+      setResetting(false)
     }
   }
   // 手动解除限流/额度冷却(到期本来也会自动恢复)。
@@ -363,6 +402,15 @@ export function ChannelDetailDialog({ target, onClose, onDone, onClaim, claiming
                   </span>
                 </>
               )}
+              <span className="text-muted-foreground">运行指标</span>
+              <span className="flex flex-wrap items-center gap-2 text-xs">
+                <span>连败 {target.consecutive_failures ?? 0}</span>
+                <span>错误率 {typeof target.error_rate === 'number' ? `${(target.error_rate * 100).toFixed(1)}%` : '-'}</span>
+                <span>最后检查 {fmtTime(target.last_health_check)}</span>
+                <Button size="sm" variant="outline" disabled={resetting} title="清冷却 / 连败 / 错误率 / 延迟,健康回未测;自动禁用的渠道会重新启用" onClick={() => void resetState()}>
+                  {resetting ? '重置中…' : '重置状态'}
+                </Button>
+              </span>
               <span className="text-muted-foreground">冷却时长</span>
               <span className="text-xs text-muted-foreground">
                 限流 {target.rate_limit_cooldown_secs ? `${target.rate_limit_cooldown_secs} 秒` : '默认'}
@@ -455,34 +503,61 @@ export function ChannelDetailDialog({ target, onClose, onDone, onClaim, claiming
           <section className="space-y-1.5">
             <div className="flex items-center justify-between">
               <h4 className="font-medium">可用模型 <span className="text-xs font-normal text-muted-foreground">({lanes.length})</span></h4>
-              <Button size="sm" variant="outline" disabled={pullingModels} onClick={() => void pullModels()}>
+              <Button size="sm" variant="outline" disabled={pullingModels || savingModels} onClick={() => void pullModels()}>
                 {pullingModels ? '获取中…' : '获取模型'}
               </Button>
             </div>
+            {/* 手动增删:直接在这里改,不必进「编辑」弹窗 */}
+            <div className="flex gap-2">
+              <input
+                value={newModel}
+                onChange={(e) => setNewModel(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault()
+                    addModels()
+                  }
+                }}
+                placeholder="手动添加模型名(可逗号分隔多个),回车或点「添加」"
+                className="flex h-8 w-full rounded-md border border-border bg-card px-2 py-1 text-xs shadow-sm placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
+              />
+              <Button size="sm" variant="outline" disabled={savingModels || !newModel.trim()} onClick={() => addModels()}>添加</Button>
+            </div>
             {lanes.length === 0 ? (
               <p className="rounded-md border border-dashed p-2 text-xs text-muted-foreground">
-                暂无模型。点右上角「获取模型」从上游同步后勾选,或在「编辑」里手动添加。
+                暂无模型。可在上方手动输入添加,或点「获取模型」从上游目录勾选。
               </p>
             ) : lanes.map((lane) => {
               const testing = testingModel === lane.key
               const result = modelResult[lane.key]
               return (
-                <button
-                  key={lane.key}
-                  type="button"
-                  disabled={testing}
-                  className="flex w-full items-center justify-between gap-3 rounded-md border px-2 py-1.5 text-left text-xs hover:bg-accent disabled:opacity-60"
-                  onClick={() => void testOne(lane.key, lane.model)}
-                >
-                  <span className="flex flex-wrap items-center gap-2">
-                    <span className="font-mono">{lane.model}</span>
-                    {lane.badge && <Badge tone={lane.tone}>{lane.badge}</Badge>}
-                    {lane.hint && <span className="text-[10px] text-muted-foreground">{lane.hint}</span>}
-                  </span>
-                  <span className={result?.startsWith('✓') ? 'text-emerald-600' : result ? 'text-amber-600' : 'text-muted-foreground'}>
-                    {testing ? '测试中…' : result ?? '点击测试'}
-                  </span>
-                </button>
+                <div key={lane.key} className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={testing}
+                    className="flex flex-1 items-center justify-between gap-3 rounded-md border px-2 py-1.5 text-left text-xs hover:bg-accent disabled:opacity-60"
+                    onClick={() => void testOne(lane.key, lane.model)}
+                  >
+                    <span className="flex flex-wrap items-center gap-2">
+                      <span className="font-mono">{lane.model}</span>
+                      {lane.badge && <Badge tone={lane.tone}>{lane.badge}</Badge>}
+                      {lane.hint && <span className="text-[10px] text-muted-foreground">{lane.hint}</span>}
+                    </span>
+                    <span className={result?.startsWith('✓') ? 'text-emerald-600' : result ? 'text-amber-600' : 'text-muted-foreground'}>
+                      {testing ? '测试中…' : result ?? '点击测试'}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={`移除 ${lane.model}`}
+                    title={`从渠道移除 ${lane.model}`}
+                    disabled={savingModels}
+                    onClick={() => removeModel(lane.model)}
+                    className="shrink-0 rounded-md border border-border px-2 py-1 text-xs text-muted-foreground hover:bg-destructive/10 hover:text-destructive disabled:opacity-50"
+                  >
+                    ×
+                  </button>
+                </div>
               )
             })}
             {isZcode && (

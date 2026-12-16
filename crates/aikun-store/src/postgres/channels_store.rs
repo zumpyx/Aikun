@@ -184,6 +184,15 @@ pub trait ChannelStore: Send + Sync {
     /// 清掉已到期的冷却(后台健康巡检每轮调用);返回到期清理的渠道数。
     async fn clear_expired_provider_cooldowns(&self, now: &str) -> Result<u64, StoreError>;
 
+    /// 自动禁用的渠道(is_active=false 且 disabled_reason 非空):健康巡检也
+    /// 探测它们,恢复健康时自动重新启用。手动禁用(disabled_reason 为空)
+    /// 不在此列,不会被自动恢复。
+    async fn auto_disabled_channels(&self) -> Result<Vec<Provider>, StoreError>;
+
+    /// 自动恢复:把自动禁用的渠道重新启用并清掉禁用原因 / 连败 / 冷却。
+    /// 返回是否真的改了行(并发下已被人工启用 / 删除 / 手动禁用则 false)。
+    async fn recover_auto_disabled_channel(&self, id: &str) -> Result<bool, StoreError>;
+
     /// 模型级健康 UPSERT(主键 (provider_id, model))。
     async fn upsert_model_health(&self, row: ModelHealthRow) -> Result<(), StoreError>;
 
@@ -453,6 +462,8 @@ pub struct StoredProviderPatch {
     pub quota_cooldown_secs: Option<i64>,
     /// 手动解除冷却(限流/额度不足的临时状态)。
     pub clear_cooldown: bool,
+    /// 重置运行态状态(同 ProviderPatch::reset_state)。
+    pub reset_state: bool,
 }
 
 /// 新建渠道(与管理面入参对齐;models/mapping/protocols 已是
@@ -507,6 +518,9 @@ pub struct ProviderPatch {
     pub quota_cooldown_secs: Option<i32>,
     /// 手动解除冷却(限流/额度不足的临时状态)。
     pub clear_cooldown: bool,
+    /// 重置运行态状态:清冷却 / 连败 / 错误率 / 延迟,健康回 unknown;
+    /// 自动禁用的渠道重新启用,手动禁用的保持禁用。
+    pub reset_state: bool,
 }
 
 /// 渠道账号信息快照(点「刷新」时写入,详情页直接读)。
@@ -619,6 +633,25 @@ impl PgChannels {
             sets.set_literal("cooldown_kind = ''");
             sets.set_literal("cooldown_reason = ''");
         }
+    }
+
+    /// 重置运行态状态(管理端「重置状态」)的 SET 片段:清冷却 / 连败 /
+    /// 错误率 / 延迟,健康回 unknown;自动禁用的渠道顺带重新启用,
+    /// 手动禁用(is_active=false 且 disabled_reason 为空)保持禁用。
+    /// 注意 SQL 的 SET 表达式都按旧行取值,所以 is_active 的 CASE 能看到
+    /// 同一句里被清空前的 disabled_reason。
+    fn apply_reset_state(sets: &mut SetClause) {
+        sets.set_literal("cooldown_until = NULL");
+        sets.set_literal("cooldown_kind = ''");
+        sets.set_literal("cooldown_reason = ''");
+        sets.set_literal("disabled_reason = ''");
+        sets.set_literal("consecutive_failures = 0");
+        sets.set_literal("error_rate = 0");
+        sets.set_literal("latency_ms = 0");
+        sets.set_literal("health_status = 'unknown'");
+        sets.set_literal(
+            "is_active = CASE WHEN is_active = false AND disabled_reason <> '' THEN true ELSE is_active END",
+        );
     }
 
     /// 动态 PATCH 的收尾:恒 bump updated_at,按 id 更新并回读;未命中 None。
@@ -1092,6 +1125,11 @@ impl ChannelStore for PgChannels {
         if let Some(active) = patch.is_active {
             sets.set("is_active", "boolean", active);
             Self::clear_disable_state_on_reenable(&mut sets, active);
+            if !active {
+                // 手动禁用:清掉自动禁用原因。自动恢复只认「禁用且原因非空」,
+                // 手动禁用的渠道不会被健康巡检悄悄启用。
+                sets.set_literal("disabled_reason = ''");
+            }
         }
         if let Some(v) = patch.rate_limit_cooldown_secs {
             sets.set("rate_limit_cooldown_secs", "int4", v);
@@ -1103,6 +1141,9 @@ impl ChannelStore for PgChannels {
             sets.set_literal("cooldown_until = NULL");
             sets.set_literal("cooldown_kind = ''");
             sets.set_literal("cooldown_reason = ''");
+        }
+        if patch.reset_state {
+            Self::apply_reset_state(&mut sets);
         }
         self.apply_sets(id, sets).await
     }
@@ -1261,6 +1302,40 @@ impl ChannelStore for PgChannels {
             )
             .await?;
         Ok(updated)
+    }
+
+    async fn auto_disabled_channels(&self) -> Result<Vec<Provider>, StoreError> {
+        self.query_providers(
+            "SELECT * FROM providers
+             WHERE is_active = false AND disabled_reason <> ''
+             ORDER BY created_at, id",
+            &[],
+        )
+        .await
+    }
+
+    async fn recover_auto_disabled_channel(&self, id: &str) -> Result<bool, StoreError> {
+        let now = Utc::now();
+        let updated = self
+            .pool
+            .client()
+            .await?
+            .execute(
+                "UPDATE providers SET
+                     is_active = true,
+                     disabled_reason = '',
+                     consecutive_failures = 0,
+                     health_status = 'healthy',
+                     cooldown_until = NULL,
+                     cooldown_kind = '',
+                     cooldown_reason = '',
+                     last_health_check = $2,
+                     updated_at = $2
+                 WHERE id = $1 AND is_active = false AND disabled_reason <> ''",
+                &[&id, &now],
+            )
+            .await?;
+        Ok(updated > 0)
     }
 
     async fn upsert_model_health(&self, row: ModelHealthRow) -> Result<(), StoreError> {
@@ -1663,6 +1738,10 @@ impl ChannelStore for PgChannels {
         if let Some(active) = patch.is_active {
             sets.set("is_active", "boolean", active);
             Self::clear_disable_state_on_reenable(&mut sets, active);
+            if !active {
+                // 手动禁用:清自动禁用原因(自动恢复只认「禁用且原因非空」)
+                sets.set_literal("disabled_reason = ''");
+            }
         }
         if let Some(v) = patch.rate_limit_cooldown_secs {
             sets.set(
@@ -1682,6 +1761,9 @@ impl ChannelStore for PgChannels {
             sets.set_literal("cooldown_until = NULL");
             sets.set_literal("cooldown_kind = ''");
             sets.set_literal("cooldown_reason = ''");
+        }
+        if patch.reset_state {
+            Self::apply_reset_state(&mut sets);
         }
         let updated = self.apply_sets(id, sets).await?;
         if let (Some(_), Some(keep)) = (&updated, new_models.as_deref()) {
@@ -2649,6 +2731,128 @@ mod tests {
 
     /// EMA/健康回写与自动禁用:数值原样落库;禁用写 is_active=false +
     /// disabled_reason + updated_at bump(令牌/选路面立即可见)。
+    /// 自动禁用的渠道(禁用且原因非空)单独列出并可在探测健康后自动恢复;
+    /// 手动禁用(原因清空)不参与自动恢复;reset_state 一次清冷却 / 连败 /
+    /// 错误率 / 延迟,健康回 unknown,自动禁用的重新启用、手动禁用的保持禁用。
+    #[tokio::test]
+    async fn auto_disabled_list_recover_and_reset_state_semantics() {
+        let (_db, store) = fixture().await;
+        let p = store
+            .create_provider(new_provider("p1", "sk-1"))
+            .await
+            .unwrap();
+
+        // 自动禁用(带原因):进入自动恢复清单
+        store
+            .record_channel_result(
+                &p.id,
+                1.0,
+                0.5,
+                "unhealthy",
+                5,
+                Some("连续失败 5 次,自动禁用"),
+            )
+            .await
+            .unwrap();
+        let row = store.get_provider(&p.id).await.unwrap().unwrap();
+        assert!(!row.is_active && !row.disabled_reason.is_empty());
+        let listed = store.auto_disabled_channels().await.unwrap();
+        assert_eq!(
+            listed.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+            vec![p.id.as_str()]
+        );
+
+        // 恢复:重新启用、清原因 / 连败 / 冷却;清单清空;重复恢复返回 false
+        store
+            .set_provider_cooldown(
+                &p.id,
+                "rate_limit",
+                Utc::now() + chrono::Duration::seconds(60),
+                "429",
+            )
+            .await
+            .unwrap();
+        assert!(store.recover_auto_disabled_channel(&p.id).await.unwrap());
+        let row = store.get_provider(&p.id).await.unwrap().unwrap();
+        assert!(row.is_active && row.disabled_reason.is_empty());
+        assert_eq!(row.health_status, "healthy");
+        assert_eq!(row.consecutive_failures, 0);
+        assert!(row.cooldown_until.is_none());
+        assert!(store.auto_disabled_channels().await.unwrap().is_empty());
+        assert!(!store.recover_auto_disabled_channel(&p.id).await.unwrap());
+
+        // 自动禁用后人工手动禁用:原因清空 → 不再参与自动恢复
+        store
+            .record_channel_result(&p.id, 1.0, 0.5, "unhealthy", 5, Some("自动禁用"))
+            .await
+            .unwrap();
+        let row = store
+            .update_provider(
+                &p.id,
+                ProviderPatch {
+                    is_active: Some(false),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!row.is_active && row.disabled_reason.is_empty());
+        assert!(store.auto_disabled_channels().await.unwrap().is_empty());
+        assert!(!store.recover_auto_disabled_channel(&p.id).await.unwrap());
+
+        // reset_state:手动禁用的保持禁用,但运行态清零
+        store
+            .set_provider_cooldown(
+                &p.id,
+                "quota",
+                Utc::now() + chrono::Duration::seconds(60),
+                "额度不足",
+            )
+            .await
+            .unwrap();
+        let row = store
+            .update_provider(
+                &p.id,
+                ProviderPatch {
+                    reset_state: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!row.is_active, "手动禁用的渠道 reset_state 不自动启用");
+        assert!(row.cooldown_until.is_none());
+        assert_eq!(row.cooldown_kind, "");
+        assert_eq!(row.health_status, "unknown");
+        assert_eq!(row.error_rate, 0.0);
+        assert_eq!(row.latency_ms, 0.0);
+        assert_eq!(row.consecutive_failures, 0);
+        assert!(row.disabled_reason.is_empty());
+
+        // 自动禁用 + reset_state:重新启用、健康回 unknown
+        store
+            .record_channel_result(&p.id, 1.0, 0.5, "unhealthy", 5, Some("自动禁用"))
+            .await
+            .unwrap();
+        let row = store
+            .update_provider(
+                &p.id,
+                ProviderPatch {
+                    reset_state: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(row.is_active, "自动禁用的渠道 reset_state 应重新启用");
+        assert_eq!(row.health_status, "unknown");
+        assert!(row.disabled_reason.is_empty());
+        assert_eq!(row.consecutive_failures, 0);
+    }
+
     #[tokio::test]
     async fn record_channel_result_autodisable() {
         let (_db, store) = fixture().await;

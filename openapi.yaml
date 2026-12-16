@@ -4110,6 +4110,9 @@ components:
         error_rate:
           type: number
           format: double
+        consecutive_failures:
+          type: integer
+          description: 当前连续失败次数(成功清零;429/客户端 4xx 不计;达到阈值自动禁用)
         last_health_check:
           type:
             - string
@@ -4342,6 +4345,11 @@ components:
         clear_cooldown:
           type: boolean
           description: true = 手动解除限流/额度冷却(到期本来也会自动恢复)
+        reset_state:
+          type: boolean
+          description: |
+            true = 重置运行态状态:清冷却、连败计数、错误率、延迟,健康状态回到
+            unknown;被自动禁用的渠道顺带重新启用,手动禁用的保持禁用。
 
     CreateProvidersBatchRequest:
       type: object
@@ -4421,11 +4429,11 @@ components:
 
     ProvidersBulkRequest:
       type: object
-      description: 批量启停/删除请求。
+      description: 批量状态操作请求(逐项执行,部分失败不回滚)。clear_cooldown / reset_state 语义同 PATCH 渠道的同名字段。
       properties:
         action:
           type: string
-          enum: [enable, disable, delete]
+          enum: [enable, disable, delete, clear_cooldown, reset_state]
         ids:
           type: array
           items: {type: string}

@@ -261,13 +261,36 @@ async fn run_health_check_round(
         }
     };
 
+    // 自动禁用(is_active=false 且 disabled_reason 非空)的渠道也探测:恢复健康
+    // 就自动重新启用(「自动禁用后自动恢复」)。手动禁用(disabled_reason 为空)
+    // 不在这里,不会被自动恢复。
+    let auto_disabled: Vec<crate::models::Provider> =
+        match store.channels.auto_disabled_channels().await {
+            Ok(rows) => rows
+                .into_iter()
+                .map(|mut p| {
+                    p.api_key = crate::crypto::decrypt_or_plain(&store.cipher, &p.api_key);
+                    p
+                })
+                .collect(),
+            Err(e) => {
+                tracing::warn!("Failed to query auto-disabled providers for health check: {e}");
+                Vec::new()
+            }
+        };
+    // (渠道, 是否自动禁用)
+    let mut targets: Vec<(crate::models::Provider, bool)> =
+        providers.into_iter().map(|p| (p, false)).collect();
+    targets.extend(auto_disabled.into_iter().map(|p| (p, true)));
+
     // Probe all providers concurrently (each one only reads its own config,
     // no DB access is held while awaiting). Each probe gets its own timeout
     // (min(timeout_secs, 60)) so one slow channel can never cancel the
     // whole round — a timed-out probe simply counts as unhealthy and is
     // persisted like any other result.
-    let probes = join_all(providers.iter().map(|p| {
+    let probes = join_all(targets.iter().map(|(p, auto_disabled)| {
         let clients = clients.clone();
+        let auto_disabled = *auto_disabled;
         async move {
             let id = p.id.clone();
             // Clamp defensively: timeout_secs is validated 1..=600 at the
@@ -303,6 +326,7 @@ async fn run_health_check_round(
                         return (
                             id,
                             ProbeOutcome::http("unhealthy", started.elapsed().as_millis() as f64),
+                            auto_disabled,
                         );
                     }
                     Err(crate::channel::oauth::CredentialError::Transient(_)) => {
@@ -319,6 +343,7 @@ async fn run_health_check_round(
                                 "degraded",
                                 started.elapsed().as_millis() as f64,
                             ),
+                            auto_disabled,
                         );
                     }
                 }
@@ -351,16 +376,19 @@ async fn run_health_check_round(
                 "Health check [{}]: status={}, latency={}ms",
                 id, out.status, out.latency_ms as i64
             );
-            (id, out)
+            (id, out, auto_disabled)
         }
     }));
 
-    let results: Vec<(String, ProbeOutcome)> = probes.await;
+    let results: Vec<(String, ProbeOutcome, bool)> = probes.await;
 
     // 出网状态:整轮每个探测都在传输层失败 → 大概率是本机出网断了,而不是
     // 每家上游同时挂了。只在翻转时打日志(断 / 恢复各一行)。
     let probed = results.len();
-    let transport_failures = results.iter().filter(|(_, o)| o.transport_failure).count();
+    let transport_failures = results
+        .iter()
+        .filter(|(_, o, _)| o.transport_failure)
+        .count();
     match egress::record(egress::judge(probed, transport_failures)) {
         Some(true) => warn!(
             "出网链路疑似中断:本轮 {probed}/{probed} 个探测都在传输层失败(连不上 / DNS / 超时)。\
@@ -376,7 +404,7 @@ async fn run_health_check_round(
     if !egress::is_down() {
         let samples: Vec<_> = results
             .iter()
-            .filter_map(|(_, o)| o.upstream_time)
+            .filter_map(|(_, o, _)| o.upstream_time)
             .map(|upstream| (upstream, chrono::Utc::now()))
             .collect();
         match clock::observe(&samples, clock_reported) {
@@ -399,7 +427,24 @@ async fn run_health_check_round(
     // 健康态同时镜像到拓扑快照(该写不进表令牌;进程内直接同步,
     // 选路下一请求立即看到)。
     let snap = crate::channel::registry::shared().cached();
-    for (id, status, _latency) in results.iter().map(|(id, o)| (id, o.status, o.latency_ms)) {
+    for (id, outcome, auto_disabled) in results.iter() {
+        let status = outcome.status;
+        if *auto_disabled {
+            if status == "healthy" {
+                match store.channels.recover_auto_disabled_channel(id).await {
+                    Ok(true) => info!(
+                        "Health check [{id}]: 自动禁用的渠道探测健康,已自动重新启用(清冷却 / 连败)"
+                    ),
+                    Ok(false) => {}
+                    Err(e) => {
+                        tracing::error!("Failed to re-enable auto-disabled channel {id}: {e}")
+                    }
+                }
+            } else if let Err(e) = store.channels.record_health_ping(id, status).await {
+                tracing::error!("Failed to update provider health: {e}");
+            }
+            continue;
+        }
         if let Err(e) = store.channels.record_health_ping(id, status).await {
             tracing::error!("Failed to update provider health: {e}");
             continue;

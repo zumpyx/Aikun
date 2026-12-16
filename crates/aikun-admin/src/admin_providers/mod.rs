@@ -165,6 +165,9 @@ pub struct ProviderPatch {
     pub quota_cooldown_secs: Option<i64>,
     /// 手动解除限流/额度冷却(到期本来也会自动恢复)。
     pub clear_cooldown: bool,
+    /// 重置运行态状态(清冷却 / 连败 / 错误率 / 延迟,健康回 unknown;
+    /// 自动禁用的渠道重新启用,手动禁用的保持禁用)。
+    pub reset_state: bool,
 }
 
 impl ProviderPatch {
@@ -193,6 +196,7 @@ impl ProviderPatch {
             && self.rate_limit_cooldown_secs.is_none()
             && self.quota_cooldown_secs.is_none()
             && !self.clear_cooldown
+            && !self.reset_state
     }
 }
 
@@ -633,6 +637,7 @@ fn to_api_provider(row: &ChannelRow) -> ApiProvider {
         health_status: api_health_status(&row.health_status),
         latency_ms: Some(row.latency_ms),
         error_rate: Some(row.error_rate),
+        consecutive_failures: Some(i64::from(row.consecutive_failures)),
         last_health_check: row
             .last_health_check
             .as_deref()
@@ -1333,6 +1338,7 @@ impl AdminProvidersService {
             }
         }
         patch.clear_cooldown = body.clear_cooldown.unwrap_or(false);
+        patch.reset_state = body.reset_state.unwrap_or(false);
 
         // protocols / default_protocol / 两路地址任一被改动时,联动校验要
         // 对"库存值 + 本次改动"的最终状态进行(旧实现同):改协议列表可能
@@ -1519,6 +1525,20 @@ impl AdminProvidersService {
                     self.store.update_provider(id, &patch).await
                 }
                 ProvidersBulkRequestAction::Delete => self.store.delete_provider(id).await,
+                ProvidersBulkRequestAction::ClearCooldown => {
+                    let patch = ProviderPatch {
+                        clear_cooldown: true,
+                        ..Default::default()
+                    };
+                    self.store.update_provider(id, &patch).await
+                }
+                ProvidersBulkRequestAction::ResetState => {
+                    let patch = ProviderPatch {
+                        reset_state: true,
+                        ..Default::default()
+                    };
+                    self.store.update_provider(id, &patch).await
+                }
             };
             match result {
                 Ok(n) if n > 0 => {

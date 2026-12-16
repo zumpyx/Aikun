@@ -53,6 +53,11 @@ async function check(name, fn) {
   } catch (e) {
     problems.push(`${name}:${e.message}`)
     console.log(`  ✗ ${name}:${e.message}`)
+    if (process.env.AIKUN_SMOKE_DEBUG) {
+      try {
+        console.log('--- debug ---\n' + await evaluate(`JSON.stringify({ boxes: [...document.querySelectorAll('input[type=checkbox]')].map((c) => [c.getAttribute('aria-label'), c.checked]), selected: document.body.innerText.includes('已选'), text: document.body.innerText.slice(0, 500) })`))
+      } catch (err) { console.log('debug failed: ' + err.message) }
+    }
   }
 }
 
@@ -75,6 +80,7 @@ const providers = [
     default_protocol: 'openai', protocols: ['openai'], openai_base_url: 'https://api.example.com/v1', anthropic_base_url: '',
     balance_url: '', models: ['MiniMax-M3', 'gpt-4o'], priority: 10, weight: 1, max_retries: 3, timeout_secs: 120, proxy_url: null,
     model_mapping: {}, is_active: true, health_status: 'degraded', latency_ms: 812, error_rate: 0.2, disabled_reason: '',
+    consecutive_failures: 2, last_health_check: iso(now - 5000),
     cooldown_until: iso(now + 5 * 60_000), cooldown_kind: 'rate_limit', cooldown_reason: '上游返回 429 (rate_limit): rate limit exceeded',
     rate_limit_cooldown_secs: 0, quota_cooldown_secs: 600, created_at: iso(now - 86_400_000), updated_at: iso(now - 1000),
   },
@@ -83,6 +89,7 @@ const providers = [
     default_protocol: 'openai', protocols: ['openai'], openai_base_url: 'https://api.example.com/v1', anthropic_base_url: '',
     balance_url: '', models: ['gpt-4o', 'Claude-3'], priority: 0, weight: 1, max_retries: 3, timeout_secs: 120, proxy_url: null,
     model_mapping: {}, is_active: true, health_status: 'healthy', latency_ms: 240, error_rate: 0, disabled_reason: '',
+    consecutive_failures: 0, last_health_check: iso(now - 4000),
     cooldown_until: null, cooldown_kind: '', cooldown_reason: '',
     rate_limit_cooldown_secs: 300, quota_cooldown_secs: 0, created_at: iso(now - 3_600_000), updated_at: iso(now - 2000),
   },
@@ -137,6 +144,30 @@ async function handleApi(req, res) {
   }
   if (p === '/api/providers' && req.method === 'GET') return json(res, 200, { items: providers, total: providers.length })
   if (p === '/api/providers/fetch-models' && req.method === 'POST') return json(res, 200, { models: FETCHED })
+  if (p === '/api/providers/bulk' && req.method === 'POST') {
+    const ids = Array.isArray(body.ids) ? body.ids : []
+    let succeeded = 0
+    for (const id of ids) {
+      const prov = providers.find((x) => x.id === id)
+      if (!prov) continue
+      if (body.action === 'reset_state') {
+        prov.cooldown_until = null; prov.cooldown_kind = ''; prov.cooldown_reason = ''
+        prov.health_status = 'unknown'; prov.error_rate = 0; prov.consecutive_failures = 0; prov.latency_ms = 0
+        if (prov.is_active === false && prov.disabled_reason) prov.is_active = true
+        prov.disabled_reason = ''
+      } else if (body.action === 'clear_cooldown') {
+        prov.cooldown_until = null; prov.cooldown_kind = ''; prov.cooldown_reason = ''
+      } else if (body.action === 'enable') {
+        prov.is_active = true; prov.disabled_reason = ''; prov.consecutive_failures = 0
+      } else if (body.action === 'disable') {
+        prov.is_active = false; prov.disabled_reason = ''
+      } else if (body.action === 'delete') {
+        const i = providers.indexOf(prov); if (i >= 0) providers.splice(i, 1)
+      }
+      succeeded += 1
+    }
+    return json(res, 200, { requested: ids.length, succeeded, failed: [] })
+  }
   const m = p.match(/^\/api\/providers\/([^/]+)$/)
   if (m) {
     const prov = providers.find((x) => x.id === m[1])
@@ -145,6 +176,17 @@ async function handleApi(req, res) {
     if (req.method === 'PATCH') {
       patches.push({ id: prov.id, body })
       if (body.clear_cooldown === true) { prov.cooldown_until = null; prov.cooldown_kind = ''; prov.cooldown_reason = '' }
+      if (body.reset_state === true) {
+        prov.cooldown_until = null; prov.cooldown_kind = ''; prov.cooldown_reason = ''
+        prov.health_status = 'unknown'; prov.error_rate = 0; prov.consecutive_failures = 0; prov.latency_ms = 0
+        if (prov.is_active === false && prov.disabled_reason) prov.is_active = true
+        prov.disabled_reason = ''
+      }
+      if (body.is_active !== undefined) {
+        prov.is_active = body.is_active
+        prov.disabled_reason = ''
+        if (body.is_active) { prov.consecutive_failures = 0; prov.cooldown_until = null; prov.cooldown_kind = ''; prov.cooldown_reason = '' }
+      }
       for (const k of ['models', 'rate_limit_cooldown_secs', 'quota_cooldown_secs']) if (k in body) prov[k] = body[k]
       return json(res, 200, prov)
     }
@@ -275,6 +317,18 @@ function pageHelpers() {
       return b ? (b.click(), true) : false
     },
     tags: () => [...(dialog()?.querySelectorAll('button[aria-label^=\"移除 \"]') ?? [])].map((b) => (b.parentElement?.textContent ?? '').replace(/×$/u, '').trim()),
+    rowCheckbox: (name) => {
+      const cb = [...document.querySelectorAll('input[type="checkbox"]')].find((c) => c.getAttribute('aria-label') === `选择 ${name}`)
+      return cb ? (cb.click(), true) : false
+    },
+    rowNames: () => [...document.querySelectorAll('tbody tr')].map((tr) => text(tr.querySelector('td:nth-child(2) strong')).trim()).filter(Boolean),
+    setFilter: (value) => {
+      const el = document.querySelector('select[aria-label="按状态筛选"]')
+      if (!el) return false
+      Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(el, value)
+      el.dispatchEvent(new Event('change', { bubbles: true }))
+      return true
+    },
   }
 }
 
@@ -308,6 +362,10 @@ async function startBrowser() {
   session = sessionId
   cdp.listeners.push((msg) => {
     if (msg.sessionId !== session) return
+    if (msg.method === 'Page.javascriptDialogOpening') {
+      // 手动重置等动作有原生 confirm:测试里一律接受
+      cdp.send('Page.handleJavaScriptDialog', { accept: true }, session).catch(() => {})
+    }
     if (msg.method === 'Runtime.exceptionThrown') consoleErrors.push(msg.params.exceptionDetails.exception?.description ?? msg.params.exceptionDetails.text)
     if (msg.method === 'Runtime.consoleAPICalled' && msg.params.type === 'error') consoleErrors.push(msg.params.args.map((a) => a.value ?? a.description ?? '').join(' '))
   })
@@ -340,8 +398,19 @@ function netRecord() {
 }
 
 const closeDialog = async () => {
-  await evaluate(`(() => { const d = window.__smoke; return d.click('取消') || d.dialogCount() === 0 })()`)
+  // 详情弹窗没有「取消」按钮:用 Escape 关掉 Radix 对话框(有「取消」的先点)
+  if (await evaluate(`window.__smoke.dialogCount() === 0`)) return
+  await evaluate(`window.__smoke.click('取消')`)
+  await sleep(150)
+  if (await evaluate(`window.__smoke.dialogCount() === 0`)) return
+  for (const type of ['keyDown', 'keyUp']) {
+    await cmd('Input.dispatchKeyEvent', { type, key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27 })
+  }
   await sleep(200)
+  if (!(await evaluate(`window.__smoke.dialogCount() === 0`))) {
+    // 兜底:点对话框右上角的关闭按钮
+    await evaluate(`(() => { const d = [...document.querySelectorAll('[role="dialog"]')].filter((x) => x.getClientRects().length > 0).pop(); const b = d?.querySelector('button[type="button"]'); return !!d })()`)
+  }
 }
 
 // ---------- 检查 ----------
@@ -449,6 +518,64 @@ async function stepD() {
   })
 }
 
+async function stepG() {
+  await check('G. 详情页手动增删模型、重置状态、状态筛选与批量操作', async () => {
+    assert(await evaluate(`window.__smoke.rowAction('plain-channel', '详情')`), '找不到 plain-channel 行的「详情」')
+    await waitFor('详情弹窗', `window.__smoke.dialogText().includes('可用模型')`)
+    // 详情里直接手动添加模型
+    assert(await evaluate(`window.__smoke.setInput('手动添加模型名', 'manual-added')`), '找不到详情里的手动添加输入框')
+    const beforeAdd = patches.length
+    assert(await evaluate(`window.__smoke.click('添加')`), '点不到「添加」')
+    await waitFor('PATCH models(手动添加)发出', `${beforeAdd} < ${patches.length}`, { timeout: 5000 })
+    const sentAdd = patches.slice(beforeAdd).find((x) => x.id === 'p-ok' && Array.isArray(x.body.models))
+    assert(sentAdd && sentAdd.body.models.includes('manual-added'), `手动添加应写回 models:${JSON.stringify(sentAdd)}`)
+    await waitFor('详情里出现新模型', `window.__smoke.dialogText().includes('manual-added')`, { timeout: 8000 })
+    // 逐个 × 删除(详情里的行内 ×)
+    const beforeRemove = patches.length
+    assert(await evaluate(`window.__smoke.removeTag('manual-added')`), '找不到 manual-added 的 × 删除按钮')
+    await waitFor('PATCH models(删除)发出', `${beforeRemove} < ${patches.length}`, { timeout: 5000 })
+    const sentRemove = patches.slice(beforeRemove).find((x) => x.id === 'p-ok' && Array.isArray(x.body.models))
+    assert(sentRemove && !sentRemove.body.models.includes('manual-added'), `删除应写回 models:${JSON.stringify(sentRemove)}`)
+    await waitFor('详情里模型消失', `!window.__smoke.dialogText().includes('manual-added')`, { timeout: 8000 })
+    // 重置状态:confirm 自动接受 → PATCH {reset_state:true},健康回「未知」
+    const beforeReset = patches.length
+    assert(await evaluate(`window.__smoke.click('重置状态')`), '点不到「重置状态」')
+    await waitFor('PATCH reset_state 发出', `${beforeReset} < ${patches.length}`, { timeout: 5000 })
+    const sentReset = patches.slice(beforeReset).find((x) => x.id === 'p-ok' && x.body.reset_state === true)
+    assert(sentReset, `应发出 PATCH {reset_state:true},实际:${JSON.stringify(patches.slice(beforeReset))}`)
+    await waitFor('详情显示未知状态', `window.__smoke.dialogText().includes('未知')`, { timeout: 8000 })
+    await closeDialog()
+
+    // 状态筛选:重置后 plain-channel 是「未测」,cooling-channel 仍是「降级」
+    assert(await evaluate(`window.__smoke.setFilter('unknown')`), '找不到状态筛选下拉')
+    await waitFor('筛选后只剩 plain-channel', `window.__smoke.rowNames().includes('plain-channel') && !window.__smoke.rowNames().includes('cooling-channel')`, { timeout: 5000 })
+    assert(await evaluate(`window.__smoke.setFilter('all')`), '恢复筛选失败')
+    await waitFor('筛选恢复', `window.__smoke.rowNames().includes('cooling-channel') && window.__smoke.rowNames().includes('plain-channel')`, { timeout: 5000 })
+
+    // 多选批量:清除冷却 / 重置状态
+    assert(await evaluate(`window.__smoke.rowCheckbox('cooling-channel')`), '勾选不到 cooling-channel')
+    assert(await evaluate(`window.__smoke.rowCheckbox('plain-channel')`), '勾选不到 plain-channel')
+    await waitFor('批量工具栏出现', `window.__smoke.text().includes('已选 2 项')`, { timeout: 5000 })
+    const beforeClear = apiLog.length
+    assert(await evaluate(`window.__smoke.click('清除冷却')`), '点不到批量「清除冷却」')
+    await waitFor('POST bulk clear_cooldown 发出', `${beforeClear} < ${apiLog.length}`, { timeout: 5000 })
+    const clearBulk = apiLog.slice(beforeClear).find((x) => x.method === 'POST' && x.path === '/api/providers/bulk')
+    assert(clearBulk && clearBulk.body.action === 'clear_cooldown' && clearBulk.body.ids.length === 2, `批量清除冷却请求:${JSON.stringify(clearBulk)}`)
+    // 批量操作成功后会清空选择:等工具栏消失再重新勾选(避免勾到尚未清掉的选中态)
+    await waitFor('批量操作后选择清空', `!window.__smoke.text().includes('已选')`, { timeout: 5000 })
+    // 重新勾选再重置状态
+    assert(await evaluate(`window.__smoke.rowCheckbox('cooling-channel')`), '再次勾选 cooling-channel')
+    assert(await evaluate(`window.__smoke.rowCheckbox('plain-channel')`), '再次勾选 plain-channel')
+    await waitFor('批量工具栏出现', `window.__smoke.text().includes('已选 2 项')`, { timeout: 5000 })
+    const beforeBulkReset = apiLog.length
+    assert(await evaluate(`window.__smoke.click('重置状态')`), '点不到批量「重置状态」')
+    await waitFor('POST bulk reset_state 发出', `${beforeBulkReset} < ${apiLog.length}`, { timeout: 5000 })
+    const resetBulk = apiLog.slice(beforeBulkReset).find((x) => x.method === 'POST' && x.path === '/api/providers/bulk')
+    assert(resetBulk && resetBulk.body.action === 'reset_state' && resetBulk.body.ids.length === 2, `批量重置请求:${JSON.stringify(resetBulk)}`)
+    return '手动增删、重置、筛选、批量 4 项均生效'
+  })
+}
+
 async function stepE(port) {
   await openPage(port, '/models')
   await check('E. 模型页:小写 id 对上渠道原始写法', async () => {
@@ -483,6 +610,7 @@ async function main() {
   await stepB()
   await stepC()
   await stepD()
+  await stepG()
   await stepE(port)
   await check('F. 控制台无 JS / React 报错', async () => {
     assert(consoleErrors.length === 0, `控制台报错 ${consoleErrors.length} 条:${consoleErrors.slice(0, 3).join(' | ')}`)

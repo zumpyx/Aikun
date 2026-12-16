@@ -102,39 +102,61 @@ fn unauthorized() -> Response {
 // 有的填 `https://gw`,SDK 再各自拼上 `/chat/completions` 或 `/v1/chat/…`,
 // 于是同一个端点会以 `/v1/x`、`/x`、`/v1/v1/x` 三种形态打进来。之前只有
 // 精确的 `/v1/x` 能命中,其余两种直接 404。这里在路由之前把路径规范化:
-// 去掉全部前导 `/v1/` 段,再补回恰好一个 `/v1`——**只对已知代理端点改写**
-// (chat/completions、messages、responses、models、embeddings、moderations、
-// images/generations、rerank、mcp),其它路径(/api/**、前端页面、静态资源)
-// 原样放行,不会被误吸进代理面。
+// 去掉全部前导 `/v1/` 段,再补回恰好一个 `/v1`。带 `/v1` 的路径(含重复
+// `/v1`)一律归一;不带 `/v1` 的路径按 AI 接口命名空间识别(`/responses`、
+// `/messages`、`/models`、`/embeddings`、`/images/generations`、`/rerank`、
+// `/mcp/...`、`/completions`、`/audio/*`、`/files`、`/batches` …),非 AI
+// 路径(如前端页面兜底 `/definitely-not-a-route`)维持原 404,不吸进代理面;
+// 是否真的支持由代理路由与白名单决定(未知协议端点照旧 404)。
 //
-// GET 的改写额外避开浏览器导航:管理端的模型页就是 `/models`(history 路由),
-// 刷新页面时浏览器发的是 `GET /models` + `Accept: text/html` /
-// `Sec-Fetch-Mode: navigate`,这种请求要照常回落到前端;SDK 调 `GET /models`
-// 没有这些特征,才会被改写到 `/v1/models`。POST 没有页面会用到,一律改写。
+// GET 的改写额外避开浏览器导航:管理端是 hash 路由,页面入口只有 `/`,但
+// 地址栏手敲路径时浏览器发的是 `GET /x` + `Accept: text/html` /
+// `Sec-Fetch-Mode: navigate`,这种请求照常回落到前端兜底;SDK 的 GET
+// 没有这些特征,才会被改写。
 
-/// 已知代理端点(去掉 /v1 前缀后的形态)。
-const RELAY_ENDPOINTS: &[&str] = &[
-    "/chat/completions",
-    "/messages",
-    "/responses",
-    "/models",
-    "/embeddings",
-    "/moderations",
-    "/images/generations",
-    "/rerank",
-    "/mcp",
+/// 不属于代理面的顶层路径(管理面 API、前端静态资源)。
+const NON_RELAY_PREFIXES: &[&str] = &["/api/", "/static/"];
+
+/// 把请求路径规范化为代理面的规范形态;不属于代理面返回 None。
+/// 没带 `/v1` 的新路径只在这些 AI 接口命名空间下才归一到代理面。带了 `/v1`
+/// 的路径(含重复 `/v1`)不在此限——显式写给网关的代理路径一律归一。
+const RELAY_NAMESPACES: &[&str] = &[
+    "chat",
+    "completions",
+    "complete",
+    "responses",
+    "response",
+    "messages",
+    "models",
+    "embeddings",
+    "moderations",
+    "images",
+    "audio",
+    "rerank",
+    "files",
+    "batches",
+    "fine_tuning",
+    "fine-tunings",
+    "assistants",
+    "threads",
+    "uploads",
+    "vector_stores",
+    "containers",
+    "evals",
+    "realtime",
+    "conversations",
+    "mcp",
 ];
 
-/// 带子路径的代理端点前缀(`/v1/mcp/{server_key}`)。
-const RELAY_ENDPOINT_PREFIXES: &[&str] = &["/mcp/"];
-
-/// 把请求路径规范化为代理面的规范形态;不是代理端点返回 None。
+/// 把请求路径规范化为代理面的规范形态;不属于代理面返回 None。
 pub(crate) fn normalize_relay_path(path: &str) -> Option<String> {
     let mut rest = path;
+    let mut had_v1 = false;
     // 去掉前导 "/v1"(保留其后的斜杠),所以 "/v1/models" 变成 "/models",
     // "/v1/v1/models" 同样变成 "/models"。
     while rest.starts_with("/v1/") {
         rest = &rest[3..];
+        had_v1 = true;
     }
     if rest == "/v1" {
         rest = "";
@@ -143,11 +165,28 @@ pub(crate) fn normalize_relay_path(path: &str) -> Option<String> {
     if rest.len() > 1 {
         rest = rest.trim_end_matches('/');
     }
-    let hit = RELAY_ENDPOINTS.contains(&rest)
-        || RELAY_ENDPOINT_PREFIXES
-            .iter()
-            .any(|p| rest.starts_with(p) && rest.len() > p.len());
-    hit.then(|| format!("/v1{rest}"))
+    if rest.is_empty() || rest == "/" {
+        return None;
+    }
+    if NON_RELAY_PREFIXES.iter().any(|p| rest.starts_with(p)) {
+        return None;
+    }
+    // 带扩展名的静态文件请求(favicon.ico / robots.txt / …)不是代理端点
+    if rest
+        .rsplit('/')
+        .next()
+        .is_some_and(|last| last.contains('.'))
+    {
+        return None;
+    }
+    // 没带 /v1 的路径:只认 AI 接口命名空间;其它未知路径维持原 404,不吸进代理面。
+    if !had_v1 {
+        let first = rest.trim_start_matches('/').split('/').next().unwrap_or("");
+        if !RELAY_NAMESPACES.contains(&first) {
+            return None;
+        }
+    }
+    Some(format!("/v1{rest}"))
 }
 
 /// 浏览器导航(GET + 导航特征):要回落到前端页面,不做代理面改写。
@@ -406,7 +445,8 @@ impl RelayService {
 mod tests {
     use super::*;
 
-    /// 带不带 /v1、重复 /v1、末尾斜杠都归一到恰好一个 /v1 前缀。
+    /// 带不带 /v1、重复 /v1、末尾斜杠都归一到恰好一个 /v1 前缀;任何协议端点
+    /// (含 /responses、/messages、/completions、/audio/*、/files 等)都覆盖。
     #[test]
     fn relay_path_aliases_normalize_to_single_v1() {
         for (input, expected) in [
@@ -418,6 +458,10 @@ mod tests {
             ("/models/", "/v1/models"),
             ("/v1/models/", "/v1/models"),
             ("/responses", "/v1/responses"),
+            ("/v1/responses", "/v1/responses"),
+            ("/v1/v1/responses", "/v1/responses"),
+            ("/response", "/v1/response"),
+            ("/messages", "/v1/messages"),
             ("/embeddings", "/v1/embeddings"),
             ("/images/generations", "/v1/images/generations"),
             ("/moderations", "/v1/moderations"),
@@ -426,6 +470,20 @@ mod tests {
             ("/mcp/", "/v1/mcp"),
             ("/mcp/fs", "/v1/mcp/fs"),
             ("/v1/mcp/fs", "/v1/mcp/fs"),
+            // 网关暂未实现的 OpenAI 旧端点也归一(由代理白名单决定 404)
+            ("/completions", "/v1/completions"),
+            ("/audio/speech", "/v1/audio/speech"),
+            ("/files", "/v1/files"),
+            ("/batches", "/v1/batches"),
+            ("/v1/files", "/v1/files"),
+            // 路径子资源(如 /v1/responses/{id})同样归一
+            ("/responses/resp_123", "/v1/responses/resp_123"),
+            ("/v1/responses/resp_123", "/v1/responses/resp_123"),
+            ("/models/gpt-4", "/v1/models/gpt-4"),
+            ("/messages/count_tokens", "/v1/messages/count_tokens"),
+            ("/complete", "/v1/complete"),
+            ("/files/file-1", "/v1/files/file-1"),
+            ("/v1/v1/v1/files/file-1", "/v1/files/file-1"),
         ] {
             assert_eq!(
                 normalize_relay_path(input).as_deref(),
@@ -435,31 +493,35 @@ mod tests {
         }
     }
 
-    /// 非代理端点一律不改写:管理面 API、前端页面路由、静态资源、未知路径。
+    /// 不属于代理面的路径不改写:根、管理面 API、前端页面兜底、静态资源/文件;
+    /// 空路径与 v1 自身也交回原路由。
     #[test]
     fn relay_path_aliases_leave_other_paths_alone() {
         for path in [
             "/",
+            "/v1",
+            "/v1/",
             "/api/providers",
             "/api/models/prices",
             "/v1/api/providers",
             "/static/js/app.js",
+            "/v1/static/js/app.js",
+            "/favicon.ico",
+            "/robots.txt",
+            "/docs/foo.md",
+            // 非 AI 命名空间的未知路径维持 404(不吸进代理面)
+            "/definitely-not-a-route",
             "/providers",
             "/wallet",
             "/docs",
-            "/v1",
-            "/v1/",
             "/v1beta/chat/completions",
-            "/v1/files",
-            "/files",
-            "/completions",
-            "/chat/completions/extra",
         ] {
             assert!(normalize_relay_path(path).is_none(), "path={path}");
         }
     }
 
-    /// 浏览器导航(管理端模型页就是 /models)不改写;SDK 的 GET /models 改写。
+    /// 浏览器导航(GET + Accept: text/html / Sec-Fetch-Mode: navigate)不改写;
+    /// SDK 的 GET /models 改写。
     #[test]
     fn browser_navigation_is_not_rewritten() {
         let nav = Request::builder()

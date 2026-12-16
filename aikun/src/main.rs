@@ -1728,6 +1728,7 @@ impl providers_port::ProviderStore for PgProviderStore {
             rate_limit_cooldown_secs: patch.rate_limit_cooldown_secs,
             quota_cooldown_secs: patch.quota_cooldown_secs,
             clear_cooldown: patch.clear_cooldown,
+            reset_state: patch.reset_state,
         };
         match self.store.channels.apply_provider_patch(id, stored).await {
             Ok(Some(_)) => Ok(1),
@@ -2575,6 +2576,7 @@ async fn minimax_account_info(
                 rate_limit_cooldown_secs: None,
                 quota_cooldown_secs: None,
                 clear_cooldown: false,
+                reset_state: false,
             };
             let _ = state.store.channels.update_provider(&id, patch).await;
         }

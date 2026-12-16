@@ -27,7 +27,7 @@ export default function Docs() {
         <CardHeader><CardTitle>AI 代理 — OpenAI 兼容接口</CardTitle></CardHeader>
         <CardContent className="space-y-2">
           <p className="text-sm text-muted-foreground">与 OpenAI API 格式完全兼容，可用任何 OpenAI SDK 直接调用。支持流式（stream: true）。同一把密钥请求同一个模型时固定走同一个渠道，这个渠道失败后才会切换。</p>
-          <p className="text-sm text-muted-foreground">路径里的 <code>/v1</code> 可带可不带：<code>/v1/chat/completions</code>、<code>/chat/completions</code>、<code>/v1/v1/chat/completions</code> 是同一个端点（Anthropic / Responses / 透传端点同理），base_url 填法不会导致 404。模型名一律小写对外（<code>GET /v1/models</code> 列出的就是可直接填写的 id），请求时大小写不敏感。</p>
+          <p className="text-sm text-muted-foreground">路径里的 <code>/v1</code> 可带可不带：<code>/v1/chat/completions</code>、<code>/chat/completions</code>、<code>/v1/v1/chat/completions</code> 是同一个端点，Responses、Messages、models、embeddings、images、rerank、mcp 以及任何其它协议端点都同理（除管理面 <code>/api</code> 与静态资源外，重复 / 缺失的 <code>/v1</code> 都会自动归一），base_url 填法不会导致 404。模型名一律小写对外（<code>GET /v1/models</code> 列出的就是可直接填写的 id），请求时大小写不敏感。</p>
           <h3 className="pt-2 font-semibold">Chat Completions</h3>
           <CodeBlock>{`POST ${baseUrl}/v1/chat/completions
 Authorization: Bearer sk-...

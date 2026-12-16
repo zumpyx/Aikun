@@ -109,6 +109,59 @@ async fn relay_endpoints_accept_path_aliases() {
         .await
         .unwrap();
     assert_eq!(resp.status(), 401, "不带 key 的别名请求应 401");
+
+    // 通用归一:除 /api、/static 外,任何协议端点(含 /responses 与尚未实现的
+    // 旧端点)带/不带/重复 /v1 都先进代理面鉴权;未带 key → 401。
+    for path in [
+        "/responses",
+        "/v1/responses",
+        "/v1/v1/responses",
+        "/messages",
+        "/v1/messages",
+        "/embeddings",
+        "/moderations",
+        "/images/generations",
+        "/rerank",
+        "/mcp/fs",
+        "/completions",
+        "/audio/speech",
+        "/files",
+        "/batches",
+        "/response",
+        "/v1/response",
+        "/v1/responses/resp_123",
+    ] {
+        let resp = app
+            .client()
+            .post(format!("{}{path}", app.base))
+            .json(&json!({"model": "gpt-4"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 401, "{path} 应进代理鉴权");
+    }
+    // 带 key 时:未实现的端点照旧 404(归一不等于实现)
+    for path in ["/response", "/completions", "/files"] {
+        let resp = app
+            .client()
+            .post(format!("{}{path}", app.base))
+            .bearer_auth(&user.api_key)
+            .json(&json!({"model": "gpt-4"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 404, "{path} 未实现,应 404");
+    }
+    // 管理面与静态资源不参与归一
+    assert_eq!(
+        app.client()
+            .get(format!("{}/api/providers", app.base))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
 }
 
 /// 浏览器导航(GET + Accept: text/html / Sec-Fetch-Mode: navigate)不做别名改写:

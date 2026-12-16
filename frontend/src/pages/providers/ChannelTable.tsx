@@ -22,14 +22,22 @@ export function StatusBadge({ p }: { p: ProviderDetail }) {
   const tone = p.health_status === 'healthy' ? 'success' : p.health_status === 'degraded' ? 'warn' : p.health_status === 'down' ? 'destructive' : 'muted'
   // 限流/额度不足的临时冷却与禁用是两套状态:渠道仍启用,只是到期前不参与选路
   const cooling = coolingDown(p)
+  const failures = p.consecutive_failures ?? 0
+  const errRate = typeof p.error_rate === 'number' ? `${(p.error_rate * 100).toFixed(1)}%` : '-'
+  const tip = [
+    p.disabled_reason || '',
+    `连败 ${failures} · 错误率 ${errRate}`,
+    p.last_health_check ? `最后检查 ${new Date(p.last_health_check).toLocaleString('zh-CN', { hour12: false })}` : '',
+  ].filter(Boolean).join('\n')
   return (
-    <span className="inline-flex flex-wrap gap-1">
-      <Badge tone={tone} title={p.disabled_reason ?? ''}>{healthLabel(p.health_status)}</Badge>
+    <span className="inline-flex flex-wrap gap-1" title={tip}>
+      <Badge tone={tone}>{healthLabel(p.health_status)}</Badge>
       {cooling && (
         <Badge tone="warn" title={`${p.cooldown_reason ?? ''}${p.cooldown_reason ? '\n' : ''}到期自动恢复`}>
           {cooldownLabel(p.cooldown_kind)}冷却至 {cooldownEnd(p.cooldown_until!)}
         </Badge>
       )}
+      {failures > 0 && !cooling && <Badge tone="muted">连败 {failures}</Badge>}
     </span>
   )
 }
