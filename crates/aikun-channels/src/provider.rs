@@ -70,6 +70,9 @@ pub struct Provider {
     /// 冷却原因(给管理端展示)。
     #[serde(default)]
     pub cooldown_reason: String,
+    /// 连续限流/额度冷却失败次数(决定退避时长;成功 / 手动恢复清零)。
+    #[serde(default)]
+    pub cooldown_failures: i32,
     /// 每渠道限流冷却时长(秒);0 = 使用全局默认。
     #[serde(default)]
     pub rate_limit_cooldown_secs: i32,
@@ -257,6 +260,7 @@ pub(crate) mod tests {
             cooldown_until: None,
             cooldown_kind: String::new(),
             cooldown_reason: String::new(),
+            cooldown_failures: 0,
             rate_limit_cooldown_secs: 0,
             quota_cooldown_secs: 0,
             daily_token_budget: 0,

@@ -121,6 +121,11 @@ pub const MIGRATIONS: &[(i32, &str, &str)] = &[
         "0004_provider_budgets",
         include_str!("migrations/0004_provider_budgets.sql"),
     ),
+    (
+        5,
+        "0005_cooldown_backoff",
+        include_str!("migrations/0005_cooldown_backoff.sql"),
+    ),
 ];
 
 /// 本程序支持的最高 schema 版本(最后一个迁移的版本号)。

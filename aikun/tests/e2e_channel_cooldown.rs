@@ -59,6 +59,14 @@ fn cooldown_secs_left(p: &Value) -> i64 {
     (until - Utc::now()).num_seconds()
 }
 
+fn cooldown_secs_left_f(p: &Value) -> f64 {
+    let until = p["cooldown_until"].as_str().expect("cooldown_until");
+    let until = DateTime::parse_from_rfc3339(until)
+        .expect("cooldown_until 是 RFC3339")
+        .with_timezone(&Utc);
+    (until - Utc::now()).num_milliseconds() as f64 / 1000.0
+}
+
 async fn setup(env: &[(&str, &str)]) -> (MockUpstream, TestApp, common::TestUser, String) {
     let mock = MockUpstream::start().await;
     let app = TestApp::spawn_with_env(env).await;
@@ -143,6 +151,104 @@ async fn rate_limit_cools_channel_down_and_recovers_automatically() {
         resp.text().await.unwrap_or_default()
     );
     assert_eq!(chat_hits(&mock), 2);
+}
+
+/// 连续限流失败:前 5 次保持基础冷却;第 6 次起等待翻倍(基 1 秒 → 2 秒),
+/// 手动解除冷却会清零连续失败计数,下一次失败回到 1 秒。
+#[tokio::test]
+async fn consecutive_rate_limit_failures_back_off_and_manual_clear_resets() {
+    let (mock, app, user, pid) = setup(&[("AIKUN_RATE_LIMIT_COOLDOWN_SECS", "1")]).await;
+    let mut prev_until: Option<String> = None;
+
+    for i in 1..=5 {
+        let hits_before = chat_hits(&mock);
+        mock.push_json(
+            429,
+            json!({"error": {"message": "rate limit exceeded", "type": "rate_limit_error"}}),
+        );
+        let resp = chat(&app, &user.api_key).await;
+        assert_eq!(resp.status(), 429, "第 {i} 次应拿到上游 429");
+        assert_eq!(chat_hits(&mock), hits_before + 1, "第 {i} 次应实际打到上游");
+        let prev = prev_until.clone();
+        let p = app
+            .wait_admin(
+                &format!("/api/providers/{pid}"),
+                Duration::from_secs(5),
+                |p| {
+                    p["cooldown_kind"] == "rate_limit"
+                        && p["cooldown_until"]
+                            .as_str()
+                            .is_some_and(|u| Some(u) != prev.as_deref())
+                },
+            )
+            .await;
+        prev_until = p["cooldown_until"].as_str().map(str::to_string);
+        let left = cooldown_secs_left_f(&p);
+        assert!(
+            left <= 1.5,
+            "连续第 {i} 次(未超过 5 次)应保持基础 1 秒,实际剩余 {left:.2}s"
+        );
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+    }
+
+    // 第 6 次:1s 基础等待翻倍为 2s
+    let hits_before = chat_hits(&mock);
+    mock.push_json(
+        429,
+        json!({"error": {"message": "rate limit exceeded", "type": "rate_limit_error"}}),
+    );
+    let resp = chat(&app, &user.api_key).await;
+    assert_eq!(resp.status(), 429);
+    assert_eq!(chat_hits(&mock), hits_before + 1);
+    let prev = prev_until.clone();
+    let p = app
+        .wait_admin(
+            &format!("/api/providers/{pid}"),
+            Duration::from_secs(5),
+            |p| {
+                p["cooldown_kind"] == "rate_limit"
+                    && p["cooldown_until"]
+                        .as_str()
+                        .is_some_and(|u| Some(u) != prev.as_deref())
+            },
+        )
+        .await;
+    prev_until = p["cooldown_until"].as_str().map(str::to_string);
+    let left = cooldown_secs_left_f(&p);
+    assert!(
+        left > 1.5 && left <= 2.5,
+        "第 6 次失败应把基础 1 秒翻倍到 2 秒,实际剩余 {left:.2}s"
+    );
+
+    // 手动解除冷却 = 重新计时:下一次失败回到基础 1 秒(否则按第 7 次为 4 秒)
+    let cleared = patch_provider(&app, &pid, json!({"clear_cooldown": true})).await;
+    assert!(cleared["cooldown_until"].is_null(), "{cleared}");
+    let hits_before = chat_hits(&mock);
+    mock.push_json(
+        429,
+        json!({"error": {"message": "rate limit exceeded", "type": "rate_limit_error"}}),
+    );
+    let resp = chat(&app, &user.api_key).await;
+    assert_eq!(resp.status(), 429);
+    assert_eq!(chat_hits(&mock), hits_before + 1);
+    let prev = prev_until.clone();
+    let p = app
+        .wait_admin(
+            &format!("/api/providers/{pid}"),
+            Duration::from_secs(5),
+            |p| {
+                p["cooldown_kind"] == "rate_limit"
+                    && p["cooldown_until"]
+                        .as_str()
+                        .is_some_and(|u| Some(u) != prev.as_deref())
+            },
+        )
+        .await;
+    let left = cooldown_secs_left_f(&p);
+    assert!(
+        left < 1.6,
+        "手动解除冷却后计数应清零,下一次回到 1 秒,实际剩余 {left:.2}s"
+    );
 }
 
 /// 上游给了 Retry-After 就按它冷却(优先于渠道覆盖与全局默认)。

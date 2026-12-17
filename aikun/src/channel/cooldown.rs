@@ -209,7 +209,29 @@ pub fn is_active(provider: &Provider) -> bool {
         .is_some_and(|until| until.with_timezone(&Utc) > Utc::now())
 }
 
-/// 记录一次冷却:立即镜像到拓扑快照,落库在后台任务完成。
+/// 连续失败超过这个次数后开始指数退避(第 6 次起翻倍)。
+pub const FAILURE_BACKOFF_AFTER: i32 = 5;
+
+/// 连续第 `failures` 次限流/额度失败时的冷却秒数:前 5 次用本次基础等待,
+/// 第 6 次起每次翻倍,封顶 [`MAX_COOLDOWN_SECS`](24 小时)。
+/// `failures` 是本次失败后的累计值(第 6 次失败 = 6)。
+pub fn backoff_secs(base_secs: u64, failures: i32) -> u64 {
+    let mut secs = base_secs.clamp(1, MAX_COOLDOWN_SECS);
+    let extra = failures.saturating_sub(FAILURE_BACKOFF_AFTER);
+    if extra <= 0 {
+        return secs;
+    }
+    for _ in 0..extra {
+        secs = secs.saturating_mul(2);
+        if secs >= MAX_COOLDOWN_SECS {
+            return MAX_COOLDOWN_SECS;
+        }
+    }
+    secs
+}
+
+/// 记录一次失败驱动的冷却(排队):按本次基础时长计算退避并递增连续失败
+/// 计数。立即镜像到拓扑快照,落库在后台任务完成。
 /// 调用方负责决定是否还要记 EMA/请求日志;这里只处理冷却状态。
 pub fn spawn_apply(
     state: &AppState,
@@ -226,7 +248,48 @@ pub fn spawn_apply(
         retry_after,
     );
     let until = Utc::now() + Duration::seconds(secs as i64);
-    spawn_apply_until(state, provider, kind, until, reason);
+    spawn_apply_failure_until(state, provider, kind, until, reason);
+}
+
+/// 失败驱动的冷却(上游 429 / 额度不足 / 排队):在本次基础等待上应用连续
+/// 失败退避,并把计数写回库与拓扑快照。只有真实请求的失败路径应调用本函数;
+/// 容量耗尽等主动冷却用 [`spawn_apply_until`],不增加计数。
+pub fn spawn_apply_failure_until(
+    state: &AppState,
+    provider: &Provider,
+    kind: CooldownKind,
+    until: DateTime<Utc>,
+    reason: String,
+) {
+    let now = Utc::now();
+    let cap = now + Duration::seconds(MAX_COOLDOWN_SECS as i64);
+    let base_until = until.min(cap);
+    if base_until <= now {
+        return;
+    }
+    let base_secs = (base_until - now).num_seconds().max(1) as u64;
+    let failures = provider.cooldown_failures.saturating_add(1).max(1);
+    let secs = backoff_secs(base_secs, failures);
+    let mut target = now + Duration::seconds(secs as i64);
+    // 并发失败 / 已有冷却时不要把截止时间改短。
+    if let Some(existing) = provider
+        .cooldown_until
+        .as_deref()
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|t| t.with_timezone(&Utc))
+        .filter(|t| *t > now)
+        && existing > target
+    {
+        target = existing;
+    }
+    apply_cooldown(
+        state,
+        provider,
+        kind,
+        target.min(cap),
+        reason,
+        Some(failures),
+    );
 }
 
 /// 只知道 provider_id 的冷却入口(流式排队收尾等拿不到 Provider 引用的
@@ -269,6 +332,7 @@ fn spawn_apply_fallback(
         Some(until_str.clone()),
         kind_str,
         &reason,
+        None,
     );
     info!(
         "Channel {provider_id} entered cooldown: kind={} until={} ({}s) reason={}",
@@ -280,7 +344,7 @@ fn spawn_apply_fallback(
     tokio::spawn(async move {
         if let Err(e) = store
             .channels
-            .set_provider_cooldown(&provider_id, &kind_owned, until, &reason)
+            .set_provider_cooldown(&provider_id, &kind_owned, until, &reason, None)
             .await
         {
             warn!("persist cooldown failed for provider {provider_id}: {e}");
@@ -288,14 +352,26 @@ fn spawn_apply_fallback(
     });
 }
 
-/// 按明确的到期时间记录冷却(上游给出了 reset 时间时用)。到期时间夹在
-/// 「现在」与「现在 + MAX_COOLDOWN_SECS」之间;已过期则忽略。
+/// 按明确的到期时间记录主动冷却(容量耗尽等,不是失败驱动)。到期时间夹在
+/// 「现在」与「现在 + MAX_COOLDOWN_SECS」之间;已过期则忽略。不改变连续
+/// 失败计数(失败计数只在 [`spawn_apply_failure_until`] 递增)。
 pub fn spawn_apply_until(
     state: &AppState,
     provider: &Provider,
     kind: CooldownKind,
     until: DateTime<Utc>,
     reason: String,
+) {
+    apply_cooldown(state, provider, kind, until, reason, None);
+}
+
+fn apply_cooldown(
+    state: &AppState,
+    provider: &Provider,
+    kind: CooldownKind,
+    until: DateTime<Utc>,
+    reason: String,
+    failures: Option<i32>,
 ) {
     let now = Utc::now();
     let cap = now + Duration::seconds(MAX_COOLDOWN_SECS as i64);
@@ -312,18 +388,25 @@ pub fn spawn_apply_until(
         Some(until_str.clone()),
         kind_str,
         &reason,
+        failures,
     );
-    info!(
-        "Channel {} ({}) entered cooldown: kind={} until={} ({}s) reason={}",
-        provider.name, provider.id, kind_str, until_str, secs, reason
-    );
+    match failures {
+        Some(n) => info!(
+            "Channel {} ({}) entered cooldown: kind={} until={} ({}s, 连续失败 {} 次) reason={}",
+            provider.name, provider.id, kind_str, until_str, secs, n, reason
+        ),
+        None => info!(
+            "Channel {} ({}) entered cooldown: kind={} until={} ({}s) reason={}",
+            provider.name, provider.id, kind_str, until_str, secs, reason
+        ),
+    }
     let store = state.store.clone();
     let provider_id = provider.id.clone();
     let kind_owned = kind_str.to_string();
     tokio::spawn(async move {
         if let Err(e) = store
             .channels
-            .set_provider_cooldown(&provider_id, &kind_owned, until, &reason)
+            .set_provider_cooldown(&provider_id, &kind_owned, until, &reason, failures)
             .await
         {
             warn!("persist cooldown failed for provider {provider_id}: {e}");
@@ -369,6 +452,7 @@ mod tests {
             cooldown_until: None,
             cooldown_kind: String::new(),
             cooldown_reason: String::new(),
+            cooldown_failures: 0,
             rate_limit_cooldown_secs: rate,
             quota_cooldown_secs: quota,
             daily_token_budget: 0,
@@ -454,6 +538,24 @@ mod tests {
             effective_secs(CooldownKind::RateLimit, &p, 300, 600, Some(10_000_000)),
             MAX_COOLDOWN_SECS
         );
+    }
+
+    #[test]
+    fn backoff_doubles_after_five_consecutive_failures_and_caps_at_24h() {
+        // 前 5 次保持基础等待(例如 Kimi 的 Retry-After 29 秒)
+        for failures in 1..=5 {
+            assert_eq!(backoff_secs(29, failures), 29, "第 {failures} 次不应退避");
+        }
+        // 第 6 次起每次翻倍
+        assert_eq!(backoff_secs(29, 6), 58);
+        assert_eq!(backoff_secs(29, 7), 116);
+        assert_eq!(backoff_secs(29, 8), 232);
+        // 封顶 24 小时
+        assert_eq!(backoff_secs(29, 20), MAX_COOLDOWN_SECS);
+        assert_eq!(backoff_secs(1, 100), MAX_COOLDOWN_SECS);
+        // 基础等待本身超过上限时也夹到 24 小时
+        assert_eq!(backoff_secs(MAX_COOLDOWN_SECS + 1, 1), MAX_COOLDOWN_SECS);
+        assert_eq!(backoff_secs(0, 1), 1);
     }
 
     #[test]

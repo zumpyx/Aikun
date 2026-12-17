@@ -364,7 +364,7 @@ pub(crate) async fn single_attempt(
         if let Some(t) = header_exhaustion.as_ref().and_then(|e| e.until) {
             until = until.max(t);
         }
-        crate::channel::cooldown::spawn_apply_until(state, provider, kind, until, reason);
+        crate::channel::cooldown::spawn_apply_failure_until(state, provider, kind, until, reason);
         if status == 403 {
             // 额度类 403 误触「401/403 立即禁用」是旧行为的风险点;按
             // 上游故障只记 EMA、不计连败(0 + count=false 不累加),不禁用。
@@ -512,7 +512,7 @@ fn sent_failure_cooldown(
         status,
         log_message.clone().unwrap_or_default()
     );
-    crate::channel::cooldown::spawn_apply_until(state, provider, kind, until, reason);
+    crate::channel::cooldown::spawn_apply_failure_until(state, provider, kind, until, reason);
     if status == 403 {
         spawn_record_failure_with_reason(
             state.store.clone(),

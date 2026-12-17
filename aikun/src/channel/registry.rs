@@ -259,12 +259,21 @@ impl TopologySnapshot {
         until: Option<String>,
         kind: &str,
         reason: &str,
+        failures: Option<i32>,
     ) {
         self.with_provider_mut(provider_id, |p| {
             p.cooldown_until = until;
             p.cooldown_kind = kind.to_string();
             p.cooldown_reason = reason.to_string();
+            if let Some(n) = failures {
+                p.cooldown_failures = n;
+            }
         });
+    }
+
+    /// 成功请求清零连续冷却失败次数(库内 `record_attempt` 同口径)。
+    pub(crate) fn reset_cooldown_failures(&self, provider_id: &str) {
+        self.with_provider_mut(provider_id, |p| p.cooldown_failures = 0);
     }
 
     /// 在写锁内定位并修改单条渠道(条目 Vec 独占持有,闭包内可变借用)。
@@ -391,6 +400,7 @@ mod tests {
                 cooldown_until: None,
                 cooldown_kind: String::new(),
                 cooldown_reason: String::new(),
+                cooldown_failures: 0,
                 rate_limit_cooldown_secs: 0,
                 quota_cooldown_secs: 0,
                 daily_token_budget: 0,
@@ -453,6 +463,7 @@ mod tests {
                 cooldown_until: None,
                 cooldown_kind: String::new(),
                 cooldown_reason: String::new(),
+                cooldown_failures: 0,
                 rate_limit_cooldown_secs: 0,
                 quota_cooldown_secs: 0,
                 daily_token_budget: 0,
@@ -506,6 +517,7 @@ mod tests {
             cooldown_until: None,
             cooldown_kind: String::new(),
             cooldown_reason: String::new(),
+            cooldown_failures: 0,
             rate_limit_cooldown_secs: 0,
             quota_cooldown_secs: 0,
             daily_token_budget: 0,
@@ -587,6 +599,7 @@ mod tests {
             cooldown_until: None,
             cooldown_kind: String::new(),
             cooldown_reason: String::new(),
+            cooldown_failures: 0,
             rate_limit_cooldown_secs: 0,
             quota_cooldown_secs: 0,
             daily_token_budget: 0,
@@ -658,6 +671,7 @@ mod tests {
                 cooldown_until: None,
                 cooldown_kind: String::new(),
                 cooldown_reason: String::new(),
+                cooldown_failures: 0,
                 rate_limit_cooldown_secs: 0,
                 quota_cooldown_secs: 0,
                 daily_token_budget: 0,
@@ -716,6 +730,7 @@ mod tests {
             cooldown_until: None,
             cooldown_kind: String::new(),
             cooldown_reason: String::new(),
+            cooldown_failures: 0,
             rate_limit_cooldown_secs: 0,
             quota_cooldown_secs: 0,
             daily_token_budget: 0,
@@ -766,7 +781,7 @@ mod tests {
 
         // 冷却镜像:set 后条目带截止时间与原因;清除后恢复
         let until = (chrono::Utc::now() + chrono::Duration::seconds(60)).to_rfc3339();
-        snap.set_cooldown("a", Some(until.clone()), "rate_limit", "上游 429");
+        snap.set_cooldown("a", Some(until.clone()), "rate_limit", "上游 429", Some(3));
         let entries = snap.entries();
         assert_eq!(
             entries[0].provider.cooldown_until.as_deref(),
@@ -776,7 +791,7 @@ mod tests {
         assert_eq!(entries[0].provider.cooldown_reason, "上游 429");
         assert!(crate::channel::cooldown::is_active(&entries[0].provider));
         drop(entries);
-        snap.set_cooldown("a", None, "", "");
+        snap.set_cooldown("a", None, "", "", None);
         let entries = snap.entries();
         assert!(entries[0].provider.cooldown_until.is_none());
         assert!(!crate::channel::cooldown::is_active(&entries[0].provider));

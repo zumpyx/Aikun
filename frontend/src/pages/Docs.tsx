@@ -201,7 +201,7 @@ Content-Type: application/json
         <CardHeader><CardTitle>响应缓存与渠道容量(管理端)</CardTitle></CardHeader>
         <CardContent className="space-y-2">
           <p className="text-sm text-muted-foreground">响应缓存只作用于非流式成功响应(带 tools 或多模态图片、请求头 <code>Cache-Control: no-cache / no-store</code> 会跳过)。管理端「数据总览 → 响应缓存」可切换 <code>off</code> / <code>deterministic</code>(仅 <code>temperature=0</code>)/ <code>always</code> 与 TTL,保存后立即生效、重启后保留,并显示命中率等统计;命中时响应头带 <code>x-aikun-cache: HIT</code>,未命中带 <code>MISS</code>。</p>
-          <p className="text-sm text-muted-foreground">渠道容量来自三处:上游响应的 <code>x-ratelimit-*</code> / <code>anthropic-ratelimit-*</code> 头、订阅渠道的账号额度快照、渠道表单里的每日 / 每月 Token 预算。「渠道 → 详情」的「容量 / 消耗」显示剩余量、今日 / 本月用量、消耗速率与预计耗尽时间。剩余偏低时该渠道自动降权、其它渠道优先;明确耗尽(rate-limit remaining=0、额度 0、预算用尽)时冷却到 reset 时间。限流、额度不足与平台排队不会重试同一渠道,而是立刻切换。</p>
+          <p className="text-sm text-muted-foreground">渠道容量来自三处:上游响应的 <code>x-ratelimit-*</code> / <code>anthropic-ratelimit-*</code> 头、订阅渠道的账号额度快照、渠道表单里的每日 / 每月 Token 预算。「渠道 → 详情」的「容量 / 消耗」显示剩余量、今日 / 本月用量、消耗速率与预计耗尽时间。剩余偏低时该渠道自动降权、其它渠道优先;明确耗尽(rate-limit remaining=0、额度 0、预算用尽)时冷却到 reset 时间。限流、额度不足与平台排队不会重试同一渠道,而是立刻切换。同一渠道连续冷却失败超过 5 次后,等待时间从第 6 次起逐次翻倍、最长 24 小时;成功请求、手动启用、解除冷却或重置状态会清零重新计时(冷却到期自动恢复不清零)。</p>
           <p className="text-sm text-muted-foreground">订阅渠道的账号信息与额度快照由后台自动刷新(默认每渠道约 5 分钟,确定性错峰、两次刷新至少间隔 1.5 秒、失败指数退避、全局单并发);渠道详情打开自动读取并定时轮询,不需要每次点「重新获取」。自动刷新不会覆盖渠道模型清单:上游目录里未加入渠道的模型只在详情里提醒,点「查看并同步」由你勾选确认;手动「获取模型 / 重新获取」仍会把上游目录同步回渠道。</p>
           <p className="text-sm text-muted-foreground">渠道列表的「用量 / 余量」列汇总显示账号额度、今日预算与低余量/耗尽提示;模型页的健康矩阵以每条模型近期实测为准(渠道级健康探测不会掩盖单个模型失败)。渠道列表、仪表盘与模型页会定时自动刷新,后台健康探测、冷却、账号信息与模型实测结果无需手动刷新页面;涉及前端资源更新的部署,浏览器标签页需刷新一次。</p>
         </CardContent>

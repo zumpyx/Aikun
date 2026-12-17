@@ -322,7 +322,11 @@ async fn record_outcome(
     // EMA 事实镜像到拓扑快照(同公式)。
     let snap = registry::shared().cached();
     match result {
-        AttemptResult::Success => snap.mirror_request_result(provider_id, latency_ms, true),
+        AttemptResult::Success => {
+            snap.mirror_request_result(provider_id, latency_ms, true);
+            // 成功即清零连续限流/额度冷却失败计数(库内 record_attempt 同口径)。
+            snap.reset_cooldown_failures(provider_id);
+        }
         AttemptResult::UpstreamFailure { .. } => {
             snap.mirror_request_result(provider_id, latency_ms, false)
         }
@@ -587,6 +591,7 @@ mod tests {
             cooldown_until: None,
             cooldown_kind: String::new(),
             cooldown_reason: String::new(),
+            cooldown_failures: 0,
             rate_limit_cooldown_secs: 0,
             quota_cooldown_secs: 0,
             daily_token_budget: 0,

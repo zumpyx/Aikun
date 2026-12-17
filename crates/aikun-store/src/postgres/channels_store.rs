@@ -170,12 +170,15 @@ pub trait ChannelStore: Send + Sync {
 
     /// 写入渠道冷却(限流 / 额度不足)。只改冷却运行态,不改 is_active;
     /// 恒 bump updated_at,让拓扑快照下一请求重建。到期后选路自动恢复。
+    /// `cooldown_failures`: `Some(n)` 同时写入连续失败次数(失败驱动冷却);
+    /// `None` 保持现值(容量耗尽等主动冷却不改退避计数)。
     async fn set_provider_cooldown(
         &self,
         id: &str,
         kind: &str,
         until: chrono::DateTime<chrono::Utc>,
         reason: &str,
+        cooldown_failures: Option<i32>,
     ) -> Result<(), StoreError>;
 
     /// 手动解除冷却(管理端);恒 bump updated_at。
@@ -642,6 +645,7 @@ impl PgChannels {
             sets.set_literal("cooldown_until = NULL");
             sets.set_literal("cooldown_kind = ''");
             sets.set_literal("cooldown_reason = ''");
+            sets.set_literal("cooldown_failures = 0");
         }
     }
 
@@ -654,6 +658,7 @@ impl PgChannels {
         sets.set_literal("cooldown_until = NULL");
         sets.set_literal("cooldown_kind = ''");
         sets.set_literal("cooldown_reason = ''");
+        sets.set_literal("cooldown_failures = 0");
         sets.set_literal("disabled_reason = ''");
         sets.set_literal("consecutive_failures = 0");
         sets.set_literal("error_rate = 0");
@@ -759,6 +764,7 @@ fn provider_from_row(row: &Row) -> Result<Provider, tokio_postgres::Error> {
         cooldown_until: opt_stamp(row, "cooldown_until")?,
         cooldown_kind: row.try_get("cooldown_kind")?,
         cooldown_reason: row.try_get("cooldown_reason")?,
+        cooldown_failures: row.try_get("cooldown_failures")?,
         rate_limit_cooldown_secs: row.try_get("rate_limit_cooldown_secs")?,
         quota_cooldown_secs: row.try_get("quota_cooldown_secs")?,
         daily_token_budget: row.try_get("daily_token_budget")?,
@@ -1164,6 +1170,7 @@ impl ChannelStore for PgChannels {
             sets.set_literal("cooldown_until = NULL");
             sets.set_literal("cooldown_kind = ''");
             sets.set_literal("cooldown_reason = ''");
+            sets.set_literal("cooldown_failures = 0");
         }
         if patch.reset_state {
             Self::apply_reset_state(&mut sets);
@@ -1270,6 +1277,7 @@ impl ChannelStore for PgChannels {
         kind: &str,
         until: chrono::DateTime<chrono::Utc>,
         reason: &str,
+        cooldown_failures: Option<i32>,
     ) -> Result<(), StoreError> {
         let now = Utc::now();
         self.pool
@@ -1280,9 +1288,10 @@ impl ChannelStore for PgChannels {
                      cooldown_until = $2::timestamptz,
                      cooldown_kind = $3,
                      cooldown_reason = $4,
+                     cooldown_failures = COALESCE($6::int4, cooldown_failures),
                      updated_at = $5
                  WHERE id = $1",
-                &[&id, &until, &kind, &reason, &now],
+                &[&id, &until, &kind, &reason, &now, &cooldown_failures],
             )
             .await?;
         Ok(())
@@ -1298,6 +1307,7 @@ impl ChannelStore for PgChannels {
                      cooldown_until = NULL,
                      cooldown_kind = '',
                      cooldown_reason = '',
+                     cooldown_failures = 0,
                      updated_at = $2
                  WHERE id = $1",
                 &[&id, &now],
@@ -1352,6 +1362,7 @@ impl ChannelStore for PgChannels {
                      cooldown_until = NULL,
                      cooldown_kind = '',
                      cooldown_reason = '',
+                     cooldown_failures = 0,
                      last_health_check = $2,
                      updated_at = $2
                  WHERE id = $1 AND is_active = false AND disabled_reason <> ''",
@@ -1566,6 +1577,10 @@ impl ChannelStore for PgChannels {
                          WHEN $3::text = 'success' THEN 0
                          WHEN $3::text = 'upstream_failure' AND $4::boolean THEN consecutive_failures + 1
                          ELSE consecutive_failures
+                     END,
+                     cooldown_failures = CASE
+                         WHEN $3::text = 'success' THEN 0
+                         ELSE cooldown_failures
                      END,
                      health_status = CASE
                          WHEN $3::text = 'client_error' THEN health_status
@@ -1794,6 +1809,7 @@ impl ChannelStore for PgChannels {
             sets.set_literal("cooldown_until = NULL");
             sets.set_literal("cooldown_kind = ''");
             sets.set_literal("cooldown_reason = ''");
+            sets.set_literal("cooldown_failures = 0");
         }
         if patch.reset_state {
             Self::apply_reset_state(&mut sets);
@@ -2630,7 +2646,7 @@ mod tests {
             .unwrap();
         let until = Utc::now() + chrono::Duration::seconds(300);
         store
-            .set_provider_cooldown(&p.id, "rate_limit", until, "上游返回 429")
+            .set_provider_cooldown(&p.id, "rate_limit", until, "上游返回 429", None)
             .await
             .unwrap();
         let row = store.get_provider(&p.id).await.unwrap().unwrap();
@@ -2659,7 +2675,7 @@ mod tests {
         );
         let past = Utc::now() - chrono::Duration::seconds(5);
         store
-            .set_provider_cooldown(&p.id, "quota", past, "额度不足")
+            .set_provider_cooldown(&p.id, "quota", past, "额度不足", None)
             .await
             .unwrap();
         let later = (Utc::now() + chrono::Duration::seconds(1)).to_rfc3339();
@@ -2677,7 +2693,7 @@ mod tests {
 
         // 手动解除(PATCH clear_cooldown)与每渠道时长覆盖
         store
-            .set_provider_cooldown(&p.id, "quota", until, "额度不足")
+            .set_provider_cooldown(&p.id, "quota", until, "额度不足", None)
             .await
             .unwrap();
         let row = store
@@ -2702,7 +2718,7 @@ mod tests {
 
         // 重新启用顺带清冷却
         store
-            .set_provider_cooldown(&p.id, "rate_limit", until, "上游返回 429")
+            .set_provider_cooldown(&p.id, "rate_limit", until, "上游返回 429", None)
             .await
             .unwrap();
         let row = store
@@ -2718,6 +2734,125 @@ mod tests {
             .unwrap();
         assert!(row.cooldown_until.is_none());
         assert_eq!(row.cooldown_kind, "");
+    }
+
+    /// 冷却连续失败计数:失败驱动态写入、主动冷却(None)不动、成功请求清零;
+    /// 手动解除冷却 / 重新启用 / reset_state 清零(到期自动清冷却不清零,
+    /// 由 cooldown_set_clear_expire_and_overrides_round_trip 覆盖到期路径)。
+    #[tokio::test]
+    async fn cooldown_failures_persist_and_reset_rules() {
+        let (_db, store) = fixture().await;
+        let p = store
+            .create_provider(new_provider("cf", "sk-cf"))
+            .await
+            .unwrap();
+        let until = Utc::now() + chrono::Duration::seconds(600);
+
+        store
+            .set_provider_cooldown(&p.id, "quota", until, "额度不足", Some(6))
+            .await
+            .unwrap();
+        let row = store.get_provider(&p.id).await.unwrap().unwrap();
+        assert_eq!(row.cooldown_failures, 6);
+
+        // 主动冷却(None)保持计数不动
+        store
+            .set_provider_cooldown(&p.id, "quota", until, "容量耗尽", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .get_provider(&p.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .cooldown_failures,
+            6
+        );
+
+        // 成功请求清零(库内 record_attempt 原子写)
+        store
+            .record_attempt(&p.id, 10.0, AttemptResult::Success)
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .get_provider(&p.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .cooldown_failures,
+            0
+        );
+
+        // 手动解除冷却清零
+        store
+            .set_provider_cooldown(&p.id, "rate_limit", until, "429", Some(7))
+            .await
+            .unwrap();
+        let row = store
+            .update_provider(
+                &p.id,
+                ProviderPatch {
+                    clear_cooldown: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(row.cooldown_until.is_none());
+        assert_eq!(row.cooldown_failures, 0);
+
+        // 手动重新启用清零
+        store
+            .set_provider_cooldown(&p.id, "quota", until, "额度不足", Some(5))
+            .await
+            .unwrap();
+        store
+            .update_provider(
+                &p.id,
+                ProviderPatch {
+                    is_active: Some(false),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        store
+            .set_provider_cooldown(&p.id, "quota", until, "额度不足", Some(5))
+            .await
+            .unwrap();
+        let row = store
+            .update_provider(
+                &p.id,
+                ProviderPatch {
+                    is_active: Some(true),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.cooldown_failures, 0);
+
+        // reset_state 清零
+        store
+            .set_provider_cooldown(&p.id, "quota", until, "额度不足", Some(4))
+            .await
+            .unwrap();
+        let row = store
+            .update_provider(
+                &p.id,
+                ProviderPatch {
+                    reset_state: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.cooldown_failures, 0);
     }
 
     #[tokio::test]
@@ -2802,6 +2937,7 @@ mod tests {
                 "rate_limit",
                 Utc::now() + chrono::Duration::seconds(60),
                 "429",
+                None,
             )
             .await
             .unwrap();
@@ -2841,6 +2977,7 @@ mod tests {
                 "quota",
                 Utc::now() + chrono::Duration::seconds(60),
                 "额度不足",
+                None,
             )
             .await
             .unwrap();

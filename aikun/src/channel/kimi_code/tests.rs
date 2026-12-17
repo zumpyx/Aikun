@@ -613,6 +613,7 @@ fn bare() -> Provider {
         cooldown_until: None,
         cooldown_kind: String::new(),
         cooldown_reason: String::new(),
+        cooldown_failures: 0,
         rate_limit_cooldown_secs: 0,
         quota_cooldown_secs: 0,
         daily_token_budget: 0,
