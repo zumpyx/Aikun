@@ -584,6 +584,17 @@ async fn run_model_test_round(
     );
 }
 
+/// ZCode 渠道的 BigModel 业务 token(加密在 zcode_oauth 侧表);非 zcode 或
+/// 没有业务 token 返回 None(走 JWT 兜底)。
+async fn zcode_business_token(store: &AppStore, row: &Provider) -> Option<String> {
+    if row.channel_kind.trim() != aikun_channels::adapters::zcode::KIND {
+        return None;
+    }
+    let oauth = store.channels.find_zcode_oauth(&row.id).await.ok()??;
+    let plain = crate::crypto::decrypt_or_plain(&store.cipher, &oauth.business_token);
+    (!plain.trim().is_empty()).then_some(plain)
+}
+
 /// Pop (channel, model) pairs from the shared queue and probe them until
 /// the queue is empty. The queue lock is never held across an await.
 async fn model_test_worker(
@@ -629,6 +640,11 @@ async fn model_test_worker(
         };
         let provider = authed.as_ref().unwrap_or(row);
         let protocol = crate::models::channel_protocol(provider);
+        // ZCode 的订阅通道只认 PAT(业务 token 签发);裸 JWT 打 ultra 会回
+        // 401「令牌已过期或验证不正确」,周期实测就会把模型矩阵永远刷红、
+        // 把渠道 error_rate EMA 推到 1.0(进而影响选路权重)。这里带上业务
+        // token(与手动测试同源);off-peak 取号仍关闭,不烧每日免费票。
+        let bm_token = zcode_business_token(&store, row).await;
         let probe = probe_model(
             &clients,
             provider,
@@ -640,7 +656,7 @@ async fn model_test_worker(
             config.connect_timeout_secs,
             config.ttfb_timeout_secs,
             false, // 周期诊断不烧 off-peak 每日取号限额
-            None,  // 不签 PAT(同上)
+            bm_token.as_deref(),
         )
         .await;
         tested.fetch_add(1, Ordering::Relaxed);
