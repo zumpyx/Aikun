@@ -49,6 +49,8 @@ export default function Providers() {
       const r = await api<Page<ProviderDetail>>('GET', `/api/providers?limit=${PAGE_SIZE}`)
       return r.ok ? r.data : { items: [], total: 0 }
     },
+    // 健康探测/自动禁用恢复/冷却到期都是后台异步变化,列表定时刷新
+    refetchInterval: 15_000,
   })
   const allRows = list.data?.items ?? []
   // 状态筛选(客户端过滤):按「启用/禁用/冷却/健康/降级/故障/未测」筛选,

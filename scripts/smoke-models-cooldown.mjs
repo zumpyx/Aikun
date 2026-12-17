@@ -105,9 +105,21 @@ const providers = [
     rate_limit_cooldown_secs: 0, quota_cooldown_secs: 0, daily_token_budget: 0, monthly_token_budget: 0,
     created_at: iso(now - 100_000), updated_at: iso(now - 1000),
   },
+  {
+    id: 'p-kimi', name: 'kimi-demo', note: '[国内] 手动添加', website_url: 'https://www.kimi.com/code',
+    channel_kind: 'kimi-code', provider_type: 'anthropic', default_protocol: 'anthropic',
+    protocols: ['anthropic', 'openai'], openai_base_url: 'https://api.kimi.com/coding/v1', anthropic_base_url: 'https://api.kimi.com/coding/v1',
+    balance_url: '', models: ['k3'], priority: 0, weight: 1, max_retries: 3, timeout_secs: 120, proxy_url: null,
+    model_mapping: {}, is_active: true, health_status: 'healthy', latency_ms: 180, error_rate: 0, disabled_reason: '',
+    consecutive_failures: 0, last_health_check: iso(now - 1000),
+    cooldown_until: null, cooldown_kind: '', cooldown_reason: '',
+    rate_limit_cooldown_secs: 0, quota_cooldown_secs: 0, daily_token_budget: 0, monthly_token_budget: 0,
+    created_at: iso(now - 90_000), updated_at: iso(now - 1000),
+  },
 ]
 const apiLog = []
 const patches = []
+let kimiCached = false
 let cacheMock = {
   mode: 'off', ttl_secs: 300, backend: 'memory', scope: 'user', hit_billing: 'full', max_entry_bytes: 1048576,
   stats: { hits: 0, misses: 0, stores: 0, oversized: 0, entries: 0, lookups: 0, hit_rate: 0 },
@@ -188,6 +200,12 @@ async function handleApi(req, res) {
     return json(res, 200, cacheMock)
   }
   if (p === '/api/channels/capacity') return json(res, 200, { generated_at: iso(now), items: capacityItems() })
+  if (p === '/api/model-health') {
+    return json(res, 200, {
+      items: [{ provider_id: 'p-ok', model: 'gpt-4o', status: 'unhealthy', checked_at: iso(now - 60_000), latency_ms: 50, error: 'The model "gpt-4o" is no longer available.' }],
+      total: 1,
+    })
+  }
   if (p === '/api/providers' && req.method === 'GET') return json(res, 200, { items: providers, total: providers.length })
   if (p === '/api/providers/fetch-models' && req.method === 'POST') return json(res, 200, { models: FETCHED })
   if (p === '/api/providers/bulk' && req.method === 'POST') {
@@ -222,6 +240,18 @@ async function handleApi(req, res) {
       quota: { model_remains: [{ model_name: 'general', current_interval_remaining_percent: 80, end_time: now + 3_600_000 }] },
       signin: { days: [] },
     })
+  }
+  if (p === '/api/providers/p-kimi/kimi/account-info'){
+    const payload = {
+      fetched_at: iso(now - 60_000),
+      identity: { nickname: 'Moon', email: 'moon@kimi.com', level_name: 'Allegretto', region: 'REGION_CN' },
+      models: ['k3', 'k3.1-pro'],
+      revoked: false,
+      usage: { limit_5h: { used_ratio: 0.1, reset_time: iso(now + 3_600_000) } },
+      wallet: null,
+    }
+    if (req.method === 'GET') return json(res, 200, kimiCached ? payload : null)
+    if (req.method === 'POST') { kimiCached = true; return json(res, 200, payload) }
   }
   const m = p.match(/^\/api\/providers\/([^/]+)$/)
   if (m) {
@@ -490,6 +520,8 @@ async function stepA(port) {
     assert(/限流冷却至 \d+:\d+/.test(cooling), `冷却渠道行应带「限流冷却至 HH:MM」徽标,实际:${cooling}`)
     assert(cooling.includes('降级'), `冷却渠道的健康徽标照常显示,实际:${cooling}`)
     assert(!plain.includes('冷却'), `未冷却渠道不该有冷却徽标,实际:${plain}`)
+    assert(cooling.includes('额度 3.0K/10.0K') && cooling.includes('耗尽至'), `冷却渠道应显示额度与耗尽提示,实际:${cooling}`)
+    assert(plain.includes('今日 12.0K') && plain.includes('低余量'), `正常渠道应显示今日用量与降权徽标,实际:${plain}`)
     return cooling.match(/限流冷却至 \d+:\d+/u)?.[0]
   })
 }
@@ -714,12 +746,41 @@ async function stepI(port) {
   })
 }
 
+async function stepJ(port) {
+  await openPage(port, '/providers')
+  await check('J. Kimi 账号信息获取一次后,关闭再打开自动显示', async () => {
+    await waitFor('渠道页列出 kimi-demo', `window.__smoke && window.__smoke.rowText('kimi-demo').includes('kimi-demo')`, { timeout: 20_000 })
+    assert(await evaluate(`window.__smoke.rowAction('kimi-demo', '详情')`), '找不到 kimi-demo 行的「详情」')
+    await waitFor('详情打开', `window.__smoke.dialogText().includes('可用模型')`, { timeout: 8000 })
+    // 首次没有缓存:GET 返回 null,不会自动 POST;应看到「获取账号信息」按钮
+    await waitFor('按钮出现', `window.__smoke.dialogText().includes('获取账号信息')`, { timeout: 8000 })
+    assertEq(apiLog.filter((x) => x.method === 'POST' && x.path === '/api/providers/p-kimi/kimi/account-info').length, 0, '打开时不应自动 POST')
+    assert(await evaluate(`window.__smoke.click('获取账号信息')`), '点不到「获取账号信息」')
+    await waitFor('信息展示', `window.__smoke.dialogText().includes('moon@kimi.com') || window.__smoke.dialogText().includes('Moon')`, { timeout: 8000 })
+    assertEq(apiLog.filter((x) => x.method === 'POST' && x.path === '/api/providers/p-kimi/kimi/account-info').length, 1, '应只 POST 一次')
+    await closeDialog()
+    await waitFor('详情关闭', `window.__smoke.dialogCount() === 0`, { timeout: 5000 })
+    // 重新打开:自动 GET 缓存并直接展示,不再 POST
+    assert(await evaluate(`window.__smoke.rowAction('kimi-demo', '详情')`), '重开时找不到 kimi-demo 行的「详情」')
+    await waitFor('重新打开自动显示', `window.__smoke.dialogText().includes('moon@kimi.com') || window.__smoke.dialogText().includes('Moon')`, { timeout: 8000 })
+    assertEq(apiLog.filter((x) => x.method === 'POST' && x.path === '/api/providers/p-kimi/kimi/account-info').length, 1, '重开不应再 POST')
+    assert(apiLog.some((x) => x.method === 'GET' && x.path === '/api/providers/p-kimi/kimi/account-info'), '重开应 GET 缓存')
+    // 上游目录有 k3.1-pro 未在渠道清单 ['k3'] → 只提醒
+    await waitFor('新模型提醒', `window.__smoke.dialogText().includes('上游目录有 1 个模型还未加入渠道')`, { timeout: 8000 })
+    await closeDialog()
+    return '首次点一次获取;关闭重开自动显示,只发 GET'
+  })
+}
+
 async function stepE(port) {
   await openPage(port, '/models')
   await check('E. 模型页:小写 id 对上渠道原始写法', async () => {
     await waitFor('模型页表格', `window.__smoke && window.__smoke.text().includes('minimax-m3') && window.__smoke.text().includes('gpt-4o')`, { timeout: 20_000 })
     const t = await evaluate(`window.__smoke.text()`)
     assert(!t.includes('无渠道'), `小写 id 应能对上渠道清单里的 MiniMax-M3 等原始写法,页面出现「无渠道」:${t.slice(0, 400)}`)
+    // 模型级实测健康优先于渠道级健康:渠道 healthy 时,MiniMax 下架模型仍应显示故障(不再被渠道绿掩盖)
+    const gptRow = await evaluate(`(() => { const tr=[...document.querySelectorAll('tbody tr')].find(x=>x.textContent.includes('gpt-4o')); return tr ? [...tr.querySelectorAll('i[title]')].map(i=>i.getAttribute('title')) : [] })()`)
+    assert(gptRow.some((t) => (t ?? '').includes('no longer available')), `模型级失败应显示故障提示,实际:${JSON.stringify(gptRow)}`)
     // 期望:每个小写 id 的渠道方块数 = 清单里忽略大小写匹配到的渠道数
     const expected = {}
     for (const prov of providers) for (const m of prov.models) expected[m.toLowerCase()] = (expected[m.toLowerCase()] ?? 0) + 1
@@ -752,6 +813,7 @@ async function main() {
   await stepE(port)
   await stepH(port)
   await stepI(port)
+  await stepJ(port)
   await check('F. 控制台无 JS / React 报错', async () => {
     assert(consoleErrors.length === 0, `控制台报错 ${consoleErrors.length} 条:${consoleErrors.slice(0, 3).join(' | ')}`)
     return `共 ${apiLog.length} 次接口调用`

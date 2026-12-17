@@ -300,7 +300,11 @@ export function ChannelDetailDialog({ target, onClose, onDone, onClaim, claiming
         'POST', `/api/providers/${target.id}/zcode/account-info`)
       if (r.ok) {
         if (!silent) {
-          sonnerToast.success(`${target.name}:账号信息已获取${r.data.name_updated ? '(名称已回填)' : ''}，模型已同步`)
+          const syncedModels = Array.isArray(r.data.models) ? r.data.models.length : 0
+          sonnerToast.success(
+            `${target.name}:账号信息已获取${r.data.name_updated ? '(名称已回填)' : ''}` +
+              (syncedModels > 0 ? `，模型目录 ${syncedModels} 个已同步` : '，上游模型目录未取到(渠道模型未改动)'),
+          )
         }
         void qc.invalidateQueries({ queryKey: ['zcode-account-cached', target.id] })
         invalidate()

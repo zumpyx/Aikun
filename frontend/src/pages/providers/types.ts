@@ -82,14 +82,14 @@ export interface ChannelCapacity {
 }
 
 /** 渠道当前是否处于冷却窗口内(到期即恢复)。 */
-export function coolingDown(p: ProviderDetail): boolean {
+export function coolingDown(p: Pick<ProviderDetail, 'cooldown_until'>): boolean {
   if (!p.cooldown_until) return false
   const until = Date.parse(p.cooldown_until)
   return Number.isFinite(until) && until > Date.now()
 }
 
 /** 冷却剩余时间(秒,向下取整);未冷却为 0。 */
-export function cooldownLeftSecs(p: ProviderDetail, now = Date.now()): number {
+export function cooldownLeftSecs(p: Pick<ProviderDetail, 'cooldown_until'>, now = Date.now()): number {
   if (!p.cooldown_until) return 0
   const until = Date.parse(p.cooldown_until)
   if (!Number.isFinite(until) || until <= now) return 0

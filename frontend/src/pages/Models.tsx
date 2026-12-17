@@ -41,12 +41,13 @@ type CellKind = 'ok' | 'bad' | 'limited' | 'off'
 function cellKind(p: ProviderRow, h?: HealthRow): CellKind {
   if (!p.is_active) return 'off'
   const err = (h?.error ?? '').toLowerCase()
-  if (err.includes('429') || err.includes('rate') || err.includes('限速')) return 'limited'
-  // 有这条模型的实测就用实测。没有实测才跟渠道健康走。
-  // 渠道已被探测标成 healthy 时,不再用一条更旧的失败记录把格子画成故障。
-  if (h && h.status === 'healthy') return 'ok'
+  if (err.includes('429') || err.includes('rate') || err.includes('限速') || err.includes('排队')) return 'limited'
+  // 有这条模型的实测就用实测(它测的是具体模型;渠道级健康探测只能证明
+  // 渠道联网/凭据可用,发现不了「某个模型已下架」这类问题)。没有实测才
+  // 跟渠道健康走。
   if (h && h.status && h.status !== 'unknown') {
-    if (p.health_status === 'healthy') return 'ok'
+    if (h.status === 'healthy') return 'ok'
+    if (h.status === 'degraded') return 'limited'
     return 'bad'
   }
   if (p.health_status === 'healthy') return 'ok'
@@ -63,13 +64,17 @@ function cellColor(k: CellKind): string {
 }
 
 function healthPct(p: ProviderRow, h?: HealthRow): number {
+  if (h && h.status && h.status !== 'unknown') {
+    if (h.status === 'healthy') return 100
+    if (h.status === 'degraded') return 50
+    return 0
+  }
   if (typeof p.error_rate === 'number' && Number.isFinite(p.error_rate)) {
     return Math.round((1 - Math.min(1, Math.max(0, p.error_rate))) * 100)
   }
   const k = cellKind(p, h)
   if (k === 'ok') return 100
   if (k === 'limited') return 50
-  if (k === 'bad') return 0
   return 0
 }
 
@@ -81,16 +86,20 @@ export default function Models() {
   const models = useQuery({
     queryKey: ['v1-models'],
     queryFn: async () => ((await api<{ data?: { id: string; owned_by: string }[] }>('GET', '/v1/models')).data.data ?? []),
+    refetchInterval: 60_000,
   })
   const providers = useQuery({
     queryKey: ['providers'],
     queryFn: async () => (await api<Page<ProviderRow>>('GET', '/api/providers')).data.items ?? [],
     enabled: isAdmin,
+    refetchInterval: 30_000,
   })
   const health = useQuery({
     queryKey: ['model-health'],
     queryFn: async () => (await api<Page<HealthRow>>('GET', '/api/model-health')).data.items ?? [],
     enabled: isAdmin,
+    // 后台每 30 分钟实测一轮;页面打开期间定时拉取,测完不用刷新页面
+    refetchInterval: 30_000,
   })
   const prices = useQuery({
     queryKey: ['model-prices'],
@@ -213,7 +222,7 @@ export default function Models() {
                           const h = healthMap[`${p.id}|${m.id.toLowerCase()}`]
                           const kind = cellKind(p, h)
                           const pct = healthPct(p, h)
-                          const tip = `${p.name}\n健康度 ${pct}%\n${kind === 'ok' ? '正常' : kind === 'limited' ? '限速' : kind === 'bad' ? '故障' : '未测/禁用'}${h?.latency_ms ? ` · ${Math.round(h.latency_ms)}ms` : ''}${h?.error ? `\n${h.error}` : ''}`
+                          const tip = `${p.name}\n健康度 ${pct}%\n${kind === 'ok' ? '正常' : kind === 'limited' ? '限速' : kind === 'bad' ? '故障' : '未测/禁用'}${h?.latency_ms ? ` · ${Math.round(h.latency_ms)}ms` : ''}${h?.checked_at ? `\n最近实测 ${new Date(h.checked_at).toLocaleString('zh-CN', { hour12: false })}` : ''}${h?.error ? `\n${h.error}` : ''}`
                           return (
                             <i
                               key={p.id}

@@ -5,13 +5,13 @@ import { api, errMsg, type Page } from '@/lib/api'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { sonnerToast } from '@/lib/toast'
-import { healthLabel } from '@/lib/utils'
 import { useAuth } from '@/lib/auth'
 import { fmtNum } from '@/lib/utils'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Badge } from '@/components/ui/badge'
 import { Table, TBody, TD, TH, THead, TR } from '@/components/ui/table'
 import { Activity, Boxes, KeyRound, MessageSquare, Users, Zap } from 'lucide-react'
+import { StatusBadge } from './providers/ChannelTable'
 
 interface ProviderRow {
   id: string
@@ -22,6 +22,13 @@ interface ProviderRow {
   health_status: string
   latency_ms: number
   priority: number
+  error_rate?: number | null
+  consecutive_failures?: number | null
+  disabled_reason?: string | null
+  cooldown_until?: string | null
+  cooldown_kind?: string | null
+  cooldown_reason?: string | null
+  last_health_check?: string | null
 }
 interface DailyPoint { date: string; requests: number; tokens: number; success_rate?: number; avg_latency_ms?: number }
 interface ModelUsage { model: string; requests: number; tokens: number }
@@ -112,9 +119,6 @@ function ModelBars({ models }: { models: ModelUsage[] }) {
     </div>
   )
 }
-
-const healthTone = (s: string) =>
-  s === 'healthy' ? 'success' : s === 'degraded' ? 'warn' : s === 'unhealthy' ? 'destructive' : 'muted'
 
 interface CacheStatus {
   mode: string
@@ -235,13 +239,18 @@ function CacheCard() {
 
 export default function Dashboard() {
   const { isAdmin } = useAuth()
+  // /api/providers 与 /api/users 是管理面接口:普通用户不请求,避免仪表盘
+  // 一直显示 0 渠道 / 0 用户或反复 403。
   const providers = useQuery({
     queryKey: ['dashboard', 'providers'],
     queryFn: async () => (await api<Page<ProviderRow>>('GET', '/api/providers')).data.items ?? [],
+    enabled: isAdmin,
+    refetchInterval: isAdmin ? 15_000 : false,
   })
   const users = useQuery({
     queryKey: ['dashboard', 'users'],
     queryFn: async () => (await api<Page<{ id: string }>>('GET', '/api/users')).data.items ?? [],
+    enabled: isAdmin,
   })
   const keys = useQuery({
     queryKey: ['dashboard', 'keys'],
@@ -254,6 +263,7 @@ export default function Dashboard() {
   const usage = useQuery({
     queryKey: ['dashboard', 'usage'],
     queryFn: async () => (await api<UsageStats>('GET', '/api/usage-stats')).data,
+    refetchInterval: 30_000,
   })
 
   const pData = providers.data ?? []
@@ -265,10 +275,14 @@ export default function Dashboard() {
         <p className="text-sm text-muted-foreground">系统运行状态与渠道健康一览</p>
       </div>
       <div className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-4">
-        <Stat icon={Boxes} value={fmtNum(pData.length)} label="上游渠道" color="#6366f1" />
-        <Stat icon={Activity} value={fmtNum(pData.filter((p) => p.is_active && p.health_status === 'healthy').length)} label="健康渠道" color="#10b981" />
-        <Stat icon={Zap} value={fmtNum(new Set(pData.flatMap((p) => p.models ?? [])).size)} label="可用模型" color="#8b5cf6" />
-        <Stat icon={Users} value={fmtNum(users.data?.length ?? 0)} label="用户" color="#0ea5e9" />
+        {isAdmin && (
+          <>
+            <Stat icon={Boxes} value={fmtNum(pData.length)} label="上游渠道" color="#6366f1" />
+            <Stat icon={Activity} value={fmtNum(pData.filter((p) => p.is_active && p.health_status === 'healthy').length)} label="健康渠道" color="#10b981" />
+            <Stat icon={Zap} value={fmtNum(new Set(pData.flatMap((p) => p.models ?? [])).size)} label="可用模型" color="#8b5cf6" />
+            <Stat icon={Users} value={fmtNum(users.data?.length ?? 0)} label="用户" color="#0ea5e9" />
+          </>
+        )}
         <Stat icon={KeyRound} value={fmtNum(keys.data ?? 0)} label={isAdmin ? 'API 密钥' : '我的密钥'} color="#f59e0b" />
         {u && (
           <>
@@ -301,6 +315,7 @@ export default function Dashboard() {
           </Card>
         </div>
       )}
+      {isAdmin && (
       <Card>
         <CardHeader>
           <CardTitle>渠道状态</CardTitle>
@@ -321,7 +336,7 @@ export default function Dashboard() {
                     <TD><strong>{p.name}</strong></TD>
                     <TD><Badge>{p.provider_type}</Badge></TD>
                     <TD className="max-w-64 truncate">{(p.models ?? []).slice(0, 3).join(', ')}{(p.models?.length ?? 0) > 3 ? '...' : ''}</TD>
-                    <TD><Badge tone={healthTone(p.health_status)}>{healthLabel(p.health_status)}</Badge></TD>
+                    <TD><StatusBadge p={p} /></TD>
                     <TD>{p.latency_ms > 0 ? `${Math.round(p.latency_ms)}ms` : '-'}</TD>
                     <TD>{p.priority}</TD>
                   </TR>
@@ -331,6 +346,7 @@ export default function Dashboard() {
           )}
         </CardContent>
       </Card>
+      )}
     </div>
   )
 }
