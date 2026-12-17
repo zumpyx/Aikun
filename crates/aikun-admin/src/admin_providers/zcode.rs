@@ -551,7 +551,9 @@ impl AdminProvidersService {
                 Vec::new()
             }
         };
-        let models_json = serde_json::to_string(&models).unwrap_or_else(|_| "[]".into());
+        // 目录拉取失败/为空时不要用 "[]" 覆盖渠道现有 models(会清空可用模型)。
+        let models_json = (!models.is_empty())
+            .then(|| serde_json::to_string(&models).unwrap_or_else(|_| "[]".into()));
         // 回填(2026-11-20 改版):**只回填名称**——列表名称即备注
         // (自由修改),自动生成名 zcode- 前缀才替换为账号标识;note 不再
         // 写摘要(仅保留 [国内] 归组标记,账号信息的持久化改走
@@ -569,7 +571,7 @@ impl AdminProvidersService {
                 } else {
                     None
                 },
-                models_json: Some(models_json),
+                models_json,
                 ..Default::default()
             };
             let _ = self.store.update_provider(&id, &patch).await;
