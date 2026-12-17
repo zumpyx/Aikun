@@ -7,6 +7,13 @@
 
 ## [Unreleased]
 
+### 新增（渠道信息自动更新,限速控制）
+
+- **账号信息后台自动刷新**:订阅渠道(ZCode / MiniMax / WorkBuddy / Qoder / Kimi / Grok)的账号信息、额度快照由后台定时抓取,不用在详情页每次点「重新获取」。默认每渠道 300s(`AIKUN_ACCOUNT_INFO_REFRESH_SECS`,兼容旧 `AIKUN_QUOTA_REFRESH_SECS`),按渠道 id 确定性错峰(≤ 间隔的 1/4),任意两次上游刷新至少间隔 1500ms(`AIKUN_ACCOUNT_INFO_MIN_GAP_MS`),失败按 `基础间隔 × 2^失败次数` 指数退避(上限 1 小时),全局单并发;缓存仍新鲜就等到过期再刷,没有缓存的新渠道也不会立刻打上游。
+- **详情页不再需要手动获取**:打开渠道详情自动读取已落库的账号信息(MiniMax / Grok / Kimi 之前每次都点「获取账号信息」);详情打开期间每 20~30s 轮询只读缓存(ZCode/MiniMax/Grok/Kimi/WorkBuddy/Qoder),后台自动刷新完成后界面自动更新;并显示「后台自动更新中 · 上次刷新 …」。账号信息 GET 接口统一改为**只读缓存、零上游调用**(没有缓存返回 `null`),避免轮询触发上游请求;没有缓存或缓存过期的渠道由后台调度自动拉取,用户也可点「获取账号信息」立即拉取。
+- **上游新模型只提醒,不自动改渠道清单**:后台刷新只更新账号信息缓存里的上游模型目录(ZCode 账号信息新增 `models`,MiniMax/Kimi/Grok 沿用账号信息里的 `models`);详情「可用模型」区展示「上游目录有 N 个模型还未加入渠道」及「查看并同步」按钮,由用户确认勾选后才写回渠道。后台自动刷新不再覆盖渠道 `models`——此前自动刷新会顺带把手动删减过的模型加回来;手动「获取模型 / 重新获取」仍按原行为同步模型目录。
+- 调度刷新失败/成功分别打日志(`account refresh: … next in Ns`),便于排查某个渠道是否在反复失败退避。
+
 ### 新增（响应缓存运行时管理与统计）
 
 - **响应缓存可在管理端运行时开关**:`GET /api/cache` 返回当前模式、TTL、后端、作用域、计费口径与统计(命中 / 未命中 / 写入 / 超大未存 / 缓存条目 / 命中率);`PATCH /api/cache` 可切换 `mode`(`off` / `deterministic` / `always`)与 `ttl_secs`(1..=86400),立即生效并写入 settings,重启后仍生效(覆盖 env 默认值)。「数据总览」页新增「响应缓存」卡展示统计与开关。
@@ -14,7 +21,7 @@
 
 ### 新增（渠道容量估算与提前切换）
 
-- **容量状态三来源**:①每次上游响应记录 `x-ratelimit-*` / `anthropic-ratelimit-*`(requests / tokens 的 remaining、limit、reset);②订阅渠道账号额度快照(ZCode 限额窗口取最紧窗口、MiniMax `model_remains` 百分比、WorkBuddy / Qoder credits、Kimi 5h/周 used_ratio、Grok 账单额度),后台默认每 300s 刷新一次(`AIKUN_QUOTA_REFRESH_SECS`);③渠道表单新增「每日 / 每月 Token 预算」(0 = 不限制,迁移 0004),用量按 `request_logs.provider_id` 默认每 30s 聚合(`AIKUN_CAPACITY_USAGE_REFRESH_SECS`)。
+- **容量状态三来源**:①每次上游响应记录 `x-ratelimit-*` / `anthropic-ratelimit-*`(requests / tokens 的 remaining、limit、reset);②订阅渠道账号额度快照(ZCode 限额窗口取最紧窗口、MiniMax `model_remains` 百分比、WorkBuddy / Qoder credits、Kimi 5h/周 used_ratio、Grok 账单额度),后台默认每 300s 错峰刷新一次(`AIKUN_ACCOUNT_INFO_REFRESH_SECS`,兼容旧 `AIKUN_QUOTA_REFRESH_SECS`);③渠道表单新增「每日 / 每月 Token 预算」(0 = 不限制,迁移 0004),用量按 `request_logs.provider_id` 默认每 30s 聚合(`AIKUN_CAPACITY_USAGE_REFRESH_SECS`)。
 - **提前切换**:剩余比例偏低(低于 15%)或按近 10 分钟 / 1 小时消耗速率预计很快耗尽时,该渠道在选路评分中降权,其它渠道优先;明确耗尽(rate-limit remaining=0、账号额度 0、预算用尽)时直接跳过并冷却到 reset / 次日 UTC 零点 / 次月月初。容量耗尽与冷却共用「全部候选都在冷却 → 429 + Retry-After」逻辑。
 - **管理端查看**:新增 `GET /api/channels/capacity`(全部渠道的剩余量、今日 / 本月用量、近 10 分钟 / 1 小时用量与速率、预计耗尽时间、耗尽原因、降权系数;`POST` 手动触发一次同步);渠道详情「容量 / 消耗」区展示这些数据并带「刷新容量」按钮;渠道编辑表单可设每日 / 每月预算。
 - **错误体重置时间**:ZCode 的 `[1308] 已达到 5 小时的使用上限…限额将在 YYYY-MM-DD HH:MM:SS 重置`(北京时间)会被解析为冷却截止时间,冷却到重置时刻而不是默认 10 分钟后再反复撞同一错误;429/402/额度类 403 的冷却取「默认/Retry-After、响应头 reset、错误体重置时间」三者最晚者。

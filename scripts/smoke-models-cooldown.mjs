@@ -95,6 +95,16 @@ const providers = [
     rate_limit_cooldown_secs: 300, quota_cooldown_secs: 0, daily_token_budget: 0, monthly_token_budget: 0,
     created_at: iso(now - 3_600_000), updated_at: iso(now - 2000),
   },
+  {
+    id: 'p-mm', name: 'minimax-demo', note: '', website_url: '', channel_kind: 'minimax-code', provider_type: 'anthropic',
+    default_protocol: 'anthropic', protocols: ['anthropic'], openai_base_url: 'https://api.minimaxi.com/v1', anthropic_base_url: 'https://api.minimaxi.com/anthropic',
+    balance_url: '', models: ['MiniMax-M3'], priority: 0, weight: 1, max_retries: 3, timeout_secs: 120, proxy_url: null,
+    model_mapping: {}, is_active: true, health_status: 'healthy', latency_ms: 200, error_rate: 0, disabled_reason: '',
+    consecutive_failures: 0, last_health_check: iso(now - 1000),
+    cooldown_until: null, cooldown_kind: '', cooldown_reason: '',
+    rate_limit_cooldown_secs: 0, quota_cooldown_secs: 0, daily_token_budget: 0, monthly_token_budget: 0,
+    created_at: iso(now - 100_000), updated_at: iso(now - 1000),
+  },
 ]
 const apiLog = []
 const patches = []
@@ -203,6 +213,15 @@ async function handleApi(req, res) {
       succeeded += 1
     }
     return json(res, 200, { requested: ids.length, succeeded, failed: [] })
+  }
+  if (p === '/api/providers/p-mm/minimax/account-info' && req.method === 'GET') {
+    return json(res, 200, {
+      fetched_at: iso(now - 60_000),
+      identity: { name: 'Demo', email: 'demo@example.com' },
+      models: ['MiniMax-M3', 'MiniMax-M4'],
+      quota: { model_remains: [{ model_name: 'general', current_interval_remaining_percent: 80, end_time: now + 3_600_000 }] },
+      signin: { days: [] },
+    })
   }
   const m = p.match(/^\/api\/providers\/([^/]+)$/)
   if (m) {
@@ -664,6 +683,37 @@ async function stepH(port) {
   })
 }
 
+async function stepI(port) {
+  await openPage(port, '/providers')
+  await check('I. 账号信息自动加载 + 上游新模型只提醒不改清单', async () => {
+    await waitFor('渠道页列出 minimax-demo', `window.__smoke && window.__smoke.rowText('minimax-demo').includes('minimax-demo')`, { timeout: 20_000 })
+    assert(await evaluate(`window.__smoke.rowAction('minimax-demo', '详情')`), '找不到 minimax-demo 行的「详情」')
+    await waitFor('详情弹窗', `window.__smoke.dialogText().includes('可用模型')`)
+    // 没有点「获取账号信息」:打开详情自动 GET 缓存并渲染
+    await waitFor('自动加载账号信息', `window.__smoke.dialogText().includes('demo@example.com')`, { timeout: 8000 })
+    const getCall = apiLog.find((x) => x.method === 'GET' && x.path === '/api/providers/p-mm/minimax/account-info')
+    assert(getCall, `打开详情应自动 GET 账号信息缓存,实际接口:${JSON.stringify(apiLog.filter((x) => x.path.includes('minimax')).slice(-5))}`)
+    // 上游目录 MiniMax-M4 不在渠道清单里:只提醒
+    await waitFor('新模型提醒', `window.__smoke.dialogText().includes('上游目录有 1 个模型还未加入渠道') && window.__smoke.dialogText().includes('MiniMax-M4')`, { timeout: 8000 })
+    const before = patches.filter((x) => x.id === 'p-mm').length
+    assert(await evaluate(`window.__smoke.click('查看并同步')`), '点不到「查看并同步」')
+    await waitFor('勾选窗出现', `window.__smoke.dialogCount() >= 2 && window.__smoke.dialogText().includes('选择模型')`, { timeout: 8000 })
+    await closeDialog()
+    await sleep(200)
+    const after = patches.filter((x) => x.id === 'p-mm').length
+    assert(after === before, '未确认勾选前不应自动改渠道模型清单')
+    // 关闭详情
+    await sleep(100)
+    if (await evaluate(`window.__smoke.dialogCount() > 0`)) {
+      for (const type of ['keyDown', 'keyUp']) {
+        await cmd('Input.dispatchKeyEvent', { type, key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27 })
+      }
+      await sleep(200)
+    }
+    return '自动 GET 缓存渲染 + 新模型提醒(未确认不写回)'
+  })
+}
+
 async function stepE(port) {
   await openPage(port, '/models')
   await check('E. 模型页:小写 id 对上渠道原始写法', async () => {
@@ -701,6 +751,7 @@ async function main() {
   await stepG()
   await stepE(port)
   await stepH(port)
+  await stepI(port)
   await check('F. 控制台无 JS / React 报错', async () => {
     assert(consoleErrors.length === 0, `控制台报错 ${consoleErrors.length} 条:${consoleErrors.slice(0, 3).join(' | ')}`)
     return `共 ${apiLog.length} 次接口调用`

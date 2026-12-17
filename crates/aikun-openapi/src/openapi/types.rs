@@ -254,6 +254,11 @@ pub struct ZcodeAccountInfo {
     pub balance: serde_json::Value,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub display: Option<String>,
+    /**上游 coding-plan 模型目录(用于管理端「上游有未加入渠道的模型」提示;
+    后台自动刷新不会自动写回渠道 models,手动刷新才会同步)
+    */
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub models: Option<Vec<String>>,
     pub name_updated: bool,
     ///是否已持有 monitor 域业务 token(在线登录补全过)
     pub plan_credentials: bool,

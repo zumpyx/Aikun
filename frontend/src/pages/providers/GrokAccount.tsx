@@ -100,7 +100,7 @@ export function GrokAccountPanel({ info, error, busy, onRefresh }: {
 
       {!info && !error ? (
         <p className="text-xs text-muted-foreground">
-          点「获取账号信息」从上游拉取账号邮箱、订阅档位、套餐与用量(模型目录会同步到渠道)。
+          账号信息由后台自动刷新,打开详情即可看到最新结果;也可点「获取账号信息」立即拉取(手动拉取时模型目录会同步到渠道)。
           凭证是 OAuth refresh token,access token 由网关自动换发;不要与官方 Grok CLI 共用。
         </p>
       ) : bare ? (

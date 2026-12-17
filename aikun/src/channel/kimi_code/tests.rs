@@ -1255,3 +1255,115 @@ fn account_info_handler_sections_revoked_and_models_writeback() {
         assert_eq!(err.0, StatusCode::NOT_FOUND);
     });
 }
+
+/// 后台自动刷新(sync_models=false)只更新账号信息缓存,不覆盖渠道模型清单;
+/// 手动刷新(POST)仍按原行为把上游模型目录写回渠道。
+#[test]
+fn silent_refresh_keeps_channel_models_but_updates_cached_catalog() {
+    let _host = lock_kimi_host();
+    run_big_stack(async {
+        let upstream = MockServer::start().await;
+        super::init(upstream.base.clone());
+        let _restore = RestoreHost;
+        let store = test_store().await;
+        let state = app_state(&store);
+        upstream.on(
+            TOKEN,
+            vec![
+                Reply::ok(json!({"access_token": "access-1", "refresh_token": "refresh-1", "expires_in": 3600})),
+                Reply::ok(json!({"access_token": "access-2", "refresh_token": "refresh-2", "expires_in": 3600})),
+            ],
+        );
+        let base = format!("{}/coding/v1", upstream.base);
+        let p = seed_row(&store, kimi_row("refresh-0", &base, "")).await;
+        upstream.on(
+            "/coding/v1/me",
+            vec![
+                Reply::ok(json!({"user_id": "u-1", "nickname": "Zoe"})),
+                Reply::ok(json!({"user_id": "u-1", "nickname": "Zoe"})),
+            ],
+        );
+        upstream.on(
+            "/coding/v1/usages",
+            vec![
+                Reply::ok(json!({"usages": {"limit_5h": {"used_ratio": 0.2, "reset_time": "2030-01-01T00:00:00Z"}}})),
+                Reply::ok(json!({"usages": {"limit_5h": {"used_ratio": 0.2, "reset_time": "2030-01-01T00:00:00Z"}}})),
+            ],
+        );
+        // 上游目录比渠道清单多一个 k4
+        let models = json!({"data": [{"id": "k3"}, {"id": "k4"}]});
+        upstream.on(
+            "/coding/v1/models",
+            vec![Reply::ok(models.clone()), Reply::ok(models)],
+        );
+
+        let Json(info) = fetch_and_save_account_info(&state, &p.id, false)
+            .await
+            .unwrap();
+        assert_eq!(info["models"], json!(["k3", "k4"]), "账号信息里带上游目录");
+        let row = store.channels.get_provider(&p.id).await.unwrap().unwrap();
+        assert_eq!(row.models, r#"["k3"]"#, "自动刷新不应改渠道模型清单");
+        let saved = crate::channel::account_info::saved(&state, &p.id)
+            .await
+            .expect("账号信息已落库");
+        assert_eq!(saved["models"], json!(["k3", "k4"]));
+
+        // 手动刷新仍同步模型目录
+        let Json(_) = account_info_handler(
+            State(state.clone()),
+            Path(p.id.clone()),
+            axum::http::Method::POST,
+        )
+        .await
+        .unwrap();
+        let row = store.channels.get_provider(&p.id).await.unwrap().unwrap();
+        assert_eq!(row.models, r#"["k3","k4"]"#, "手动刷新仍写回上游目录");
+    });
+}
+
+/// GET 账号信息只读缓存、零上游调用;没有缓存返回 null(轮询不会触发上游)。
+#[test]
+fn account_info_get_is_cache_only() {
+    let _host = lock_kimi_host();
+    run_big_stack(async {
+        let upstream = MockServer::start().await;
+        super::init(upstream.base.clone());
+        let _restore = RestoreHost;
+        let store = test_store().await;
+        let state = app_state(&store);
+        let base = format!("{}/coding/v1", upstream.base);
+        let p = seed_row(&store, kimi_row("refresh-0", &base, "")).await;
+
+        let Json(none) = account_info_handler(
+            State(state.clone()),
+            Path(p.id.clone()),
+            axum::http::Method::GET,
+        )
+        .await
+        .unwrap();
+        assert!(none.is_null(), "无缓存 GET 应返回 null:{none}");
+        assert!(
+            upstream.requests().is_empty(),
+            "GET 不应触达上游:{:?}",
+            upstream.requests()
+        );
+
+        // 写入缓存后 GET 直接返回缓存
+        crate::channel::account_info::save(
+            &state,
+            &p.id,
+            "kimi-code",
+            &json!({"identity": {"nickname": "Zoe"}, "models": ["k3"], "revoked": false}),
+        )
+        .await;
+        let Json(saved) = account_info_handler(
+            State(state.clone()),
+            Path(p.id.clone()),
+            axum::http::Method::GET,
+        )
+        .await
+        .unwrap();
+        assert_eq!(saved["identity"]["nickname"], "Zoe");
+        assert!(upstream.requests().is_empty(), "GET 命中缓存零上游调用");
+    });
+}

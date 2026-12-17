@@ -2580,15 +2580,29 @@ async fn minimax_account_info(
     axum::extract::Path(id): axum::extract::Path<String>,
     method: axum::http::Method,
 ) -> Result<axum::Json<serde_json::Value>, MinimaxError> {
-    // GET = 上次落库的结果;POST = 刷新并落库。
-    if method == axum::http::Method::GET
-        && let Some(saved) = crate::channel::account_info::saved(&state, &id).await
-    {
-        return Ok(axum::Json(saved));
+    // GET = 只读上次落库的结果(零上游调用;没有缓存返回 null);
+    // POST = 刷新并落库。详情页打开时若 GET 为空,由前端自动触发一次 POST。
+    if method == axum::http::Method::GET {
+        return Ok(axum::Json(
+            crate::channel::account_info::saved(&state, &id)
+                .await
+                .unwrap_or(serde_json::Value::Null),
+        ));
     }
-    let (token, client, region) = minimax_provider_token(&state, &id).await?;
+    let info = refresh_minimax_account_info(&state, &id, true).await?;
+    Ok(axum::Json(info))
+}
+
+/// 抓取 MiniMax 账号信息并落库;sync_models=false 是后台自动刷新,不覆盖
+/// 渠道模型清单(上游新模型只由界面提醒)。
+async fn refresh_minimax_account_info(
+    state: &AppState,
+    id: &str,
+    sync_models: bool,
+) -> Result<serde_json::Value, MinimaxError> {
+    let (token, client, region) = minimax_provider_token(state, id).await?;
     let info = crate::channel::minimax_code::account_info(&client, &token, region).await;
-    if let Some(models) = info.get("models").and_then(|m| m.as_array()) {
+    if sync_models && let Some(models) = info.get("models").and_then(|m| m.as_array()) {
         let names: Vec<String> = models
             .iter()
             .filter_map(|v| v.as_str().map(|s| s.to_string()))
@@ -2620,11 +2634,11 @@ async fn minimax_account_info(
                 clear_cooldown: false,
                 reset_state: false,
             };
-            let _ = state.store.channels.update_provider(&id, patch).await;
+            let _ = state.store.channels.update_provider(id, patch).await;
         }
     }
-    crate::channel::account_info::save(&state, &id, "minimax-code", &info).await;
-    Ok(axum::Json(info))
+    crate::channel::account_info::save(state, id, "minimax-code", &info).await;
+    Ok(info)
 }
 
 async fn minimax_checkin(

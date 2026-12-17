@@ -27,6 +27,8 @@ type ZcodeAccountInfo = {
   name_updated: boolean
   plan_credentials: boolean
   warnings: string[]
+  /** 上游 coding-plan 模型目录(后台刷新只更新这里,不改渠道 models) */
+  models?: string[]
   balance: {
     balances?: Array<{ show_name?: string; used_units?: number; total_units?: number; remaining_units?: number; expires_at?: number }>
   }
@@ -231,18 +233,78 @@ export function ChannelDetailDialog({ target, onClose, onDone, onClaim, claiming
     queryFn: async () => (await api<{ fetched_at?: string | null; info?: ZcodeAccountInfo | null }>(
       'GET', `/api/providers/${target.id}/zcode/account-info`)).data,
     enabled: isZcode, retry: false,
+    // 后台自动刷新完成后,开着的详情页自动跟着更新(只读缓存,零上游调用)
+    refetchInterval: 20000,
   })
 
-  const refreshInfo = async () => {
+  // 打开详情自动读缓存(MiniMax / Grok / Kimi 以前要点「获取」才显示):
+  // GET 只读缓存(零上游调用);之后每 30s 轮询,后台自动刷新完成后结果
+  // 会自己出现。单飞 + 出错不弹窗,避免打扰。
+  useEffect(() => {
+    if (!isMiniMax && !isGrok && !isKimi) return
+    let alive = true
+    let inflight = false
+    const prefix = isMiniMax ? 'minimax' : isGrok ? 'grok' : 'kimi'
+    const path = `/api/providers/${target.id}/${prefix}/account-info`
+    const hasData = (v: unknown): v is Record<string, unknown> =>
+      typeof v === 'object' && v !== null && !Array.isArray(v) && Object.keys(v as object).length > 0
+    const load = async (first: boolean) => {
+      if (inflight) return
+      inflight = true
+      try {
+        // 只读缓存(零上游调用);后台调度刷新完成后轮询自动更新。
+        const r = await api<Record<string, unknown>>('GET', path)
+        if (!alive || !r.ok || !hasData(r.data)) return
+        if (isMiniMax) setMmInfo(r.data)
+        else {
+          setOauthInfo(r.data)
+          setOauthError(null)
+        }
+        void first
+      } finally {
+        inflight = false
+      }
+    }
+    void load(true)
+    const t = window.setInterval(() => { void load(false) }, 30000)
+    return () => {
+      alive = false
+      window.clearInterval(t)
+    }
+  }, [isMiniMax, isGrok, isKimi, target.id])
+
+  // 上游目录里还没加入渠道清单的模型:只提醒,不自动改渠道 models
+  // (手动点「获取模型」/「重新获取」仍会按原行为把目录同步回渠道)。
+  const upstreamModels = (() => {
+    const raw = isZcode
+      ? cached.data?.info?.models
+      : isMiniMax
+        ? mmInfo?.models
+        : (isGrok || isKimi)
+          ? oauthInfo?.models
+          : null
+    return Array.isArray(raw) ? raw.filter((m): m is string => typeof m === 'string' && m.trim() !== '') : []
+  })()
+  const currentModelsLower = new Set((target.models ?? []).map((m) => m.toLowerCase()))
+  const newUpstreamModels = upstreamModels.filter((m) => !currentModelsLower.has(m.toLowerCase()))
+  const accountFetchedAt = isZcode
+    ? cached.data?.fetched_at
+    : isMiniMax
+      ? (mmInfo?.fetched_at as string | undefined)
+      : (oauthInfo?.fetched_at as string | undefined)
+
+  const refreshInfo = async (silent = false) => {
     setFetching(true)
     try {
       const r = await api<ZcodeAccountInfo & { name_updated: boolean }>(
         'POST', `/api/providers/${target.id}/zcode/account-info`)
       if (r.ok) {
-        sonnerToast.success(`${target.name}:账号信息已获取${r.data.name_updated ? '(名称已回填)' : ''}，模型已同步`)
+        if (!silent) {
+          sonnerToast.success(`${target.name}:账号信息已获取${r.data.name_updated ? '(名称已回填)' : ''}，模型已同步`)
+        }
         void qc.invalidateQueries({ queryKey: ['zcode-account-cached', target.id] })
         invalidate()
-      } else {
+      } else if (!silent) {
         sonnerToast.error(`${target.name} 获取失败:${errMsg(r)}`)
       }
     } finally {
@@ -538,7 +600,7 @@ export function ChannelDetailDialog({ target, onClose, onDone, onClaim, claiming
                 <>
                   {cached.data?.fetched_at && (
                     <p className="text-[11px] text-muted-foreground">
-                      拉取于 {new Date(cached.data.fetched_at).toLocaleString('zh-CN', { hour12: false })}
+                      拉取于 {new Date(cached.data.fetched_at).toLocaleString('zh-CN', { hour12: false })} · 后台自动更新中
                     </p>
                   )}
                   <AccountInfoBody d={info} resetBusy={resetBusy} useReset={useReset} />
@@ -546,7 +608,7 @@ export function ChannelDetailDialog({ target, onClose, onDone, onClaim, claiming
               ) : (
                 <div className="space-y-2 rounded-md border border-dashed p-3">
                   <p className="text-xs text-muted-foreground">
-                    尚未获取账号信息——点击「获取账号信息」用渠道凭证查上游(零消耗:免费额度桶、订阅、5 小时/每周额度、重置次数),结果会保存在这里,下次打开直接显示。
+                    尚未获取账号信息——后台会自动刷新;也可点「获取账号信息」立即查询(零消耗:免费额度桶、订阅、5 小时/每周额度、重置次数)。结果会保存在这里,下次打开直接显示。
                   </p>
                 </div>
               )}
@@ -577,6 +639,11 @@ export function ChannelDetailDialog({ target, onClose, onDone, onClaim, claiming
               busy={oauthBusy}
               onRefresh={() => void refreshOAuthAccount()}
             />
+          )}
+          {(isMiniMax || isGrok || isKimi) && (
+            <p className="text-[11px] text-muted-foreground">
+              账号信息后台自动刷新中(约每 5 分钟,错峰限速){accountFetchedAt ? ` · 上次刷新:${fmtTime(accountFetchedAt)}` : ''}
+            </p>
           )}
           {(isWorkBuddy || isQoder) && (
             <CnActivityPanel
@@ -609,6 +676,15 @@ export function ChannelDetailDialog({ target, onClose, onDone, onClaim, claiming
               />
               <Button size="sm" variant="outline" disabled={savingModels || !newModel.trim()} onClick={() => addModels()}>添加</Button>
             </div>
+            {newUpstreamModels.length > 0 && (
+              <div className="flex flex-wrap items-center gap-2 rounded-md border border-amber-300/70 bg-amber-50/70 px-2.5 py-2 text-xs text-amber-800">
+                <span>
+                  上游目录有 {newUpstreamModels.length} 个模型还未加入渠道(只提醒,不会自动修改):
+                  {newUpstreamModels.slice(0, 8).join('、')}{newUpstreamModels.length > 8 ? ` 等` : ''}
+                </span>
+                <Button size="sm" variant="outline" onClick={() => setModelPicker(upstreamModels)}>查看并同步</Button>
+              </div>
+            )}
             {lanes.length === 0 ? (
               <p className="rounded-md border border-dashed p-2 text-xs text-muted-foreground">
                 暂无模型。可在上方手动输入添加,或点「获取模型」从上游目录勾选。
@@ -762,17 +838,30 @@ function CnActivityPanel({ kind, id }: { kind: 'workbuddy' | 'qoder'; id: string
   const [busy, setBusy] = useState(false)
   const [note, setNote] = useState('')
   const [fetchedAt, setFetchedAt] = useState('')
-  // 打开详情页先读上次落库的账号信息(不再每次都打上游);没有过才需要点刷新。
+  // 打开详情页读缓存;之后每 30s 只轮询缓存(零上游调用),后台自动刷新
+  // 的结果会自己出现。没有缓存时由后台调度拉取,也可点「账号信息」立即刷新。
   useEffect(() => {
     let alive = true
-    void (async () => {
-      const r = await api<Record<string, unknown>>('GET', `/api/providers/${id}/${kind}/account-info`)
-      if (!alive || !r.ok) return
-      setInfo(r.data)
-      setFetchedAt(String(r.data.fetched_at ?? ''))
-      setNote(accountNote(r.data))
-    })()
-    return () => { alive = false }
+    let inflight = false
+    const path = `/api/providers/${id}/${kind}/account-info`
+    const hasData = (v: unknown): v is Record<string, unknown> =>
+      typeof v === 'object' && v !== null && !Array.isArray(v) && Object.keys(v as object).length > 0
+    const load = async (first: boolean) => {
+      if (inflight) return
+      inflight = true
+      try {
+        const r = await api<Record<string, unknown>>('GET', path)
+        if (!alive || !r.ok || !hasData(r.data)) return
+        setInfo(r.data)
+        setFetchedAt(String(r.data.fetched_at ?? ''))
+        if (first) setNote(accountNote(r.data))
+      } finally {
+        inflight = false
+      }
+    }
+    void load(true)
+    const t = window.setInterval(() => { void load(false) }, 30000)
+    return () => { alive = false; window.clearInterval(t) }
   }, [id, kind])
   const run = async (path: string, summarize: (d: Record<string, unknown>) => string, body?: unknown) => {
     setBusy(true)
@@ -826,7 +915,9 @@ function CnActivityPanel({ kind, id }: { kind: 'workbuddy' | 'qoder'; id: string
         </p>
       )}
       {note && <p className="text-xs text-muted-foreground">{note}</p>}
-      {fetchedAt && <p className="text-[11px] text-muted-foreground">上次刷新:{fmtTime(fetchedAt)}</p>}
+      <p className="text-[11px] text-muted-foreground">
+        账号信息后台自动刷新中{fetchedAt ? ` · 上次刷新:${fmtTime(fetchedAt)}` : ''}
+      </p>
       {info && (
         <div className="max-h-64 space-y-2 overflow-auto rounded-md border bg-muted/20 p-2">
           <InfoBody data={info} />

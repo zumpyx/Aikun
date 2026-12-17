@@ -1057,16 +1057,12 @@ pub fn parse_wallet(body: &Value) -> Option<Value> {
 // ---------- 手写路由 ----------
 
 /// `GET|POST /api/providers/{id}/kimi/account-info`:换好 access token 后拉三节;
-/// 拿到模型时写回渠道 `models`。凭证作废返回 200 + `revoked: true`。全程强制直连。
-/// 后台定时刷新账号额度快照(容量估算用);复用 GET/POST 处理器,
-/// 错误只留痕不影响调用方。
-pub(crate) async fn refresh_account_info(state: &crate::AppState, id: &str) {
-    let _ = account_info_handler(
-        State(state.clone()),
-        Path(id.to_string()),
-        axum::http::Method::POST,
-    )
-    .await;
+/// 手动刷新时拿到模型会写回渠道 `models`(后台自动刷新不改)。凭证作废返回
+/// 200 + `revoked: true`。全程强制直连。
+/// 后台定时刷新账号额度快照(容量与界面自动更新用):静默刷新,
+/// **不覆盖**渠道模型清单(新模型只由界面提醒);失败只留痕。
+pub(crate) async fn refresh_account_info(state: &crate::AppState, id: &str) -> bool {
+    fetch_and_save_account_info(state, id, false).await.is_ok()
 }
 
 async fn account_info_handler(
@@ -1074,16 +1070,29 @@ async fn account_info_handler(
     Path(id): Path<String>,
     method: axum::http::Method,
 ) -> Result<Json<Value>, Problem> {
-    // GET = 上次落库的结果(详情页打开直接显示);POST = 刷新并落库。
-    if method == axum::http::Method::GET
-        && let Some(saved) = crate::channel::account_info::saved(&state, &id).await
-    {
-        return Ok(Json(saved));
+    // GET = 只读上次落库的结果(零上游调用;没有缓存返回 null);
+    // POST = 刷新并落库。详情页打开时若 GET 为空,由前端自动触发一次 POST。
+    if method == axum::http::Method::GET {
+        return Ok(Json(
+            crate::channel::account_info::saved(&state, &id)
+                .await
+                .unwrap_or(Value::Null),
+        ));
     }
+    fetch_and_save_account_info(&state, &id, true).await
+}
+
+/// sync_models=true(手动刷新):拿到上游模型目录时写回渠道 `models`;
+/// false(后台自动刷新):只更新账号信息缓存,不动渠道模型清单。
+async fn fetch_and_save_account_info(
+    state: &AppState,
+    id: &str,
+    sync_models: bool,
+) -> Result<Json<Value>, Problem> {
     let mut p = state
         .store
         .channels
-        .get_provider(&id)
+        .get_provider(id)
         .await
         .map_err(|_| {
             problem(
@@ -1121,16 +1130,17 @@ async fn account_info_handler(
     );
     let region = Region::of(&p);
     let info = account_info(&client, &token, &api_root_of(&p), region).await;
-    if let Some(models) = info["models"].as_array()
+    if sync_models
+        && let Some(models) = info["models"].as_array()
         && !models.is_empty()
     {
         let patch = ProviderPatch {
             models_json: Some(serde_json::to_string(models).unwrap_or_default()),
             ..Default::default()
         };
-        let _ = state.store.channels.update_provider(&id, patch).await;
+        let _ = state.store.channels.update_provider(id, patch).await;
     }
-    crate::channel::account_info::save(&state, &id, "kimi-code", &info).await;
+    crate::channel::account_info::save(state, id, "kimi-code", &info).await;
     Ok(Json(info))
 }
 

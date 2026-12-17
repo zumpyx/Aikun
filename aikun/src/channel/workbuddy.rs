@@ -1143,15 +1143,16 @@ async fn load_provider(
     })
 }
 
-/// 后台定时刷新账号额度快照(容量估算用);复用 GET/POST 处理器,
-/// 错误只留痕不影响调用方。
-pub(crate) async fn refresh_account_info(state: &crate::AppState, id: &str) {
-    let _ = account_info(
+/// 后台定时刷新账号信息/额度快照(容量估算与界面自动更新用);不含模型变更。
+/// 返回是否成功(失败供调度器做退避)。
+pub(crate) async fn refresh_account_info(state: &crate::AppState, id: &str) -> bool {
+    account_info(
         State(state.clone()),
         Path(id.to_string()),
         axum::http::Method::POST,
     )
-    .await;
+    .await
+    .is_ok()
 }
 
 async fn account_info(
@@ -1159,12 +1160,14 @@ async fn account_info(
     Path(id): Path<String>,
     method: axum::http::Method,
 ) -> Result<Json<Value>, (axum::http::StatusCode, Json<Value>)> {
-    // GET = 读上次落库的结果(详情页打开就显示,不必再打上游);
-    // POST = 刷新:实时抓一次并落库。从没抓过时 GET 也顺带抓一次。
-    if method == axum::http::Method::GET
-        && let Some(saved) = crate::channel::account_info::saved(&state, &id).await
-    {
-        return Ok(Json(saved));
+    // GET = 只读上次落库的结果(零上游调用;没有缓存返回 null);
+    // POST = 刷新并落库。详情页打开时若 GET 为空,由前端自动触发一次 POST。
+    if method == axum::http::Method::GET {
+        return Ok(Json(
+            crate::channel::account_info::saved(&state, &id)
+                .await
+                .unwrap_or(serde_json::Value::Null),
+        ));
     }
     let l = load_provider(&state, &id).await?;
     if !is_personal(l.enterprise, &l.token) && l.uid.is_empty() {

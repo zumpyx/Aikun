@@ -200,7 +200,7 @@ export function MiniMaxAccountPanel({ info, busy, onCheckin, onRefresh }: {
 
       {!info ? (
         <p className="text-xs text-muted-foreground">
-          点「获取账号信息」从官方拉取身份、额度与签到状态(模型目录会同步到渠道)。每日签到领积分:每天 400,连续第 4、7 天 1000。
+          账号信息由后台自动刷新,打开详情即可看到最新结果;也可点「获取账号信息」立即拉取(手动拉取时模型目录会同步到渠道)。每日签到领积分:每天 400,连续第 4、7 天 1000。
         </p>
       ) : !hasAny ? (
         <InfoBody data={info} />

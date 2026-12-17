@@ -381,6 +381,23 @@ impl AdminProvidersService {
     /// 次数 + 订阅/5h·周额度(需业务 token;子项失败降级 null,不阻断)。
     /// 回填名称(仅自动生成名)与 note 摘要。
     pub async fn admin_zcode_account_info(&self, id: String) -> AdminZcodeAccountInfoResponse {
+        self.fetch_zcode_account_info(id, true).await
+    }
+
+    /// 后台自动刷新:只更新账号信息/额度缓存,不改名称与渠道 `models`
+    /// (上游新模型由管理端提醒,交由用户决定是否同步)。
+    pub async fn admin_zcode_account_info_silent(
+        &self,
+        id: String,
+    ) -> AdminZcodeAccountInfoResponse {
+        self.fetch_zcode_account_info(id, false).await
+    }
+
+    async fn fetch_zcode_account_info(
+        &self,
+        id: String,
+        sync_models: bool,
+    ) -> AdminZcodeAccountInfoResponse {
         let row = match self.store.find_provider(&id).await {
             Ok(Some(r)) => r,
             Ok(None) => {
@@ -538,22 +555,25 @@ impl AdminProvidersService {
         // 回填(2026-11-20 改版):**只回填名称**——列表名称即备注
         // (自由修改),自动生成名 zcode- 前缀才替换为账号标识;note 不再
         // 写摘要(仅保留 [国内] 归组标记,账号信息的持久化改走
-        // zcode_account 缓存侧表)。
+        // zcode_account 缓存侧表)。后台自动刷新(sync_models=false)只
+        // 刷新账号信息缓存,不改名称与渠道模型清单。
         let mut name_updated = false;
-        let patch = super::ProviderPatch {
-            name: if row.name.trim().starts_with("zcode-") {
-                let picked = display.clone().or_else(|| account_id.clone());
-                if picked.is_some() {
-                    name_updated = true;
-                }
-                picked
-            } else {
-                None
-            },
-            models_json: Some(models_json),
-            ..Default::default()
-        };
-        let _ = self.store.update_provider(&id, &patch).await;
+        if sync_models {
+            let patch = super::ProviderPatch {
+                name: if row.name.trim().starts_with("zcode-") {
+                    let picked = display.clone().or_else(|| account_id.clone());
+                    if picked.is_some() {
+                        name_updated = true;
+                    }
+                    picked
+                } else {
+                    None
+                },
+                models_json: Some(models_json),
+                ..Default::default()
+            };
+            let _ = self.store.update_provider(&id, &patch).await;
+        }
         let info = ZcodeAccountInfo {
             account_id,
             display,
@@ -563,6 +583,7 @@ impl AdminProvidersService {
             reset_status,
             subscription,
             quota,
+            models: (!models.is_empty()).then_some(models),
             plan_credentials: token.is_some(),
             warnings,
         };

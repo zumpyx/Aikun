@@ -1064,3 +1064,70 @@ fn account_info_handler_sections_revoked_and_models_writeback() {
         assert_eq!(err.0, StatusCode::NOT_FOUND);
     });
 }
+
+/// 后台自动刷新(sync_models=false)只更新账号信息缓存,不覆盖渠道模型清单;
+/// 手动刷新(POST)仍把上游模型目录写回渠道。
+#[test]
+fn silent_refresh_keeps_channel_models_but_updates_cached_catalog() {
+    let _issuer = crate::channel::test_support::lock_issuer();
+    run_big_stack(async {
+        let issuer = MockServer::start().await;
+        super::init(issuer.base.clone());
+        let _restore = RestoreIssuer;
+        let store = test_store().await;
+        let state = crate::channel::test_support::app_state(&store);
+        let token = jwt(json!({"sub": "u-1", "email": "me@x.ai", "tier": 1}));
+        issuer.on(
+            "/oauth2/token",
+            vec![
+                Reply::ok(json!({"access_token": token, "expires_in": 3600})),
+                Reply::ok(json!({"access_token": token, "expires_in": 3600})),
+            ],
+        );
+        let base = format!("{}/v1", issuer.base);
+        let p = seed_provider(&store, KIND, "refresh-0", &base, "").await;
+        issuer.on(
+            "/v1/user",
+            vec![
+                Reply::ok(json!({"userId": "u-1", "email": "me@x.ai", "subscriptionTier": 1})),
+                Reply::ok(json!({"userId": "u-1", "email": "me@x.ai", "subscriptionTier": 1})),
+            ],
+        );
+        issuer.on(
+            "/v1/billing",
+            vec![
+                Reply::ok(json!({"config": {"monthlyLimit": {"val": 100}, "used": {"val": 40}}})),
+                Reply::ok(json!({"config": {"monthlyLimit": {"val": 100}, "used": {"val": 40}}})),
+            ],
+        );
+        let models = json!({"data": [{"id": "grok-4.6"}, {"id": "grok-4.7"}]});
+        issuer.on(
+            "/v1/models",
+            vec![Reply::ok(models.clone()), Reply::ok(models)],
+        );
+
+        let Json(info) = fetch_and_save_account_info(&state, &p.id, false)
+            .await
+            .unwrap();
+        assert_eq!(info["models"], json!(["grok-4.6", "grok-4.7"]));
+        let row = store.channels.get_provider(&p.id).await.unwrap().unwrap();
+        assert_eq!(row.models, r#"["grok-test"]"#, "自动刷新不应改渠道模型清单");
+        let saved = crate::channel::account_info::saved(&state, &p.id)
+            .await
+            .expect("账号信息已落库");
+        assert_eq!(saved["models"], json!(["grok-4.6", "grok-4.7"]));
+
+        let Json(_) = account_info_handler(
+            State(state.clone()),
+            Path(p.id.clone()),
+            axum::http::Method::POST,
+        )
+        .await
+        .unwrap();
+        let row = store.channels.get_provider(&p.id).await.unwrap().unwrap();
+        assert_eq!(
+            row.models, r#"["grok-4.6","grok-4.7"]"#,
+            "手动刷新仍写回上游目录"
+        );
+    });
+}
