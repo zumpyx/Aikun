@@ -21,6 +21,7 @@ pub mod memory;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::time::Duration;
 
 use axum::http::HeaderMap;
@@ -28,6 +29,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use crate::AppState;
 use crate::config::{AppConfig, CacheHitBilling, CacheMode, CacheScope};
 
 /// 一条缓存记录:客户端协议形状的响应体 + 原始用量(命中时按此记账)。
@@ -45,40 +47,38 @@ pub trait CacheBackend: Send + Sync {
     fn name(&self) -> &'static str;
     fn get<'a>(&'a self, key: &'a str) -> CacheFuture<'a, Option<CacheEntry>>;
     fn set<'a>(&'a self, key: &'a str, entry: CacheEntry, ttl: Duration) -> CacheFuture<'a, ()>;
-}
-
-/// 关闭缓存时使用的空后端。
-pub struct NoopCache;
-
-impl CacheBackend for NoopCache {
-    fn name(&self) -> &'static str {
-        "off"
-    }
-    fn get<'a>(&'a self, _key: &'a str) -> CacheFuture<'a, Option<CacheEntry>> {
-        Box::pin(async { None })
-    }
-    fn set<'a>(&'a self, _key: &'a str, _entry: CacheEntry, _ttl: Duration) -> CacheFuture<'a, ()> {
-        Box::pin(async {})
+    /// 当前条目数(内存后端可提供;用于管理端展示)。
+    fn len(&self) -> usize {
+        0
     }
 }
 
 /// 网关使用的缓存门面:策略(是否可缓存、键怎么算)+ 后端。
+#[derive(Default)]
+struct CacheCounters {
+    hits: AtomicU64,
+    misses: AtomicU64,
+    stores: AtomicU64,
+    oversized: AtomicU64,
+}
+
 pub struct GatewayCache {
     backend: Arc<dyn CacheBackend>,
-    mode: CacheMode,
+    /// 运行时可变:管理端 PATCH /api/cache 与启动设置覆盖 env 默认值。
+    mode: AtomicU8,
+    ttl_secs: AtomicU64,
     scope: CacheScope,
-    ttl: Duration,
     max_entry_bytes: usize,
     pub hit_billing: CacheHitBilling,
+    counters: CacheCounters,
 }
 
 impl GatewayCache {
     pub fn from_config(config: &AppConfig) -> Self {
-        let backend: Arc<dyn CacheBackend> = if config.cache_mode == CacheMode::Off {
-            Arc::new(NoopCache)
-        } else {
-            build_backend(config)
-        };
+        // 后端始终建好:管理端可在运行时把 mode 从 off 切到 deterministic /
+        // always(PATCH /api/cache),若 off 时用 NoopCache,切换后仍读不到写不进。
+        // mode=off 时 key_for 直接返回 None,不会发生读写,行为仍与关闭一致。
+        let backend: Arc<dyn CacheBackend> = build_backend(config);
         if config.cache_mode != CacheMode::Off {
             tracing::info!(
                 "响应缓存已启用: mode={:?} backend={} scope={:?} ttl={}s",
@@ -90,11 +90,12 @@ impl GatewayCache {
         }
         Self {
             backend,
-            mode: config.cache_mode,
+            mode: AtomicU8::new(config.cache_mode.as_u8()),
+            ttl_secs: AtomicU64::new(config.cache_ttl_secs),
             scope: config.cache_scope,
-            ttl: Duration::from_secs(config.cache_ttl_secs),
             max_entry_bytes: config.cache_max_entry_bytes,
             hit_billing: config.cache_hit_billing,
+            counters: CacheCounters::default(),
         }
     }
 
@@ -107,16 +108,33 @@ impl GatewayCache {
     ) -> Self {
         Self {
             backend,
-            mode,
+            mode: AtomicU8::new(mode.as_u8()),
+            ttl_secs: AtomicU64::new(ttl.as_secs()),
             scope,
-            ttl,
             max_entry_bytes: 1024 * 1024,
             hit_billing: CacheHitBilling::Full,
+            counters: CacheCounters::default(),
         }
     }
 
+    pub fn mode(&self) -> CacheMode {
+        CacheMode::from_u8(self.mode.load(Ordering::Relaxed))
+    }
+
+    pub fn set_mode(&self, mode: CacheMode) {
+        self.mode.store(mode.as_u8(), Ordering::Relaxed);
+    }
+
+    pub fn ttl_secs(&self) -> u64 {
+        self.ttl_secs.load(Ordering::Relaxed)
+    }
+
+    pub fn set_ttl_secs(&self, secs: u64) {
+        self.ttl_secs.store(secs, Ordering::Relaxed);
+    }
+
     pub fn enabled(&self) -> bool {
-        self.mode != CacheMode::Off
+        self.mode() != CacheMode::Off
     }
 
     /// 请求可缓存时返回缓存键,否则 None。
@@ -133,7 +151,7 @@ impl GatewayCache {
         body: &Value,
         headers: &HeaderMap,
     ) -> Option<String> {
-        if !should_cache(self.mode, body, headers) {
+        if !should_cache(self.mode(), body, headers) {
             return None;
         }
         let scope = match self.scope {
@@ -144,7 +162,16 @@ impl GatewayCache {
     }
 
     pub async fn get(&self, key: &str) -> Option<CacheEntry> {
-        self.backend.get(key).await
+        match self.backend.get(key).await {
+            Some(entry) => {
+                self.counters.hits.fetch_add(1, Ordering::Relaxed);
+                Some(entry)
+            }
+            None => {
+                self.counters.misses.fetch_add(1, Ordering::Relaxed);
+                None
+            }
+        }
     }
 
     /// 写入缓存;超过单条大小上限的响应不缓存(防止大响应撑爆内存)。
@@ -153,11 +180,97 @@ impl GatewayCache {
             .map(|v| v.len())
             .unwrap_or(usize::MAX);
         if size > self.max_entry_bytes {
+            self.counters.oversized.fetch_add(1, Ordering::Relaxed);
             tracing::debug!("响应 {} 字节超过缓存单条上限,不缓存", size);
             return;
         }
-        self.backend.set(key, entry, self.ttl).await
+        self.counters.stores.fetch_add(1, Ordering::Relaxed);
+        self.backend
+            .set(key, entry, Duration::from_secs(self.ttl_secs()))
+            .await
     }
+
+    /// 管理端展示用的缓存状态快照(统计 + 运行时设置)。
+    pub fn status_json(&self) -> Value {
+        let hits = self.counters.hits.load(Ordering::Relaxed);
+        let misses = self.counters.misses.load(Ordering::Relaxed);
+        let stores = self.counters.stores.load(Ordering::Relaxed);
+        let oversized = self.counters.oversized.load(Ordering::Relaxed);
+        let lookups = hits + misses;
+        let hit_rate = if lookups > 0 {
+            hits as f64 / lookups as f64
+        } else {
+            0.0
+        };
+        serde_json::json!({
+            "mode": self.mode().as_str(),
+            "ttl_secs": self.ttl_secs(),
+            "backend": self.backend.name(),
+            "scope": match self.scope { CacheScope::User => "user", CacheScope::Global => "global" },
+            "hit_billing": match self.hit_billing { CacheHitBilling::Full => "full", CacheHitBilling::Free => "free" },
+            "max_entry_bytes": self.max_entry_bytes,
+            "stats": {
+                "hits": hits,
+                "misses": misses,
+                "stores": stores,
+                "oversized": oversized,
+                "entries": self.backend.len(),
+                "lookups": lookups,
+                "hit_rate": hit_rate,
+            }
+        })
+    }
+}
+
+const CACHE_SETTING_KEY: &str = "cache";
+
+/// 启动时加载管理端保存的缓存设置(覆盖 env 默认值)。
+pub async fn load_runtime(state: &AppState) {
+    match state.store.channels.get_setting(CACHE_SETTING_KEY).await {
+        Ok(Some(v)) => {
+            if let Some(mode) = v
+                .get("mode")
+                .and_then(Value::as_str)
+                .and_then(CacheMode::parse)
+            {
+                state.cache.set_mode(mode);
+            }
+            if let Some(ttl) = v
+                .get("ttl_secs")
+                .and_then(Value::as_u64)
+                .filter(|t| (1..=86_400).contains(t))
+            {
+                state.cache.set_ttl_secs(ttl);
+            }
+            tracing::info!(
+                "响应缓存运行时设置已加载: mode={} ttl={}s (env/默认之上覆盖)",
+                state.cache.mode().as_str(),
+                state.cache.ttl_secs()
+            );
+        }
+        Ok(None) => {
+            tracing::info!(
+                "响应缓存运行时设置未保存,使用 env/默认值: mode={} ttl={}s",
+                state.cache.mode().as_str(),
+                state.cache.ttl_secs()
+            );
+        }
+        Err(e) => tracing::warn!("读取 cache 设置失败,沿用 env/默认值: {e}"),
+    }
+}
+
+/// 持久化当前缓存设置(管理端 PATCH 后调用)。
+pub async fn save_runtime(state: &AppState) -> Result<(), String> {
+    let v = serde_json::json!({
+        "mode": state.cache.mode().as_str(),
+        "ttl_secs": state.cache.ttl_secs(),
+    });
+    state
+        .store
+        .channels
+        .set_setting(CACHE_SETTING_KEY, &v)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 fn build_backend(config: &AppConfig) -> Arc<dyn CacheBackend> {
@@ -427,6 +540,71 @@ mod tests {
             &warm,
             &hdr("max-age=0, No-Store")
         ));
+    }
+
+    #[tokio::test]
+    async fn runtime_mode_switch_ttl_and_stats() {
+        // 以 off 创建(默认部署形态),运行时切到 deterministic 后必须可写可读,
+        // 统计计数生效——验证管理端 PATCH /api/cache 的行为基础。
+        let cache = GatewayCache::new(
+            Arc::new(memory::MemoryCache::new(16)),
+            CacheMode::Off,
+            CacheScope::User,
+            Duration::from_secs(60),
+        );
+        let body = json!({"model": "m", "temperature": 0});
+        let h = HeaderMap::new();
+        assert!(
+            cache
+                .key_for(
+                    aikun_protocol::Protocol::OpenAi,
+                    "alice",
+                    Some("k1"),
+                    &body,
+                    &h
+                )
+                .is_none()
+        );
+        cache.set_mode(CacheMode::Deterministic);
+        cache.set_ttl_secs(30);
+        assert_eq!(cache.mode(), CacheMode::Deterministic);
+        assert_eq!(cache.ttl_secs(), 30);
+        let key = cache
+            .key_for(
+                aikun_protocol::Protocol::OpenAi,
+                "alice",
+                Some("k1"),
+                &body,
+                &h,
+            )
+            .expect("开启后应可缓存");
+        let entry = CacheEntry {
+            body: json!({"ok": true}),
+            usage: (1, 0, 1, 0),
+        };
+        assert!(cache.get(&key).await.is_none());
+        cache.put(&key, entry.clone()).await;
+        assert_eq!(cache.get(&key).await, Some(entry));
+        let status = cache.status_json();
+        assert_eq!(status["mode"], "deterministic");
+        assert_eq!(status["ttl_secs"], 30);
+        assert_eq!(status["stats"]["hits"], 1);
+        assert_eq!(status["stats"]["misses"], 1);
+        assert_eq!(status["stats"]["stores"], 1);
+        assert_eq!(status["stats"]["entries"], 1);
+        assert_eq!(status["stats"]["hit_rate"], 0.5);
+        cache.set_mode(CacheMode::Off);
+        assert!(
+            cache
+                .key_for(
+                    aikun_protocol::Protocol::OpenAi,
+                    "alice",
+                    Some("k1"),
+                    &body,
+                    &h
+                )
+                .is_none()
+        );
     }
 
     #[tokio::test]

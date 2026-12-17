@@ -130,6 +130,10 @@ pub struct ProviderConfig {
     pub rate_limit_cooldown_secs: i64,
     /// 每渠道额度不足冷却时长(秒);0 = 全局默认。
     pub quota_cooldown_secs: i64,
+    /// 每渠道每日 Token 预算;0 = 不限制。
+    pub daily_token_budget: i64,
+    /// 每渠道每月 Token 预算;0 = 不限制。
+    pub monthly_token_budget: i64,
 }
 
 /// 部分更新载荷:`Some` 字段才进 SET(等价旧实现的动态 SQL);全 None =
@@ -163,6 +167,9 @@ pub struct ProviderPatch {
     /// 每渠道冷却时长覆盖(秒);Some(0) = 恢复为全局默认。
     pub rate_limit_cooldown_secs: Option<i64>,
     pub quota_cooldown_secs: Option<i64>,
+    /// 每渠道 Token 预算(0 = 不限制)。
+    pub daily_token_budget: Option<i64>,
+    pub monthly_token_budget: Option<i64>,
     /// 手动解除限流/额度冷却(到期本来也会自动恢复)。
     pub clear_cooldown: bool,
     /// 重置运行态状态(清冷却 / 连败 / 错误率 / 延迟,健康回 unknown;
@@ -195,6 +202,8 @@ impl ProviderPatch {
             && self.default_protocol.is_none()
             && self.rate_limit_cooldown_secs.is_none()
             && self.quota_cooldown_secs.is_none()
+            && self.daily_token_budget.is_none()
+            && self.monthly_token_budget.is_none()
             && !self.clear_cooldown
             && !self.reset_state
     }
@@ -660,6 +669,8 @@ fn to_api_provider(row: &ChannelRow) -> ApiProvider {
         cooldown_reason: Some(row.cooldown_reason.clone()),
         rate_limit_cooldown_secs: Some(i64::from(row.rate_limit_cooldown_secs)),
         quota_cooldown_secs: Some(i64::from(row.quota_cooldown_secs)),
+        daily_token_budget: Some(row.daily_token_budget),
+        monthly_token_budget: Some(row.monthly_token_budget),
         created_at: crate::parse_db_time(&row.created_at),
         updated_at: crate::parse_db_time(&row.updated_at),
     }
@@ -708,6 +719,8 @@ fn fresh_row_from_config(id: &str, config: &ProviderConfig) -> ChannelRow {
         quota_cooldown_secs: config
             .quota_cooldown_secs
             .clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+        daily_token_budget: config.daily_token_budget,
+        monthly_token_budget: config.monthly_token_budget,
     }
 }
 
@@ -734,6 +747,8 @@ struct ProviderCandidate {
     balance_url: Option<String>,
     rate_limit_cooldown_secs: Option<i64>,
     quota_cooldown_secs: Option<i64>,
+    daily_token_budget: Option<i64>,
+    monthly_token_budget: Option<i64>,
 }
 
 impl ProviderCandidate {
@@ -766,6 +781,8 @@ impl ProviderCandidate {
             balance_url: b.balance_url.clone(),
             rate_limit_cooldown_secs: b.rate_limit_cooldown_secs,
             quota_cooldown_secs: b.quota_cooldown_secs,
+            daily_token_budget: b.daily_token_budget,
+            monthly_token_budget: b.monthly_token_budget,
         }
     }
 
@@ -810,6 +827,8 @@ impl ProviderCandidate {
             balance_url: shared.balance_url.clone(),
             rate_limit_cooldown_secs: shared.rate_limit_cooldown_secs,
             quota_cooldown_secs: shared.quota_cooldown_secs,
+            daily_token_budget: shared.daily_token_budget,
+            monthly_token_budget: shared.monthly_token_budget,
         }
     }
 }
@@ -940,6 +959,11 @@ fn validate_candidate(cand: &ProviderCandidate) -> Result<ProviderConfig, Proble
             .map_err(|detail| bad("invalid_cooldown_secs", &detail))?;
     let quota_cooldown_secs = valid_cooldown_secs(cand.quota_cooldown_secs, "quota_cooldown_secs")
         .map_err(|detail| bad("invalid_cooldown_secs", &detail))?;
+    let daily_token_budget = valid_token_budget(cand.daily_token_budget, "daily_token_budget")
+        .map_err(|detail| bad("invalid_token_budget", &detail))?;
+    let monthly_token_budget =
+        valid_token_budget(cand.monthly_token_budget, "monthly_token_budget")
+            .map_err(|detail| bad("invalid_token_budget", &detail))?;
     Ok(ProviderConfig {
         name,
         provider_type,
@@ -974,7 +998,18 @@ fn validate_candidate(cand: &ProviderCandidate) -> Result<ProviderConfig, Proble
             .to_string(),
         rate_limit_cooldown_secs,
         quota_cooldown_secs,
+        daily_token_budget,
+        monthly_token_budget,
     })
+}
+
+/// 每渠道 Token 预算的合法区间:0(不限制)..=1e12(一万亿 tokens)。
+fn valid_token_budget(value: Option<i64>, field: &str) -> Result<i64, String> {
+    match value {
+        None => Ok(0),
+        Some(v) if (0..=1_000_000_000_000).contains(&v) => Ok(v),
+        Some(v) => Err(format!("{field} 必须在 0..=1000000000000 之间(当前 {v})")),
+    }
 }
 
 /// 每渠道冷却时长覆盖的合法区间:0(全局默认)..=86400(一天)。
@@ -1337,6 +1372,23 @@ impl AdminProvidersService {
                 }
             }
         }
+        for (field, value) in [
+            ("daily_token_budget", body.daily_token_budget),
+            ("monthly_token_budget", body.monthly_token_budget),
+        ] {
+            if let Some(v) = value {
+                match valid_token_budget(Some(v), field) {
+                    Ok(v) => {
+                        if field == "daily_token_budget" {
+                            patch.daily_token_budget = Some(v);
+                        } else {
+                            patch.monthly_token_budget = Some(v);
+                        }
+                    }
+                    Err(detail) => return bad("invalid_token_budget", &detail),
+                }
+            }
+        }
         patch.clear_cooldown = body.clear_cooldown.unwrap_or(false);
         patch.reset_state = body.reset_state.unwrap_or(false);
 
@@ -1616,6 +1668,8 @@ impl AdminProvidersService {
                 timeout_secs: Some(i64::from(row.timeout_secs)),
                 rate_limit_cooldown_secs: Some(i64::from(row.rate_limit_cooldown_secs)),
                 quota_cooldown_secs: Some(i64::from(row.quota_cooldown_secs)),
+                daily_token_budget: Some(row.daily_token_budget),
+                monthly_token_budget: Some(row.monthly_token_budget),
             })
             .collect();
         AdminExportProvidersServerResponse::Ok(serde_json::json!({
@@ -1680,6 +1734,8 @@ impl AdminProvidersService {
                 balance_url: item.balance_url.clone(),
                 rate_limit_cooldown_secs: item.rate_limit_cooldown_secs,
                 quota_cooldown_secs: item.quota_cooldown_secs,
+                daily_token_budget: item.daily_token_budget,
+                monthly_token_budget: item.monthly_token_budget,
             };
             // zcode 渠道：若未带区域标记，按 website_url 补全，保证调度可靠
             if cand.channel_kind.as_deref() == Some("zcode") {
@@ -2271,6 +2327,8 @@ mod tests {
             balance_url: None,
             rate_limit_cooldown_secs: None,
             quota_cooldown_secs: None,
+            daily_token_budget: None,
+            monthly_token_budget: None,
         }
     }
 

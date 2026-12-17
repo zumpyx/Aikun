@@ -432,6 +432,10 @@ pub struct StoredProviderConfig {
     pub rate_limit_cooldown_secs: i64,
     /// 每渠道额度不足冷却时长(秒);0 = 全局默认。
     pub quota_cooldown_secs: i64,
+    /// 每渠道每日 Token 预算;0 = 不限制。
+    pub daily_token_budget: i64,
+    /// 每渠道每月 Token 预算;0 = 不限制。
+    pub monthly_token_budget: i64,
 }
 
 /// 管理面 PATCH(Some 才进 SET;`api_key_stored`/`key_hash` 成对)。
@@ -460,6 +464,8 @@ pub struct StoredProviderPatch {
     pub default_protocol: Option<String>,
     pub rate_limit_cooldown_secs: Option<i64>,
     pub quota_cooldown_secs: Option<i64>,
+    pub daily_token_budget: Option<i64>,
+    pub monthly_token_budget: Option<i64>,
     /// 手动解除冷却(限流/额度不足的临时状态)。
     pub clear_cooldown: bool,
     /// 重置运行态状态(同 ProviderPatch::reset_state)。
@@ -516,6 +522,8 @@ pub struct ProviderPatch {
     pub balance_url: Option<String>,
     pub rate_limit_cooldown_secs: Option<i32>,
     pub quota_cooldown_secs: Option<i32>,
+    pub daily_token_budget: Option<i64>,
+    pub monthly_token_budget: Option<i64>,
     /// 手动解除冷却(限流/额度不足的临时状态)。
     pub clear_cooldown: bool,
     /// 重置运行态状态:清冷却 / 连败 / 错误率 / 延迟,健康回 unknown;
@@ -613,6 +621,8 @@ impl PgChannels {
                     &v.balance_url,
                     &v.rate_limit_cooldown_secs,
                     &v.quota_cooldown_secs,
+                    &v.daily_token_budget,
+                    &v.monthly_token_budget,
                     &now,
                     &now,
                 ],
@@ -683,9 +693,10 @@ const INSERT_PROVIDER_SQL: &str = "
         id, name, provider_type, channel_kind, openai_base_url, anthropic_base_url,
         api_key, key_hash, models, model_mapping, protocols, default_protocol,
         priority, weight, max_retries, timeout_secs, proxy_url, note, website_url,
-        balance_url, rate_limit_cooldown_secs, quota_cooldown_secs, created_at, updated_at
+        balance_url, rate_limit_cooldown_secs, quota_cooldown_secs, daily_token_budget,
+        monthly_token_budget, created_at, updated_at
     )
-    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24)
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26)
     RETURNING *";
 
 const MODEL_HEALTH_COLUMNS: &str = "provider_id, model, status, latency_ms, error, checked_at";
@@ -750,6 +761,8 @@ fn provider_from_row(row: &Row) -> Result<Provider, tokio_postgres::Error> {
         cooldown_reason: row.try_get("cooldown_reason")?,
         rate_limit_cooldown_secs: row.try_get("rate_limit_cooldown_secs")?,
         quota_cooldown_secs: row.try_get("quota_cooldown_secs")?,
+        daily_token_budget: row.try_get("daily_token_budget")?,
+        monthly_token_budget: row.try_get("monthly_token_budget")?,
         created_at: stamp(row, "created_at")?,
         updated_at: stamp(row, "updated_at")?,
     })
@@ -934,6 +947,8 @@ struct ProviderValues<'a> {
     balance_url: &'a str,
     rate_limit_cooldown_secs: i32,
     quota_cooldown_secs: i32,
+    daily_token_budget: i64,
+    monthly_token_budget: i64,
 }
 
 #[async_trait::async_trait]
@@ -1056,6 +1071,8 @@ impl ChannelStore for PgChannels {
             // (管理面建行走 insert_provider_stored,可带覆盖值)。
             rate_limit_cooldown_secs: 0,
             quota_cooldown_secs: 0,
+            daily_token_budget: 0,
+            monthly_token_budget: 0,
         })
         .await
     }
@@ -1136,6 +1153,12 @@ impl ChannelStore for PgChannels {
         }
         if let Some(v) = patch.quota_cooldown_secs {
             sets.set("quota_cooldown_secs", "int4", v);
+        }
+        if let Some(v) = patch.daily_token_budget {
+            sets.set("daily_token_budget", "int8", v);
+        }
+        if let Some(v) = patch.monthly_token_budget {
+            sets.set("monthly_token_budget", "int8", v);
         }
         if patch.clear_cooldown {
             sets.set_literal("cooldown_until = NULL");
@@ -1625,6 +1648,8 @@ impl ChannelStore for PgChannels {
                         row.try_get::<_, i32>("rate_limit_cooldown_secs")?,
                     ),
                     quota_cooldown_secs: i64::from(row.try_get::<_, i32>("quota_cooldown_secs")?),
+                    daily_token_budget: row.try_get("daily_token_budget")?,
+                    monthly_token_budget: row.try_get("monthly_token_budget")?,
                 })
             })
             .transpose()
@@ -1662,6 +1687,8 @@ impl ChannelStore for PgChannels {
                 config.rate_limit_cooldown_secs,
             )?,
             quota_cooldown_secs: narrow("quota_cooldown_secs", config.quota_cooldown_secs)?,
+            daily_token_budget: config.daily_token_budget,
+            monthly_token_budget: config.monthly_token_budget,
         })
         .await
     }
@@ -1756,6 +1783,12 @@ impl ChannelStore for PgChannels {
                 "int4",
                 narrow("quota_cooldown_secs", v)?,
             );
+        }
+        if let Some(v) = patch.daily_token_budget {
+            sets.set("daily_token_budget", "int8", v);
+        }
+        if let Some(v) = patch.monthly_token_budget {
+            sets.set("monthly_token_budget", "int8", v);
         }
         if patch.clear_cooldown {
             sets.set_literal("cooldown_until = NULL");

@@ -1143,6 +1143,17 @@ async fn load_provider(
     })
 }
 
+/// 后台定时刷新账号额度快照(容量估算用);复用 GET/POST 处理器,
+/// 错误只留痕不影响调用方。
+pub(crate) async fn refresh_account_info(state: &crate::AppState, id: &str) {
+    let _ = account_info(
+        State(state.clone()),
+        Path(id.to_string()),
+        axum::http::Method::POST,
+    )
+    .await;
+}
+
 async fn account_info(
     State(state): State<AppState>,
     Path(id): Path<String>,

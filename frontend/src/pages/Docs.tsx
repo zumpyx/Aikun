@@ -27,7 +27,7 @@ export default function Docs() {
         <CardHeader><CardTitle>AI 代理 — OpenAI 兼容接口</CardTitle></CardHeader>
         <CardContent className="space-y-2">
           <p className="text-sm text-muted-foreground">与 OpenAI API 格式完全兼容，可用任何 OpenAI SDK 直接调用。支持流式（stream: true）。同一把密钥请求同一个模型时固定走同一个渠道，这个渠道失败后才会切换。</p>
-          <p className="text-sm text-muted-foreground">路径里的 <code>/v1</code> 可带可不带：<code>/v1/chat/completions</code>、<code>/chat/completions</code>、<code>/v1/v1/chat/completions</code> 是同一个端点，Responses、Messages、models、embeddings、images、rerank、mcp 以及任何其它协议端点都同理（除管理面 <code>/api</code> 与静态资源外，重复 / 缺失的 <code>/v1</code> 都会自动归一），base_url 填法不会导致 404。模型名一律小写对外（<code>GET /v1/models</code> 列出的就是可直接填写的 id），请求时大小写不敏感。</p>
+          <p className="text-sm text-muted-foreground">路径里的 <code>/v1</code> 可带可不带：<code>/v1/chat/completions</code>、<code>/chat/completions</code>、<code>/v1/v1/chat/completions</code> 是同一个端点；Responses、Messages、models、embeddings、images、rerank、mcp 等 AI 端点都按同样规则归一（带过 <code>/v1</code> 的路径自动归一，不带 <code>/v1</code> 的 AI 端点会自动补上；管理面 <code>/api</code>、静态资源与未知路径不受影响）。模型名一律小写对外（<code>GET /v1/models</code> 列出的就是可直接填写的 id），请求时大小写不敏感。</p>
           <h3 className="pt-2 font-semibold">Chat Completions</h3>
           <CodeBlock>{`POST ${baseUrl}/v1/chat/completions
 Authorization: Bearer sk-...
@@ -195,6 +195,13 @@ Content-Type: application/json
 
 → 201
 {"amount": 10.0, "balance": 25.5}`}</CodeBlock>
+        </CardContent>
+      </Card>
+      <Card>
+        <CardHeader><CardTitle>响应缓存与渠道容量(管理端)</CardTitle></CardHeader>
+        <CardContent className="space-y-2">
+          <p className="text-sm text-muted-foreground">响应缓存只作用于非流式成功响应(带 tools 或多模态图片、请求头 <code>Cache-Control: no-cache / no-store</code> 会跳过)。管理端「数据总览 → 响应缓存」可切换 <code>off</code> / <code>deterministic</code>(仅 <code>temperature=0</code>)/ <code>always</code> 与 TTL,保存后立即生效、重启后保留,并显示命中率等统计;命中时响应头带 <code>x-aikun-cache: HIT</code>,未命中带 <code>MISS</code>。</p>
+          <p className="text-sm text-muted-foreground">渠道容量来自三处:上游响应的 <code>x-ratelimit-*</code> / <code>anthropic-ratelimit-*</code> 头、订阅渠道的账号额度快照、渠道表单里的每日 / 每月 Token 预算。「渠道 → 详情」的「容量 / 消耗」显示剩余量、今日 / 本月用量、消耗速率与预计耗尽时间。剩余偏低时该渠道自动降权、其它渠道优先;明确耗尽(rate-limit remaining=0、额度 0、预算用尽)时冷却到 reset 时间。限流、额度不足与平台排队不会重试同一渠道,而是立刻切换。</p>
         </CardContent>
       </Card>
     </div>

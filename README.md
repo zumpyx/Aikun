@@ -21,7 +21,9 @@
 - **Key 限额**:每把 API Key 可独立配置每分钟请求数、每日 Token 额度与并发请求上限
 - **健康观测**:渠道健康检查(默认每 30 秒 ping 一次)+ 模型级测试矩阵(每 30 分钟自动探测,绿/红/灰小方格一目了然),也可手动单点测试或一键全测
 - **渠道适配器**:每种上游是一个渠道适配器(`ChannelAdapter`),URL、鉴权、请求/响应修补都在适配器里;兼容 OpenAI/Anthropic 的上游直接用「通用」类型,特殊上游(如 Grok Build、Kimi Code、MiniMax Code、WorkBuddy、Qoder)新增一个适配器即可接入,详见 [docs/refactor-plan.md](docs/refactor-plan.md)
-- **响应缓存(可选)**:非流式请求的网关侧响应缓存,默认关闭;进程内内存后端(零外部依赖),按用户隔离、命中照常计费
+- **响应缓存**:非流式请求的网关侧响应缓存,默认关闭;进程内内存后端(零外部依赖),按用户隔离、命中照常计费;管理端「数据总览」卡可运行时切换 `off` / `deterministic` / `always` 与 TTL,实时查看命中 / 未命中 / 写入 / 缓存条目与命中率(`GET/PATCH /api/cache`)
+- **容量感知调度**:每次上游响应记录 `rate-limit` 剩余量(remaining=0 冷却到 reset 时间);订阅渠道从账号额度快照(ZCode 限额窗口 / MiniMax 百分比 / WorkBuddy·Qoder credits / Kimi·Grok 额度)取剩余量并由后台定时刷新;通用渠道可设每日 / 每月 Token 预算。后台按 `request_logs` 聚合消耗速率与已用量,剩余偏低或预计很快耗尽时自动降权换渠道,明确耗尽则冷却到重置时间(`GET /api/channels/capacity`,渠道详情可看今日 / 本月消耗、速率、预计耗尽与余量)
+- **限流 / 排队不重试**:429、额度不足(402 / 额度类 403)与平台排队不再等待或重试同一渠道;Qoder 排队与 ZCode 闲时免费通道排队立即置冷却并切换渠道,ZCode「限额将在 … 重置」等错误体里的重置时间直接作为冷却截止;全部渠道都耗尽时回 429 + `Retry-After`
 - **轻量稳定**:Rust 编写,单二进制内嵌管理前端;数据放在 PostgreSQL。musl 静态编译,解压即跑
 - **安全默认**:API Key 哈希存储(明文仅在创建时展示一次)、JWT 改密即失效、登录限流、CSP / CORS 白名单、渠道凭证脱敏回显
 
@@ -145,11 +147,14 @@ export AIKUN_JWT_SECRET=$(openssl rand -hex 32)
 | `--auto-disable-threshold` | `AIKUN_AUTO_DISABLE_THRESHOLD` | `5` | 连续失败自动禁用阈值 |
 | `--rate-limit-cooldown-secs` | `AIKUN_RATE_LIMIT_COOLDOWN_SECS` | `300` | 渠道被上游限流(429)后的默认冷却时长(秒):冷却期内不参与选路、不计连败、不禁用,到期自动恢复。上游给了 `Retry-After` 以它为准;渠道上可单独覆盖 |
 | `--quota-cooldown-secs` | `AIKUN_QUOTA_COOLDOWN_SECS` | `600` | 渠道额度不足(402、错误体写明余额/额度不足的 403/429)后的默认冷却时长(秒),规则同上 |
+| (仅环境变量) | `AIKUN_CAPACITY_USAGE_REFRESH_SECS` | `30` | 容量后台聚合 `request_logs` 用量、同步额度快照与耗尽冷却的周期(秒) |
+| (仅环境变量) | `AIKUN_QUOTA_REFRESH_SECS` | `300` | 定时刷新订阅渠道账号额度快照的周期(秒);0/非法值按默认 |
+| (仅环境变量) | `AIKUN_ZCODE_OFFPEAK_WAIT_SECS` | `0` | ZCode 闲时免费通道排队等待预算(秒);0 = 不等,回退订阅路径/切换渠道 |
 | `--request-timeout-secs` | `AIKUN_REQUEST_TIMEOUT_SECS` | `120` | 单次上游请求超时(秒) |
 | `--log-retention-days` | `AIKUN_LOG_RETENTION_DAYS` | `30` | 请求日志保留天数 |
 | `--cors-allowed-origins` | `AIKUN_CORS_ALLOWED_ORIGINS` | (空,仅同源) | CORS 白名单,逗号分隔 |
 | `--trust-x-forwarded-for` | `AIKUN_TRUST_X_FORWARDED_FOR` | (关) | 置 `1` 信任 X-Forwarded-For,仅限可信反代之后 |
-| `--cache-mode` | `AIKUN_CACHE_MODE` | `off` | 响应缓存:`off` / `deterministic`(仅 temperature=0)/ `always` |
+| `--cache-mode` | `AIKUN_CACHE_MODE` | `off` | 响应缓存:`off` / `deterministic`(仅 temperature=0)/ `always`。管理端 `PATCH /api/cache` 保存的设置重启后仍会覆盖这里的默认值 |
 | `--cache-ttl-secs` | `AIKUN_CACHE_TTL_SECS` | `300` | 缓存有效期(秒) |
 | `--cache-max-entries` | `AIKUN_CACHE_MAX_ENTRIES` | `10000` | 内存缓存最大条目数 |
 | `--cache-max-entry-bytes` | `AIKUN_CACHE_MAX_ENTRY_BYTES` | `1048576` | 单条缓存响应大小上限 |
@@ -237,7 +242,9 @@ crates/
 
 **订阅型账号渠道**(在线登录、refresh token 托管、账号活动,如 ZCode / Grok Build / Kimi Code / MiniMax Code / WorkBuddy / Qoder)在适配器之外,还要在 `aikun/src/channel/` 下各有一个模块:`init(…)` 在启动时注入上游根并把本应用登记进凭证管理器,外加登录 / 账号信息 / 活动接口与每日定时任务。上游根必须留成配置项(`AIKUN_<渠道>_*`)——端到端测试靠它把全部上游流量指向模拟服务,写死的话测试会带着假凭证去敲真实上游。
 
-**响应缓存**:设置 `AIKUN_CACHE_MODE=deterministic` 开启。只缓存非流式成功响应;准入检查先于缓存(余额/限额不会被绕过);命中时响应头带 `x-aikun-cache: HIT`,请求日志照常记录(`provider_id` 为空);请求头 `Cache-Control: no-cache` 可跳过缓存。
+**响应缓存**:设置 `AIKUN_CACHE_MODE=deterministic` 开启,或在管理端「数据总览 → 响应缓存」卡里切换模式与 TTL(保存到 settings,重启后仍生效;界面实时显示命中 / 未命中 / 写入 / 条目数与命中率)。只缓存非流式成功响应;准入检查先于缓存(余额/限额不会被绕过);未命中且可缓存时响应头带 `x-aikun-cache: MISS`,命中时带 `x-aikun-cache: HIT` 且不再请求上游,请求日志照常记录(`provider_id` 为空);请求头 `Cache-Control: no-cache` / `no-store`、带 tools 或多模态图片的请求会跳过。`GET/PATCH /api/cache` 是对应的管理接口。
+
+**容量与调度**:容量状态是进程内、可重建的调度缓存,事实(用量、冷却、账号额度快照)仍在库里。三个剩余量来源:上游响应的 `x-ratelimit-*` / `anthropic-ratelimit-*` 头;订阅渠道已落库的账号额度快照(ZCode 5h/周窗口、MiniMax 额度百分比、WorkBuddy / Qoder credits、Kimi / Grok 额度),后台每 `AIKUN_QUOTA_REFRESH_SECS` 秒刷新一次;渠道表单里的「每日 / 每月 Token 预算」(0 = 不限制),用量按 `request_logs` 的 `provider_id` 每 `AIKUN_CAPACITY_USAGE_REFRESH_SECS` 秒聚合。剩余比例低于阈值、或按近 10 分钟 / 1 小时速率预计很快耗尽时该渠道降权(其它渠道优先),明确耗尽(rate-limit remaining=0、额度 0、预算用尽)则冷却到 reset / 日界 / 月界。`GET /api/channels/capacity` 返回每个渠道的剩余量、今日 / 本月用量、消耗速率、预计耗尽时间与冷却/耗尽时间;`POST /api/channels/capacity` 手动触发一次同步;渠道详情里直接展示这些数据并带「刷新容量」按钮。限流 / 额度不足 / 平台排队时不再等待或重试同一渠道:立即冷却并切换,Qoder 与 ZCode 闲时排队都按上游给的等待/重置时间冷却。
 
 ## 计费
 

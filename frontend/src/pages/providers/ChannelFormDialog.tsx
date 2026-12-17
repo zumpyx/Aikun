@@ -43,6 +43,9 @@ interface FormState {
   /** 每渠道冷却时长覆盖(秒);0 = 全局默认 */
   rateLimitCooldown: string
   quotaCooldown: string
+  /** 每渠道每日/每月 Token 预算;0 = 不限制 */
+  dailyBudget: string
+  monthlyBudget: string
 }
 
 const toInt = (v: string, d: number) => { const n = parseInt(v, 10); return Number.isNaN(n) ? d : n }
@@ -83,6 +86,8 @@ function initialForm(def: BuiltinDef | null, editing: ProviderDetail | null): Fo
     fetching: false,
     rateLimitCooldown: String(editing?.rate_limit_cooldown_secs ?? 0),
     quotaCooldown: String(editing?.quota_cooldown_secs ?? 0),
+    dailyBudget: String(editing?.daily_token_budget ?? 0),
+    monthlyBudget: String(editing?.monthly_token_budget ?? 0),
     modelsStatus: def && !editing
       ? oauthDefaults.length > 0
         ? `默认 ${oauthDefaults.join(' / ')};创建后在「详情」里点「获取模型」同步上游目录`
@@ -129,6 +134,8 @@ function buildBody(form: FormState, batch: boolean, def: BuiltinDef | null, edit
     // 限流 / 额度不足的冷却时长覆盖:0 = 用全局默认(上游 Retry-After 优先)
     rate_limit_cooldown_secs: Math.min(86_400, Math.max(0, toInt(form.rateLimitCooldown, 0))),
     quota_cooldown_secs: Math.min(86_400, Math.max(0, toInt(form.quotaCooldown, 0))),
+    daily_token_budget: Math.max(0, toInt(form.dailyBudget, 0)),
+    monthly_token_budget: Math.max(0, toInt(form.monthlyBudget, 0)),
     proxy_url: form.proxy,
   }
   if (batch) body.api_keys = keyList(form.key)
@@ -510,7 +517,18 @@ function ChannelFormFields({ form, setForm, batch, def, editing, noteLocked }: {
           <Input type="number" min={0} max={86400} value={form.quotaCooldown} onChange={(e) => setForm((f) => ({ ...f, quotaCooldown: e.target.value }))} />
         </div>
       </div>
-      <p className="text-xs text-muted-foreground">上游限流(429)或额度不足(402 / 余额不足)时渠道临时退出选路,到期自动恢复;0 = 用全局默认(限流 5 分钟、额度不足 10 分钟),上游给了 Retry-After 则以它为准。</p>
+      <p className="text-xs text-muted-foreground">上游限流(429)或额度不足(402 / 余额不足)时渠道临时退出选路,到期自动恢复;0 = 用全局默认(限流 5 分钟、额度不足 10 分钟),上游给了 Retry-After 或错误体写了重置时间则以它为准。</p>
+      <div className="grid grid-cols-2 gap-3">
+        <div className="space-y-1.5">
+          <Label>每日 Token 预算</Label>
+          <Input type="number" min={0} value={form.dailyBudget} onChange={(e) => setForm((f) => ({ ...f, dailyBudget: e.target.value }))} />
+        </div>
+        <div className="space-y-1.5">
+          <Label>每月 Token 预算</Label>
+          <Input type="number" min={0} value={form.monthlyBudget} onChange={(e) => setForm((f) => ({ ...f, monthlyBudget: e.target.value }))} />
+        </div>
+      </div>
+      <p className="text-xs text-muted-foreground">预算用于没有上游额度接口的渠道估算剩余量(0 = 不限制,按 UTC 零点/月初重置);用量从请求日志聚合。剩余偏低时该渠道会自动降权,其它渠道优先。</p>
       <ProxyField
         initial={editing ? PROXY_KEEP : (def?.defaultProxy ?? '')}
         onChange={(v) => setForm((f) => ({ ...f, proxy: v ?? PROXY_KEEP }))}

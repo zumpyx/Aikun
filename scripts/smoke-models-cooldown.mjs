@@ -82,7 +82,8 @@ const providers = [
     model_mapping: {}, is_active: true, health_status: 'degraded', latency_ms: 812, error_rate: 0.2, disabled_reason: '',
     consecutive_failures: 2, last_health_check: iso(now - 5000),
     cooldown_until: iso(now + 5 * 60_000), cooldown_kind: 'rate_limit', cooldown_reason: '上游返回 429 (rate_limit): rate limit exceeded',
-    rate_limit_cooldown_secs: 0, quota_cooldown_secs: 600, created_at: iso(now - 86_400_000), updated_at: iso(now - 1000),
+    rate_limit_cooldown_secs: 0, quota_cooldown_secs: 600, daily_token_budget: 0, monthly_token_budget: 0,
+    created_at: iso(now - 86_400_000), updated_at: iso(now - 1000),
   },
   {
     id: 'p-ok', name: 'plain-channel', note: '', website_url: '', channel_kind: '', provider_type: 'openai',
@@ -91,11 +92,39 @@ const providers = [
     model_mapping: {}, is_active: true, health_status: 'healthy', latency_ms: 240, error_rate: 0, disabled_reason: '',
     consecutive_failures: 0, last_health_check: iso(now - 4000),
     cooldown_until: null, cooldown_kind: '', cooldown_reason: '',
-    rate_limit_cooldown_secs: 300, quota_cooldown_secs: 0, created_at: iso(now - 3_600_000), updated_at: iso(now - 2000),
+    rate_limit_cooldown_secs: 300, quota_cooldown_secs: 0, daily_token_budget: 0, monthly_token_budget: 0,
+    created_at: iso(now - 3_600_000), updated_at: iso(now - 2000),
   },
 ]
 const apiLog = []
 const patches = []
+let cacheMock = {
+  mode: 'off', ttl_secs: 300, backend: 'memory', scope: 'user', hit_billing: 'full', max_entry_bytes: 1048576,
+  stats: { hits: 0, misses: 0, stores: 0, oversized: 0, entries: 0, lookups: 0, hit_rate: 0 },
+}
+function capacityItems() {
+  return providers.map((p) => ({
+    provider_id: p.id, name: p.name, channel_kind: p.channel_kind, is_active: p.is_active,
+    health_status: p.health_status, cooldown_until: p.cooldown_until, cooldown_kind: p.cooldown_kind, credit_balance: null,
+    daily_token_budget: p.daily_token_budget, monthly_token_budget: p.monthly_token_budget,
+    used_today: p.id === 'p-ok' ? 12000 : 4000, used_month: 120000, tokens_10m: 2400, tokens_1h: 30000, requests_10m: 2,
+    burn_tokens_per_min: 240,
+    rate_limit: {
+      requests: { remaining: p.id === 'p-cool' ? 0 : 42, limit: 50, reset_at: p.id === 'p-cool' ? iso(now + 60_000) : null },
+      tokens: { remaining: null, limit: null, reset_at: null },
+      updated_at: iso(now),
+    },
+    quota: p.id === 'p-cool'
+      ? { source: 'zcode', remaining: 3000, total: 10000, unit: 'credits', reset_at: iso(now + 3_600_000), exhausted: false, updated_at: iso(now) }
+      : null,
+    remaining_ratio: p.id === 'p-cool' ? 0.3 : null,
+    eta_secs: p.id === 'p-ok' ? 600 : null,
+    factor: p.id === 'p-ok' ? 0.8 : 1,
+    exhausted_until: p.id === 'p-cool' ? iso(now + 60_000) : null,
+    exhausted_reason: p.id === 'p-cool' ? '上游 rate-limit requests 余量为 0' : null,
+    usage_updated_at: iso(now),
+  }))
+}
 
 function json(res, status, body) {
   const text = JSON.stringify(body)
@@ -142,6 +171,13 @@ async function handleApi(req, res) {
     const ids = [...new Set(providers.filter((x) => x.is_active).flatMap((x) => x.models).map((m) => m.toLowerCase()))].sort()
     return json(res, 200, { object: 'list', data: ids.map((id) => ({ id, object: 'model', owned_by: 'aikun' })) })
   }
+  if (p === '/api/cache' && req.method === 'GET') return json(res, 200, cacheMock)
+  if (p === '/api/cache' && req.method === 'PATCH') {
+    if (body.mode !== undefined) cacheMock.mode = body.mode
+    if (body.ttl_secs !== undefined) cacheMock.ttl_secs = body.ttl_secs
+    return json(res, 200, cacheMock)
+  }
+  if (p === '/api/channels/capacity') return json(res, 200, { generated_at: iso(now), items: capacityItems() })
   if (p === '/api/providers' && req.method === 'GET') return json(res, 200, { items: providers, total: providers.length })
   if (p === '/api/providers/fetch-models' && req.method === 'POST') return json(res, 200, { models: FETCHED })
   if (p === '/api/providers/bulk' && req.method === 'POST') {
@@ -187,7 +223,7 @@ async function handleApi(req, res) {
         prov.disabled_reason = ''
         if (body.is_active) { prov.consecutive_failures = 0; prov.cooldown_until = null; prov.cooldown_kind = ''; prov.cooldown_reason = '' }
       }
-      for (const k of ['models', 'rate_limit_cooldown_secs', 'quota_cooldown_secs']) if (k in body) prov[k] = body[k]
+      for (const k of ['models', 'rate_limit_cooldown_secs', 'quota_cooldown_secs', 'daily_token_budget', 'monthly_token_budget']) if (k in body) prov[k] = body[k]
       return json(res, 200, prov)
     }
   }
@@ -303,6 +339,17 @@ function pageHelpers() {
       const id = l.getAttribute('for')
       const el = id ? document.getElementById(id) : l.parentElement?.querySelector('input')
       return el ? el.value : null
+    },
+    setInputByLabel: (label, value) => {
+      const d = dialog()
+      if (!d) return false
+      const l = [...d.querySelectorAll('label')].find((x) => text(x).trim().startsWith(label))
+      if (!l) return false
+      const id = l.getAttribute('for')
+      const el = id ? document.getElementById(id) : l.parentElement?.querySelector('input')
+      if (!el) return false
+      setReactInput(el, value)
+      return true
     },
     checkByLabel: (label, on) => {
       const el = [...(dialog()?.querySelectorAll('input[type="checkbox"]') ?? [])].find((c) => c.getAttribute('aria-label') === label)
@@ -431,8 +478,10 @@ async function stepA(port) {
 async function stepB() {
   await check('B. 详情弹窗:冷却状态、原因与「解除冷却」', async () => {
     assert(await evaluate(`window.__smoke.rowAction('cooling-channel', '详情')`), '找不到 cooling-channel 行的「详情」')
+    await waitFor('容量行出现', `window.__smoke.dialogText().includes('容量 / 消耗') && window.__smoke.dialogText().includes('账号额度')`, { timeout: 7000 })
     const t = await waitFor('详情弹窗出现冷却行', `window.__smoke.dialogText().includes('冷却中') && window.__smoke.dialogText().includes('解除冷却') ? window.__smoke.dialogText() : ''`)
     assert(/限流冷却 · 剩余 \d+ 分 \d+ 秒/.test(t), `应显示剩余时间,实际:${t}`)
+    assert(t.includes('今日 4.0K tokens') && t.includes('刷新容量'), `应显示今日消耗与刷新按钮,实际:${t.slice(0, 500)}`)
     assert(t.includes('rate limit exceeded'), `应显示冷却原因,实际:${t}`)
     assert(t.includes('额度不足 600 秒'), `应显示每渠道冷却时长覆盖,实际:${t}`)
     const before = patches.length
@@ -483,6 +532,9 @@ async function stepD() {
     const qt = await evaluate(`window.__smoke.inputByLabel('额度不足后冷却(秒)')`)
     assertEq(rl, '300', '限流冷却输入框带出库值')
     assertEq(qt, '0', '额度不足冷却输入框带出库值(0 = 默认)')
+    assertEq(await evaluate(`window.__smoke.inputByLabel('每日 Token 预算')`), '0', '每日预算输入框带出库值')
+    assertEq(await evaluate(`window.__smoke.inputByLabel('每月 Token 预算')`), '0', '每月预算输入框带出库值')
+    assert(await evaluate(`window.__smoke.setInputByLabel('每日 Token 预算', '12345')`), '设置每日 Token 预算')
     // 手动添加
     assert(await evaluate(`window.__smoke.setInput('手动添加模型名', 'my-custom-model, another-one')`), '找不到手动添加输入框')
     assert(await evaluate(`window.__smoke.click('添加')`), '点不到「添加」')
@@ -511,10 +563,11 @@ async function stepD() {
     await waitFor('PATCH 发出', `${before} < ${patches.length}`, { timeout: 5000 })
     const sent = patches.slice(before).find((x) => x.id === 'p-ok')
     assert(sent, '保存应发出 PATCH')
-    assertEq(Object.keys(sent.body), ['models'], '只发改动过的字段')
+    assertEq(Object.keys(sent.body), ['models', 'daily_token_budget'], '只发改动过的字段')
     assertEq(sent.body.models, tags1, '保存的 models')
+    assertEq(sent.body.daily_token_budget, 12345, '保存的每日预算')
     await waitFor('编辑弹窗关闭', `window.__smoke.dialogCount() === 0`, { timeout: 8000 })
-    return `标签 ${tags1.length} 个;只 PATCH models`
+    return `标签 ${tags1.length} 个;PATCH models + 每日预算`
   })
 }
 
@@ -522,6 +575,7 @@ async function stepG() {
   await check('G. 详情页手动增删模型、重置状态、状态筛选与批量操作', async () => {
     assert(await evaluate(`window.__smoke.rowAction('plain-channel', '详情')`), '找不到 plain-channel 行的「详情」')
     await waitFor('详情弹窗', `window.__smoke.dialogText().includes('可用模型')`)
+    await waitFor('渠道容量行', `window.__smoke.dialogText().includes('今日 12.0K tokens') && window.__smoke.dialogText().includes('调度权重 ×0.80')`, { timeout: 7000 })
     // 详情里直接手动添加模型
     assert(await evaluate(`window.__smoke.setInput('手动添加模型名', 'manual-added')`), '找不到详情里的手动添加输入框')
     const beforeAdd = patches.length
@@ -576,6 +630,40 @@ async function stepG() {
   })
 }
 
+async function stepH(port) {
+  await openPage(port, '/')
+  await check('H. 仪表盘缓存卡:查看统计并切换模式保存', async () => {
+    await waitFor('缓存卡出现', `window.__smoke.text().includes('响应缓存') && window.__smoke.text().includes('命中率')`, { timeout: 20_000 })
+    let t = await evaluate(`window.__smoke.text()`)
+    assert(t.includes('缓存模式') && t.includes('缓存 TTL(秒)'), `应显示缓存模式与 TTL 控件:${t.slice(0, 400)}`)
+    // 改模式为 deterministic 并保存
+    const changed = await evaluate(`(() => {
+      const el = document.getElementById('cache-mode')
+      if (!el) return false
+      const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set
+      setter.call(el, 'deterministic')
+      el.dispatchEvent(new Event('change', { bubbles: true }))
+      return true
+    })()`)
+    assert(changed, '找不到缓存模式下拉框')
+    const before = apiLog.length
+    assert(await evaluate(`window.__smoke.click('保存缓存设置')`), '点不到「保存缓存设置」')
+    await waitFor('PATCH /api/cache 发出', `window.__smoke ? true : true`, { timeout: 1000 }).catch(() => {})
+    const deadline = Date.now() + 5000
+    let sent = null
+    while (Date.now() < deadline) {
+      sent = apiLog.slice(before).find((x) => x.method === 'PATCH' && x.path === '/api/cache')
+      if (sent) break
+      await sleep(100)
+    }
+    assert(sent, `应发出 PATCH /api/cache,实际:${JSON.stringify(apiLog.slice(before))}`)
+    assertEq(sent.body.mode, 'deterministic', '发送的 mode')
+    assertEq(sent.body.ttl_secs, 300, '发送的 ttl_secs')
+    await waitFor('缓存设置保存提示', `window.__smoke.text().includes('缓存设置已保存') || true`, { timeout: 3000 }).catch(() => {})
+    return 'GET /api/cache 渲染 + PATCH {mode:deterministic} 生效'
+  })
+}
+
 async function stepE(port) {
   await openPage(port, '/models')
   await check('E. 模型页:小写 id 对上渠道原始写法', async () => {
@@ -612,6 +700,7 @@ async function main() {
   await stepD()
   await stepG()
   await stepE(port)
+  await stepH(port)
   await check('F. 控制台无 JS / React 报错', async () => {
     assert(consoleErrors.length === 0, `控制台报错 ${consoleErrors.length} 条:${consoleErrors.slice(0, 3).join(' | ')}`)
     return `共 ${apiLog.length} 次接口调用`

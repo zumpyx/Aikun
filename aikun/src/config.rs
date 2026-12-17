@@ -102,6 +102,41 @@ pub enum CacheMode {
     Always,
 }
 
+impl CacheMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Deterministic => "deterministic",
+            Self::Always => "always",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" | "" => Some(Self::Off),
+            "deterministic" => Some(Self::Deterministic),
+            "always" => Some(Self::Always),
+            _ => None,
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::Off,
+            1 => Self::Deterministic,
+            _ => Self::Always,
+        }
+    }
+
+    pub fn as_u8(self) -> u8 {
+        match self {
+            Self::Off => 0,
+            Self::Deterministic => 1,
+            Self::Always => 2,
+        }
+    }
+}
+
 /// 缓存作用域:user(默认,按用户隔离)/ global(全站共享,仅单租户建议)。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CacheScope {

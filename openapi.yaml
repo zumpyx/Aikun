@@ -4175,6 +4175,14 @@ components:
         quota_cooldown_secs:
           type: integer
           description: 每渠道额度不足冷却时长(秒);0 = 使用全局默认,上游 Retry-After 优先
+        daily_token_budget:
+          type: integer
+          format: int64
+          description: 每渠道每日 Token 预算(UTC 零点重置);0 = 不限制。选路时据此估算剩余量并提前切换
+        monthly_token_budget:
+          type: integer
+          format: int64
+          description: 每渠道每月 Token 预算(UTC 月初重置);0 = 不限制
         created_at:
           type: string
           format: date-time
@@ -4265,6 +4273,14 @@ components:
           minimum: 0
           maximum: 86400
           description: 每渠道额度不足冷却时长(秒);0 = 全局默认
+        daily_token_budget:
+          type: integer
+          minimum: 0
+          description: 每渠道每日 Token 预算;0 = 不限制
+        monthly_token_budget:
+          type: integer
+          minimum: 0
+          description: 每渠道每月 Token 预算;0 = 不限制
       required: [name, api_key, models]
 
     UpdateProviderRequest:
@@ -4342,6 +4358,14 @@ components:
           minimum: 0
           maximum: 86400
           description: 每渠道额度不足冷却时长(秒);0 = 全局默认
+        daily_token_budget:
+          type: integer
+          minimum: 0
+          description: 每渠道每日 Token 预算;0 = 不限制
+        monthly_token_budget:
+          type: integer
+          minimum: 0
+          description: 每渠道每月 Token 预算;0 = 不限制
         clear_cooldown:
           type: boolean
           description: true = 手动解除限流/额度冷却(到期本来也会自动恢复)
@@ -4417,6 +4441,14 @@ components:
           minimum: 0
           maximum: 86400
           description: 每渠道额度不足冷却时长(秒);0 = 全局默认
+        daily_token_budget:
+          type: integer
+          minimum: 0
+          description: 每渠道每日 Token 预算;0 = 不限制
+        monthly_token_budget:
+          type: integer
+          minimum: 0
+          description: 每渠道每月 Token 预算;0 = 不限制
         api_keys:
           type: array
           minItems: 1
@@ -4488,6 +4520,14 @@ components:
         quota_cooldown_secs:
           type: integer
           description: 每渠道额度不足冷却时长(秒);0 / 缺省 = 全局默认
+        daily_token_budget:
+          type: integer
+          format: int64
+          description: 每渠道每日 Token 预算;0 / 缺省 = 不限制
+        monthly_token_budget:
+          type: integer
+          format: int64
+          description: 每渠道每月 Token 预算;0 / 缺省 = 不限制
       required: [name, models, api_key]
 
     ProvidersImportFile:

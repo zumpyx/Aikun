@@ -513,6 +513,8 @@ mod tests {
             cooldown_reason: String::new(),
             rate_limit_cooldown_secs: 0,
             quota_cooldown_secs: 0,
+            daily_token_budget: 0,
+            monthly_token_budget: 0,
             id: "p".into(),
             name: "p".into(),
             provider_type: "openai".into(),

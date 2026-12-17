@@ -1,6 +1,10 @@
 // 仪表盘:统计卡 + 30 天趋势(纯 SVG)+ 模型分布 + 渠道状态表(dashboard.js 迁移)
-import { useQuery } from '@tanstack/react-query'
-import { api, type Page } from '@/lib/api'
+import { useEffect, useState } from 'react'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { api, errMsg, type Page } from '@/lib/api'
+import { Button } from '@/components/ui/button'
+import { Input } from '@/components/ui/input'
+import { sonnerToast } from '@/lib/toast'
 import { healthLabel } from '@/lib/utils'
 import { useAuth } from '@/lib/auth'
 import { fmtNum } from '@/lib/utils'
@@ -112,6 +116,123 @@ function ModelBars({ models }: { models: ModelUsage[] }) {
 const healthTone = (s: string) =>
   s === 'healthy' ? 'success' : s === 'degraded' ? 'warn' : s === 'unhealthy' ? 'destructive' : 'muted'
 
+interface CacheStatus {
+  mode: string
+  ttl_secs: number
+  backend: string
+  scope: string
+  hit_billing: string
+  max_entry_bytes: number
+  stats: { hits: number; misses: number; stores: number; oversized: number; entries: number; lookups: number; hit_rate: number }
+}
+
+const CACHE_MODE_LABELS: Record<string, string> = {
+  off: '关闭',
+  deterministic: '仅 temperature=0(确定性请求)',
+  always: '全部可缓存请求',
+}
+
+/** 响应缓存:管理端查看命中统计并运行时切换模式 / TTL(写入 settings,重启保留)。 */
+function CacheCard() {
+  const qc = useQueryClient()
+  const q = useQuery({
+    queryKey: ['cache'],
+    queryFn: async () => (await api<CacheStatus>('GET', '/api/cache')).data,
+    refetchInterval: 5000,
+  })
+  const [mode, setMode] = useState('off')
+  const [ttl, setTtl] = useState('300')
+  const [busy, setBusy] = useState(false)
+  const [err, setErr] = useState('')
+  useEffect(() => {
+    if (q.data) {
+      setMode(q.data.mode)
+      setTtl(String(q.data.ttl_secs))
+    }
+  }, [q.data?.mode, q.data?.ttl_secs])
+  const save = async () => {
+    setBusy(true)
+    setErr('')
+    try {
+      const ttlSecs = Math.max(1, Math.min(86400, Math.round(Number(ttl) || 300)))
+      const r = await api<CacheStatus>('PATCH', '/api/cache', { mode, ttl_secs: ttlSecs })
+      if (!r.ok) {
+        const m = errMsg(r)
+        setErr(m)
+        sonnerToast.error(m)
+        return
+      }
+      qc.setQueryData(['cache'], r.data)
+      sonnerToast.success('缓存设置已保存')
+    } catch (e) {
+      const m = e instanceof Error ? e.message : '保存失败'
+      setErr(m)
+      sonnerToast.error(m)
+    } finally {
+      setBusy(false)
+    }
+  }
+  const c = q.data
+  const st = c?.stats
+  return (
+    <Card>
+      <CardHeader className="flex-row flex-wrap items-center justify-between gap-2">
+        <CardTitle>响应缓存</CardTitle>
+        <span className="text-xs text-muted-foreground">
+          {c ? `后端 ${c.backend} · 作用域 ${c.scope === 'global' ? '全站' : '按用户/Key'} · 命中计费 ${c.hit_billing === 'free' ? '免费' : '照常'}` : '读取中…'}
+        </span>
+      </CardHeader>
+      <CardContent className="space-y-3">
+        <div className="flex flex-wrap items-end gap-3">
+          <div className="space-y-1">
+            <label className="text-xs text-muted-foreground" htmlFor="cache-mode">缓存模式</label>
+            <select
+              id="cache-mode"
+              aria-label="缓存模式"
+              value={mode}
+              onChange={(e) => setMode(e.target.value)}
+              className="h-9 rounded-md border border-border bg-card px-2 text-sm shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
+            >
+              {Object.entries(CACHE_MODE_LABELS).map(([k, label]) => (
+                <option key={k} value={k}>{label}</option>
+              ))}
+            </select>
+          </div>
+          <div className="space-y-1">
+            <label className="text-xs text-muted-foreground" htmlFor="cache-ttl">缓存 TTL(秒)</label>
+            <Input
+              id="cache-ttl"
+              aria-label="缓存 TTL"
+              type="number"
+              min={1}
+              max={86400}
+              value={ttl}
+              onChange={(e) => setTtl(e.target.value)}
+              className="w-32"
+            />
+          </div>
+          <Button disabled={busy || q.isLoading} onClick={() => void save()}>{busy ? '保存中…' : '保存缓存设置'}</Button>
+          {err && <span className="text-xs text-destructive">{err}</span>}
+        </div>
+        {c ? (
+          <div className="grid grid-cols-2 gap-2 text-xs sm:grid-cols-4 lg:grid-cols-7">
+            <div><div className="text-muted-foreground">命中</div><div className="text-base font-semibold">{fmtNum(st?.hits ?? 0)}</div></div>
+            <div><div className="text-muted-foreground">未命中</div><div className="text-base font-semibold">{fmtNum(st?.misses ?? 0)}</div></div>
+            <div><div className="text-muted-foreground">写入</div><div className="text-base font-semibold">{fmtNum(st?.stores ?? 0)}</div></div>
+            <div><div className="text-muted-foreground">命中率</div><div className="text-base font-semibold">{st && st.lookups > 0 ? `${(st.hit_rate * 100).toFixed(1)}%` : '-'}</div></div>
+            <div><div className="text-muted-foreground">缓存条目</div><div className="text-base font-semibold">{fmtNum(st?.entries ?? 0)}</div></div>
+            <div><div className="text-muted-foreground">超大未存</div><div className="text-base font-semibold">{fmtNum(st?.oversized ?? 0)}</div></div>
+            <div><div className="text-muted-foreground">单条上限</div><div className="text-base font-semibold">{(c.max_entry_bytes / 1024).toFixed(0)} KB</div></div>
+          </div>
+        ) : null}
+        <p className="text-xs text-muted-foreground">
+          只缓存非流式成功响应;带 tools 或多模态图片的请求、请求头 Cache-Control: no-cache / no-store 会跳过。命中时不触达上游,按上方口径计费(log 照常记录)。改动立即生效并持久化,重启后仍生效。
+        </p>
+      </CardContent>
+    </Card>
+  )
+}
+
 export default function Dashboard() {
   const { isAdmin } = useAuth()
   const providers = useQuery({
@@ -157,6 +278,7 @@ export default function Dashboard() {
           </>
         )}
       </div>
+      {isAdmin && <CacheCard />}
       {u && (
         <div className="grid gap-4 lg:grid-cols-5">
           <Card className="lg:col-span-3">

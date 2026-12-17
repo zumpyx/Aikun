@@ -137,6 +137,8 @@ pub struct SendFailure {
     pub latency_ms: f64,
     /// 根因:错误链文案(已剥 URL)或超时说明。
     pub detail: String,
+    /// 上游建议的等待秒数(如平台排队信封);None = 未给出。
+    pub retry_after_secs: Option<u64>,
 }
 
 impl SendFailure {
@@ -152,6 +154,7 @@ impl SendFailure {
             status: 502,
             latency_ms,
             detail: detail.into(),
+            retry_after_secs: None,
         }
     }
 }
@@ -923,6 +926,8 @@ mod tests {
             cooldown_reason: String::new(),
             rate_limit_cooldown_secs: 0,
             quota_cooldown_secs: 0,
+            daily_token_budget: 0,
+            monthly_token_budget: 0,
             id: "p".into(),
             name: "p".into(),
             provider_type: "openai".into(),

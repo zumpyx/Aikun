@@ -147,6 +147,8 @@ async fn async_main() {
         shutdown: tokio_util::sync::CancellationToken::new(),
         cache: Arc::new(cache::GatewayCache::from_config(&config)),
     };
+    // 响应缓存运行时设置(管理端保存的 mode/ttl 覆盖 env 默认值)。
+    cache::load_runtime(&state).await;
 
     // --- Auth tag(spec-first 新装配,crates/aikun-admin):裸挂,无鉴权中间件 ---
     // login 的 IP 维度限流与前端响应头归一在中间件层 —— 生成 trait 方法
@@ -219,6 +221,8 @@ async fn async_main() {
         })),
     };
 
+    // 渠道容量:滚动用量聚合、账号额度快照同步、明确耗尽写冷却、定时刷新额度。
+    crate::channel::capacity_runtime::spawn(state.clone(), admin_service.clone());
     // zcode 每日自动领取(签到任务;AIKUN_ZCODE_AUTO_CLAIM 可关)
     crate::zcode::scheduler::spawn_auto_claim(store.clone(), admin_service.clone(), &config);
     // MiniMax 每日自动签到(时刻和抖动可在页面改)
@@ -297,6 +301,25 @@ async fn async_main() {
     // --- Public routes (no auth) ---
     // Auth tag 的 /、/static、/api/auth/login 已迁 crates/aikun-admin,
     // 由上方 auth_routes 承担;管理面(User/Admin tag)同样由生成路由承担。
+    // 响应缓存设置 / 渠道容量快照(手写路由,不进 OpenAPI 生成)
+    let capacity_routes = Router::new()
+        .route(
+            "/api/cache",
+            get(crate::channel::capacity_api::cache_get)
+                .patch(crate::channel::capacity_api::cache_patch),
+        )
+        .route(
+            "/api/channels/capacity",
+            get(crate::channel::capacity_api::capacity_list)
+                .post(crate::channel::capacity_api::capacity_refresh),
+        )
+        .layer(middleware::from_fn(require_admin))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth_middleware,
+        ))
+        .with_state(state.clone());
+
     let public_routes = Router::new().route("/api/health", get(health_check));
 
     // --- Relay routes /v1/**(JWT 或 API key;OpenAI 兼容面,契约冻结) ---
@@ -384,6 +407,7 @@ async fn async_main() {
         .merge(relay_routes)
         .merge(admin_routes.with_state(()))
         .merge(minimax_routes)
+        .merge(capacity_routes)
         .merge(grok_routes)
         .merge(kimi_routes)
         .merge(workbuddy_routes)
@@ -1649,6 +1673,8 @@ impl providers_port::ProviderStore for PgProviderStore {
                 balance_url: c.balance_url,
                 rate_limit_cooldown_secs: c.rate_limit_cooldown_secs,
                 quota_cooldown_secs: c.quota_cooldown_secs,
+                daily_token_budget: c.daily_token_budget,
+                monthly_token_budget: c.monthly_token_budget,
             }))
     }
 
@@ -1684,6 +1710,8 @@ impl providers_port::ProviderStore for PgProviderStore {
                     balance_url: config.balance_url.clone(),
                     rate_limit_cooldown_secs: config.rate_limit_cooldown_secs,
                     quota_cooldown_secs: config.quota_cooldown_secs,
+                    daily_token_budget: config.daily_token_budget,
+                    monthly_token_budget: config.monthly_token_budget,
                 },
             )
             .await
@@ -1727,9 +1755,14 @@ impl providers_port::ProviderStore for PgProviderStore {
             default_protocol: patch.default_protocol.clone(),
             rate_limit_cooldown_secs: patch.rate_limit_cooldown_secs,
             quota_cooldown_secs: patch.quota_cooldown_secs,
+            daily_token_budget: patch.daily_token_budget,
+            monthly_token_budget: patch.monthly_token_budget,
             clear_cooldown: patch.clear_cooldown,
             reset_state: patch.reset_state,
         };
+        if patch.reset_state {
+            crate::channel::capacity::clear(id);
+        }
         match self.store.channels.apply_provider_patch(id, stored).await {
             Ok(Some(_)) => Ok(1),
             Ok(None) => Ok(0),
@@ -1747,6 +1780,9 @@ impl providers_port::ProviderStore for PgProviderStore {
             .delete_provider(id)
             .await
             .map_err(|e| tracing::error!("PgProviderStore::delete_provider: {e}"))?;
+        if deleted {
+            crate::channel::capacity::clear(id);
+        }
         Ok(u64::from(deleted))
     }
 
@@ -1865,7 +1901,11 @@ impl providers_port::ProviderStore for PgProviderStore {
                 fetched_at: String::new(),
             })
             .await
-            .map_err(|e| tracing::error!("PgProviderStore::upsert_zcode_account: {e}"))
+            .map_err(|e| tracing::error!("PgProviderStore::upsert_zcode_account: {e}"))?;
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(info_json) {
+            crate::channel::capacity::observe_account_info(provider_id, "zcode", &v);
+        }
+        Ok(())
     }
 
     async fn find_zcode_account(&self, provider_id: &str) -> Result<Option<(String, String)>, ()> {
@@ -2575,6 +2615,8 @@ async fn minimax_account_info(
                 balance_url: None,
                 rate_limit_cooldown_secs: None,
                 quota_cooldown_secs: None,
+                daily_token_budget: None,
+                monthly_token_budget: None,
                 clear_cooldown: false,
                 reset_state: false,
             };

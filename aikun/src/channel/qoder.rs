@@ -501,6 +501,7 @@ pub async fn send_chat(
             status: 502,
             latency_ms: start.elapsed().as_millis() as f64,
             detail: "qoder channel has no uid (re-login required)".to_string(),
+            retry_after_secs: None,
         });
     }
     let model_name = openai_body
@@ -513,64 +514,55 @@ pub async fn send_chat(
     let encoded = qoder_encode(&raw);
 
     // 上游平台按订阅档位排队时会回 200 + 排队信封(isQueued / code 10605),
-    // 不是对话流。按信封里的 retryAfterSeconds 等一次再试;仍排队就回 429,
-    // 让客户端自己重试——被限流说明渠道本身没坏,不能记成渠道故障
-    // (429 不计 consecutive_failures,见 channel::selector)。
-    let mut attempt = 0;
-    loop {
-        let resp = match send_signed(client, provider, &uid, &encoded, key, ttfb_secs).await {
-            Ok(r) => r,
-            Err(e) => {
-                tracing::warn!("qoder chat failed: {e}");
-                return Err(SendFailure::upstream_failed(
-                    start.elapsed().as_millis() as f64,
-                    e,
-                ));
-            }
-        };
-        let ok = resp.status().is_success();
-        let is_sse = resp
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.contains("event-stream"));
-        if !ok || is_sse {
-            return Ok((resp, start.elapsed().as_millis() as f64));
+    // 不是对话流。这里**不再等待/重试同一渠道**:把建议等待秒数交给管线,
+    // 由管线给渠道做一次冷却并立刻换其它渠道(见 pipeline::attempt 的
+    // SendFailure 处理);没有其它渠道时客户端收到 429 + Retry-After。
+    // 被限流说明渠道本身没坏,不能记成渠道故障。
+    let resp = match send_signed(client, provider, &uid, &encoded, key, ttfb_secs).await {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!("qoder chat failed: {e}");
+            return Err(SendFailure::upstream_failed(
+                start.elapsed().as_millis() as f64,
+                e,
+            ));
         }
+    };
+    let ok = resp.status().is_success();
+    let is_sse = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.contains("event-stream"));
+    if !ok || is_sse {
+        return Ok((resp, start.elapsed().as_millis() as f64));
+    }
 
-        // 200 但不是流:要么是排队信封,要么是别的不合规体。两种情况都得把
-        // 响应体读出来,读完就没法再当响应返回,直接给客户端一个明确的错。
-        let text = resp.text().await.unwrap_or_default();
-        if let Some(wait) = queue_wait(&text) {
-            if attempt == 0 && wait <= QUEUE_MAX_WAIT_SECS {
-                tracing::info!("qoder 排队中(平台资源限制),{wait}s 后重试");
-                attempt += 1;
-                tokio::time::sleep(Duration::from_secs(wait)).await;
-                continue;
-            }
-            return Err(SendFailure {
-                body: json!({"error":{
-                    "message": format!("Qoder 正在排队(平台资源限制,前面 {} 个),约 {wait} 秒后重试", queue_len(&text)),
-                    "type": "upstream_error"
-                }}),
-                status: 429,
-                latency_ms: start.elapsed().as_millis() as f64,
-                detail: format!("qoder upstream queued the request (retry after {wait}s)"),
-            });
-        }
-        let detail = text.chars().take(300).collect::<String>();
-        tracing::warn!("qoder 上游回了非流式体: {detail}");
+    // 200 但不是流:要么是排队信封,要么是别的不合规体。两种情况都得把
+    // 响应体读出来,读完就没法再当响应返回,直接给客户端一个明确的错。
+    let text = resp.text().await.unwrap_or_default();
+    if let Some(wait) = queue_wait(&text) {
         return Err(SendFailure {
-            body: json!({"error":{"message": format!("Qoder 上游返回了非对话响应:{detail}"),"type":"upstream_error"}}),
-            status: 502,
+            body: json!({"error":{
+                "message": format!("Qoder 正在排队(平台资源限制,前面 {} 个),约 {wait} 秒后切换渠道", queue_len(&text)),
+                "type": "upstream_error"
+            }}),
+            status: 429,
             latency_ms: start.elapsed().as_millis() as f64,
-            detail: format!("qoder upstream returned a non-SSE body: {detail}"),
+            detail: format!("qoder upstream queued the request (retry after {wait}s)"),
+            retry_after_secs: Some(wait),
         });
     }
+    let detail = text.chars().take(300).collect::<String>();
+    tracing::warn!("qoder 上游回了非流式体: {detail}");
+    Err(SendFailure {
+        body: json!({"error":{"message": format!("Qoder 上游返回了非对话响应:{detail}"),"type":"upstream_error"}}),
+        status: 502,
+        latency_ms: start.elapsed().as_millis() as f64,
+        detail: format!("qoder upstream returned a non-SSE body: {detail}"),
+        retry_after_secs: None,
+    })
 }
-
-/// 排队信封里最多等多久(秒)。超过就直接回 429,别把客户端请求拖死。
-const QUEUE_MAX_WAIT_SECS: u64 = 60;
 
 /// 上游把内容层层包成 JSON 字符串,字段可能带任意层转义(`\"isQueued\"`),
 /// 这里去掉空白与反斜杠后再做子串匹配。
@@ -1200,6 +1192,17 @@ async fn with_token(
         state.config.connect_timeout_secs,
     );
     Ok((p.id, token, client))
+}
+
+/// 后台定时刷新账号额度快照(容量估算用);复用 GET/POST 处理器,
+/// 错误只留痕不影响调用方。
+pub(crate) async fn refresh_account_info(state: &crate::AppState, id: &str) {
+    let _ = account_info(
+        State(state.clone()),
+        Path(id.to_string()),
+        axum::http::Method::POST,
+    )
+    .await;
 }
 
 async fn account_info(

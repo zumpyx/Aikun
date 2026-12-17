@@ -244,6 +244,15 @@ impl TopologySnapshot {
 
     /// 冷却状态镜像(与 selector 的落库同字段):限流/额度不足后下一请求
     /// 立即跳过。None 表示清除冷却。
+    /// 当前快照里某渠道的副本(流式排队收尾等拿不到 Provider 引用的
+    /// 路径用;过期快照最多影响冷却时长覆盖值,无正确性影响)。
+    pub(crate) fn provider(&self, provider_id: &str) -> Option<Provider> {
+        self.entries()
+            .iter()
+            .find(|e| e.provider.id == provider_id)
+            .map(|e| e.provider.clone())
+    }
+
     pub(crate) fn set_cooldown(
         &self,
         provider_id: &str,
@@ -384,6 +393,8 @@ mod tests {
                 cooldown_reason: String::new(),
                 rate_limit_cooldown_secs: 0,
                 quota_cooldown_secs: 0,
+                daily_token_budget: 0,
+                monthly_token_budget: 0,
                 id: "p".into(),
                 name: "p".into(),
                 provider_type: "openai".into(),
@@ -444,6 +455,8 @@ mod tests {
                 cooldown_reason: String::new(),
                 rate_limit_cooldown_secs: 0,
                 quota_cooldown_secs: 0,
+                daily_token_budget: 0,
+                monthly_token_budget: 0,
                 id: "p".into(),
                 name: "p".into(),
                 provider_type: "openai".into(),
@@ -495,6 +508,8 @@ mod tests {
             cooldown_reason: String::new(),
             rate_limit_cooldown_secs: 0,
             quota_cooldown_secs: 0,
+            daily_token_budget: 0,
+            monthly_token_budget: 0,
             id: id.into(),
             name: id.into(),
             provider_type: "openai".into(),
@@ -574,6 +589,8 @@ mod tests {
             cooldown_reason: String::new(),
             rate_limit_cooldown_secs: 0,
             quota_cooldown_secs: 0,
+            daily_token_budget: 0,
+            monthly_token_budget: 0,
             id: "p".into(),
             name: "p".into(),
             provider_type: "openai".into(),
@@ -643,6 +660,8 @@ mod tests {
                 cooldown_reason: String::new(),
                 rate_limit_cooldown_secs: 0,
                 quota_cooldown_secs: 0,
+                daily_token_budget: 0,
+                monthly_token_budget: 0,
                 id: id.into(),
                 name: id.into(),
                 provider_type: "openai".into(),
@@ -699,6 +718,8 @@ mod tests {
             cooldown_reason: String::new(),
             rate_limit_cooldown_secs: 0,
             quota_cooldown_secs: 0,
+            daily_token_budget: 0,
+            monthly_token_budget: 0,
             id: id.into(),
             name: id.into(),
             provider_type: "openai".into(),

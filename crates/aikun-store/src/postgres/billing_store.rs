@@ -71,6 +71,17 @@ pub struct RequestLedgerEntry {
     pub cost_micro: i64,
 }
 
+/// per-provider 滚动用量聚合(容量/预算估算用)。
+#[derive(Debug, Clone, Default)]
+pub struct ProviderUsageRow {
+    pub provider_id: String,
+    pub tokens_10m: i64,
+    pub tokens_1h: i64,
+    pub tokens_today: i64,
+    pub tokens_month: i64,
+    pub requests_10m: i64,
+}
+
 /// 日志行(管理面/用户自助日志列表出参;关联维度已读侧解析为字符串)。
 #[derive(Debug, Clone)]
 pub struct LogRow {
@@ -178,6 +189,15 @@ pub trait BillingStore: Send + Sync {
     /// 清理保留期外的明细:先聚合到 usage_daily(对账依据)再删。
     /// 返回删除条数。
     async fn purge_expired_logs(&self, retain_days: u32) -> Result<u64, StoreError>;
+
+    /// per-provider 用量窗口聚合(总量,不要求成功):容量估算/Token 预算用。
+    async fn provider_usage_windows(
+        &self,
+        ten_min_ago: chrono::DateTime<chrono::Utc>,
+        hour_ago: chrono::DateTime<chrono::Utc>,
+        day_start: chrono::DateTime<chrono::Utc>,
+        month_start: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Vec<ProviderUsageRow>, StoreError>;
 
     // ---- 调账(红线 1 同级:余额写 + 流水同事务) ----
 
@@ -1056,6 +1076,42 @@ impl BillingStore for PgBilling {
             log_row,
         )
         .await
+    }
+
+    async fn provider_usage_windows(
+        &self,
+        ten_min_ago: chrono::DateTime<chrono::Utc>,
+        hour_ago: chrono::DateTime<chrono::Utc>,
+        day_start: chrono::DateTime<chrono::Utc>,
+        month_start: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Vec<ProviderUsageRow>, StoreError> {
+        let client = self.pool.client().await?;
+        let rows = client
+            .query(
+                "SELECT provider_id, \
+                    COALESCE(SUM(total_tokens) FILTER (WHERE created_at >= $1), 0)::bigint AS tokens_10m, \
+                    COALESCE(SUM(total_tokens) FILTER (WHERE created_at >= $2), 0)::bigint AS tokens_1h, \
+                    COALESCE(SUM(total_tokens) FILTER (WHERE created_at >= $3), 0)::bigint AS tokens_today, \
+                    COALESCE(SUM(total_tokens) FILTER (WHERE created_at >= $4), 0)::bigint AS tokens_month, \
+                    COUNT(*) FILTER (WHERE created_at >= $1)::bigint AS requests_10m \
+                 FROM request_logs \
+                 WHERE provider_id IS NOT NULL AND created_at >= $4 \
+                 GROUP BY provider_id",
+                &args![ten_min_ago, hour_ago, day_start, month_start],
+            )
+            .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            out.push(ProviderUsageRow {
+                provider_id: r.try_get("provider_id")?,
+                tokens_10m: r.try_get("tokens_10m")?,
+                tokens_1h: r.try_get("tokens_1h")?,
+                tokens_today: r.try_get("tokens_today")?,
+                tokens_month: r.try_get("tokens_month")?,
+                requests_10m: r.try_get("requests_10m")?,
+            });
+        }
+        Ok(out)
     }
 
     async fn purge_expired_logs(&self, retain_days: u32) -> Result<u64, StoreError> {

@@ -143,6 +143,11 @@ pub(crate) async fn single_attempt(
     let (resp, latency) = match send {
         Ok(v) => v,
         Err(f) => {
+            // 适配器合成的限流/额度失败(如 Qoder 平台排队 429):按上游
+            // 限流/额度处理——冷却该渠道并换渠道,不在同一渠道等待/重试。
+            if let Some(kind) = crate::channel::cooldown::classify(f.status, &f.body) {
+                return sent_failure_cooldown(state, ctx, provider, attempts, kind, f, &secrets);
+            }
             return transport_failure(
                 state,
                 ctx,
@@ -202,9 +207,25 @@ pub(crate) async fn single_attempt(
     let provider = retried.as_ref().unwrap_or(provider);
 
     let status = resp.status().as_u16();
+    // 每次上游响应都记录 rate-limit 头(成功 / 失败都算):剩余量进入
+    // 容量调度,remaining=0 时立刻冷却到 reset 时间。
+    let header_exhaustion = crate::channel::capacity::observe_headers(&provider.id, resp.headers());
 
     // ---- 200:成功路径(非流式)或流式移交 ----
     if status == 200 {
+        if let Some(ex) = &header_exhaustion {
+            let until = ex.until.unwrap_or_else(|| {
+                chrono::Utc::now()
+                    + chrono::Duration::seconds(state.config.rate_limit_cooldown_secs as i64)
+            });
+            crate::channel::cooldown::spawn_apply_until(
+                state,
+                provider,
+                ex.kind,
+                until,
+                format!("容量耗尽: {}", ex.reason),
+            );
+        }
         if !ctx.is_stream {
             return non_stream_success(
                 state,
@@ -286,6 +307,9 @@ pub(crate) async fn single_attempt(
     // 上游嫌没把推理传回来:记住它要这个字段(见 `reasoning`)。
     super::reasoning::note_required_if_rejected(&provider.id, status, &err_body);
     let cooldown_kind = crate::channel::cooldown::classify(status, &err_body);
+    // 上游错误体里给出了明确的重置时间(ZCode「限额将在 ... 重置」等)时,
+    // 冷却到重置时间而不是只冷却默认时长,避免在额度用尽期间反复撞同一错误。
+    let body_reset = crate::channel::cooldown::reset_at_from_body(&err_body, chrono::Utc::now());
     let error = GatewayError::upstream(
         err_body,
         status,
@@ -325,7 +349,22 @@ pub(crate) async fn single_attempt(
             Some(s) => format!("上游返回 {status} ({}): {s}", kind.as_str()),
             None => format!("上游返回 {status} ({})", kind.as_str()),
         };
-        crate::channel::cooldown::spawn_apply(state, provider, kind, retry_after, reason);
+        let now = chrono::Utc::now();
+        let mut until = now
+            + chrono::Duration::seconds(crate::channel::cooldown::effective_secs(
+                kind,
+                provider,
+                state.config.rate_limit_cooldown_secs,
+                state.config.quota_cooldown_secs,
+                retry_after,
+            ) as i64);
+        if let Some(t) = body_reset {
+            until = until.max(t);
+        }
+        if let Some(t) = header_exhaustion.as_ref().and_then(|e| e.until) {
+            until = until.max(t);
+        }
+        crate::channel::cooldown::spawn_apply_until(state, provider, kind, until, reason);
         if status == 403 {
             // 额度类 403 误触「401/403 立即禁用」是旧行为的风险点;按
             // 上游故障只记 EMA、不计连败(0 + count=false 不累加),不禁用。
@@ -421,6 +460,97 @@ async fn send_upstream(
 /// 传输失败出口:渠道健康记一次失败 + 失败日志(带根因)+ 合成 502(可换渠道)。
 /// `detail` 是 [`crate::channel::transport::describe_error`] 的产物或超时说明
 /// (已剥 URL):随失败日志落库,分清 DNS / 连接被拒 / 超时。
+/// 适配器 SendFailure 里已经是明确的限流/额度失败:与上游 HTTP 429 同口径
+/// ——冷却(等待秒数/重置时间/渠道默认)、按 429 记 EMA(不计连败)、失败日志,
+/// 然后交给候选迭代换下一个渠道。
+#[allow(clippy::too_many_arguments)]
+fn sent_failure_cooldown(
+    state: &AppState,
+    ctx: &RequestCtx,
+    provider: &Provider,
+    attempts: &mut AttemptState,
+    kind: crate::channel::cooldown::CooldownKind,
+    f: SendFailure,
+    secrets: &[String],
+) -> AttemptOutcome {
+    let status = f.status;
+    let now = chrono::Utc::now();
+    let body_reset = crate::channel::cooldown::reset_at_from_body(&f.body, now);
+    let mut until = now
+        + chrono::Duration::seconds(crate::channel::cooldown::effective_secs(
+            kind,
+            provider,
+            state.config.rate_limit_cooldown_secs,
+            state.config.quota_cooldown_secs,
+            f.retry_after_secs,
+        ) as i64);
+    if let Some(t) = body_reset {
+        until = until.max(t);
+    }
+    let error = GatewayError::upstream(
+        f.body,
+        status,
+        ctx.client_protocol,
+        ctx.is_passthrough(),
+        secrets,
+    );
+    let snippet = upstream_snippet(&error, status);
+    let log_message = match (error.log_message(), &snippet) {
+        (Some(m), Some(s)) => Some(format!("{m} | 上游响应: {s}")),
+        (m, None) => m,
+        (None, Some(s)) => Some(format!("上游响应: {s}")),
+    };
+    let reason = match &snippet {
+        Some(s) => format!("上游返回 {status} ({}): {s}", kind.as_str()),
+        None => format!("{} 限流/排队: {}", provider.name, f.detail),
+    };
+    warn!(
+        request_id = %ctx.request_id,
+        "Upstream send failed: model={} provider={} status={} msg={} — failing over",
+        ctx.model,
+        provider.name,
+        status,
+        log_message.clone().unwrap_or_default()
+    );
+    crate::channel::cooldown::spawn_apply_until(state, provider, kind, until, reason);
+    if status == 403 {
+        spawn_record_failure_with_reason(
+            state.store.clone(),
+            provider.id.clone(),
+            f.latency_ms,
+            0,
+            state.config.auto_disable_threshold,
+            false,
+            None,
+        );
+    } else {
+        spawn_record_failure_with_reason(
+            state.store.clone(),
+            provider.id.clone(),
+            f.latency_ms,
+            status,
+            state.config.auto_disable_threshold,
+            attempts.failure_counted.insert(provider.id.clone()),
+            None,
+        );
+    }
+    spawn_request_log(
+        state,
+        RequestLogParams::failure(
+            &ctx.request_id,
+            ctx.user_id.clone(),
+            ctx.api_key_id.clone(),
+            Some(provider.id.clone()),
+            &ctx.model,
+            &ctx.request_type(),
+            f.latency_ms as i32,
+            status as i32,
+            log_message,
+        ),
+    );
+    AttemptOutcome::Failed(error)
+}
+
 fn transport_failure(
     state: &AppState,
     ctx: &RequestCtx,

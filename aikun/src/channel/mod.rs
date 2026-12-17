@@ -8,6 +8,9 @@
 
 pub mod account_info;
 pub mod breaker;
+pub mod capacity;
+pub mod capacity_api;
+pub mod capacity_runtime;
 pub mod clock;
 pub mod cooldown;
 pub mod egress;

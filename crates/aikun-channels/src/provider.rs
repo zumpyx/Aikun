@@ -76,6 +76,12 @@ pub struct Provider {
     /// 每渠道额度不足冷却时长(秒);0 = 使用全局默认。
     #[serde(default)]
     pub quota_cooldown_secs: i32,
+    /// 每渠道每日 Token 预算(UTC 零点重置);0 = 不限制。
+    #[serde(default)]
+    pub daily_token_budget: i64,
+    /// 每渠道每月 Token 预算(UTC 月初重置);0 = 不限制。
+    #[serde(default)]
+    pub monthly_token_budget: i64,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -253,6 +259,8 @@ pub(crate) mod tests {
             cooldown_reason: String::new(),
             rate_limit_cooldown_secs: 0,
             quota_cooldown_secs: 0,
+            daily_token_budget: 0,
+            monthly_token_budget: 0,
             models: "[]".into(),
             priority: 0,
             weight: 1.0,

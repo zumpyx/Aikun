@@ -16,7 +16,7 @@ import { GrokAccountPanel } from './GrokAccount'
 import { KimiAccountPanel } from './KimiAccount'
 import type { AccountPanelError } from './AccountPanelShared'
 import { ModelPickerDialog, mergeModels, splitModelInput } from './ModelPicker'
-import { cooldownLabel, cooldownLeftSecs, coolingDown, fmtDuration, type ProviderDetail } from './types'
+import { cooldownLabel, cooldownLeftSecs, coolingDown, fmtDuration, type ChannelCapacity, type ProviderDetail } from './types'
 
 // ---- 账号信息(订阅 / 5h·周额度 / 重置次数) ----
 
@@ -100,6 +100,16 @@ function useNow(intervalMs = 1000): number {
   return now
 }
 
+// 粗略数量格式:1.2M / 34.5K / 原值(保留最多两位小数)。
+function fmtAmount(v?: number | null): string {
+  if (v == null || !Number.isFinite(v)) return '-'
+  const abs = Math.abs(v)
+  if (abs >= 1_000_000_000) return `${(v / 1_000_000_000).toFixed(2)}B`
+  if (abs >= 1_000_000) return `${(v / 1_000_000).toFixed(2)}M`
+  if (abs >= 1_000) return `${(v / 1_000).toFixed(1)}K`
+  return Number.isInteger(v) ? String(v) : v.toFixed(2)
+}
+
 // ---- 详情 ----
 
 export function ChannelDetailDialog({ target, onClose, onDone, onClaim, claiming }: {
@@ -133,6 +143,28 @@ export function ChannelDetailDialog({ target, onClose, onDone, onClaim, claiming
   const [savingModels, setSavingModels] = useState(false)
   const [newModel, setNewModel] = useState('')
   const now = useNow()
+  const [capBusy, setCapBusy] = useState(false)
+  const capacityQuery = useQuery({
+    queryKey: ['channel-capacity'],
+    queryFn: async () => (await api<{ items: ChannelCapacity[] }>('GET', '/api/channels/capacity')).data.items ?? [],
+    refetchInterval: 15000,
+  })
+  const cap = capacityQuery.data?.find((c) => c.provider_id === target.id)
+  const refreshCapacity = async () => {
+    setCapBusy(true)
+    try {
+      const r = await api('POST', '/api/channels/capacity')
+      if (!r.ok) {
+        sonnerToast.error(errMsg(r))
+        return
+      }
+      await capacityQuery.refetch()
+    } catch (e) {
+      sonnerToast.error(e instanceof Error ? e.message : '容量同步失败')
+    } finally {
+      setCapBusy(false)
+    }
+  }
   const [testingModel, setTestingModel] = useState<string | null>(null)
   const [modelResult, setModelResult] = useState<Record<string, string>>({})
 
@@ -416,6 +448,60 @@ export function ChannelDetailDialog({ target, onClose, onDone, onClaim, claiming
                 限流 {target.rate_limit_cooldown_secs ? `${target.rate_limit_cooldown_secs} 秒` : '默认'}
                 {' / '}额度不足 {target.quota_cooldown_secs ? `${target.quota_cooldown_secs} 秒` : '默认'}
                 (上游 Retry-After 优先;在「编辑」里改)
+              </span>
+              <span className="text-muted-foreground">容量 / 消耗</span>
+              <span className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
+                {cap ? (
+                  <>
+                    {cap.quota && (
+                      <span title={`来源 ${cap.quota.source}${cap.quota.updated_at ? ` · 更新于 ${fmtTime(cap.quota.updated_at)}` : ''}`}>
+                        账号额度{' '}
+                        {cap.quota.unit === '%'
+                          ? `${(cap.quota.remaining ?? 0).toFixed(0)}% 剩余`
+                          : `${fmtAmount(cap.quota.remaining)}${cap.quota.total ? ` / ${fmtAmount(cap.quota.total)}` : ''} ${cap.quota.unit}`}
+                        {cap.quota.reset_at ? ` · ${fmtTime(cap.quota.reset_at)} 重置` : ''}
+                      </span>
+                    )}
+                    {(cap.rate_limit.requests.remaining != null || cap.rate_limit.tokens.remaining != null) && (
+                      <span title="来自上游 rate-limit 响应头;remaining=0 时冷却到 reset 时间">
+                        限流余量{' '}
+                        {cap.rate_limit.requests.remaining != null
+                          ? `请求 ${cap.rate_limit.requests.remaining}${cap.rate_limit.requests.limit ? `/${cap.rate_limit.requests.limit}` : ''}`
+                          : ''}
+                        {cap.rate_limit.requests.remaining != null && cap.rate_limit.tokens.remaining != null ? ' · ' : ''}
+                        {cap.rate_limit.tokens.remaining != null
+                          ? `Token ${fmtAmount(cap.rate_limit.tokens.remaining)}${cap.rate_limit.tokens.limit ? `/${fmtAmount(cap.rate_limit.tokens.limit)}` : ''}`
+                          : ''}
+                      </span>
+                    )}
+                    <span>
+                      今日 {fmtAmount(cap.used_today)} tokens
+                      {cap.daily_token_budget > 0 ? ` / ${fmtAmount(cap.daily_token_budget)}` : ''}
+                    </span>
+                    <span>
+                      本月 {fmtAmount(cap.used_month)} tokens
+                      {cap.monthly_token_budget > 0 ? ` / ${fmtAmount(cap.monthly_token_budget)}` : ''}
+                    </span>
+                    {cap.burn_tokens_per_min > 0 && <span>消耗速率 {fmtAmount(cap.burn_tokens_per_min)} tokens/分</span>}
+                    {cap.eta_secs != null && <span>预计 {fmtDuration(cap.eta_secs)} 后耗尽</span>}
+                    {cap.remaining_ratio != null && <span>最紧余量 {(cap.remaining_ratio * 100).toFixed(0)}%</span>}
+                    {cap.factor < 1 && (
+                      <span className="text-amber-600" title="余量偏低或预计很快耗尽,调度降权,其它渠道优先">
+                        调度权重 ×{cap.factor.toFixed(2)}
+                      </span>
+                    )}
+                    {cap.exhausted_until && (
+                      <span className="text-amber-600" title={cap.exhausted_reason ?? ''}>
+                        已耗尽 · 预计 {fmtTime(cap.exhausted_until)} 恢复
+                      </span>
+                    )}
+                  </>
+                ) : (
+                  <span className="text-muted-foreground">{capacityQuery.isLoading ? '读取容量…' : '暂无容量数据'}</span>
+                )}
+                <Button size="sm" variant="outline" disabled={capBusy} onClick={() => void refreshCapacity()}>
+                  {capBusy ? '同步中…' : '刷新容量'}
+                </Button>
               </span>
               {/* 自动禁用的原因(凭证失效的订阅渠道会在这里写明需要重新在线登录) */}
               {!target.is_active && target.disabled_reason && (

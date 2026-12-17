@@ -26,7 +26,6 @@ impl MemoryCache {
         }
     }
 
-    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.inner.lock().map(|i| i.map.len()).unwrap_or(0)
     }
@@ -77,6 +76,10 @@ impl MemoryCache {
 impl CacheBackend for MemoryCache {
     fn name(&self) -> &'static str {
         "memory"
+    }
+
+    fn len(&self) -> usize {
+        MemoryCache::len(self)
     }
 
     fn get<'a>(&'a self, key: &'a str) -> CacheFuture<'a, Option<CacheEntry>> {

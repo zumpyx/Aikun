@@ -16,7 +16,9 @@
 //!    会终止窗口——网关为复用不主动 settle,让票自然过期)。
 //!
 //! 网关策略:每渠道(api_key)缓存一张票,ready/active 窗口内复用;
-//! 排队等待受预算约束(AIKUN_ZCODE_OFFPEAK_WAIT_SECS,默认 90s;0=不
+//! 排队等待受预算约束(AIKUN_ZCODE_OFFPEAK_WAIT_SECS,默认 0s = 不等待:
+//! 取到号但还在排队时立刻返回,由调用方回退订阅路径/切换渠道,不阻塞请求;
+//! 需要旧行为可显式设为 90)
 //! 等待,取号后立即报排位错)。每日限额/超时等不可恢复错误向上抛,
 //! 由调用方(transport)在闲时窗口优先尝试;失败后回退 ultra 路径保底。
 
@@ -44,12 +46,12 @@ struct Ticket {
 static TICKETS: LazyLock<Mutex<HashMap<String, Ticket>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// 排队等待预算(秒;0=取号后不等)。默认 90。
+/// 排队等待预算(秒;0=取号后不等)。默认 0(不等待,回退订阅路径/换渠道)。
 fn wait_budget_secs() -> u64 {
     std::env::var("AIKUN_ZCODE_OFFPEAK_WAIT_SECS")
         .ok()
         .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(90)
+        .unwrap_or(0)
 }
 
 /// 业务 token → PAT(进程内缓存;签发失败返回 None 走 JWT 兜底)。
@@ -320,21 +322,26 @@ pub async fn chat(
             }
         }
         "queued" => {
-            let (_status, body) = request_json(
-                reqwest::Method::POST,
-                base,
-                STATUS_PATH,
-                jwt,
-                Some(&serde_json::json!({ "ticket_ids": [ticket.ticket_id] })),
-                None,
-                None,
-            )
-            .await?;
-            let pos = body["data"]["tickets"][0]["position"]
-                .as_i64()
-                .unwrap_or(-1);
+            // 预算 0 = 不等待、不轮询:直接把排队信号交给调用方回退订阅路径。
+            let pos = if budget == 0 {
+                ticket.position
+            } else {
+                let (_status, body) = request_json(
+                    reqwest::Method::POST,
+                    base,
+                    STATUS_PATH,
+                    jwt,
+                    Some(&serde_json::json!({ "ticket_ids": [ticket.ticket_id] })),
+                    None,
+                    None,
+                )
+                .await?;
+                body["data"]["tickets"][0]["position"]
+                    .as_i64()
+                    .unwrap_or(-1)
+            };
             return Err(format!(
-                "off-peak 免费通道排队中(第 {pos} 位,已取号;等待预算 {budget}s 内未出队——稍后重试或提高 AIKUN_ZCODE_OFFPEAK_WAIT_SECS)"
+                "off-peak 免费通道排队中(第 {pos} 位,未等待;回退订阅路径/切换渠道;等待预算 {budget}s)"
             ));
         }
         other => {

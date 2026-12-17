@@ -41,7 +41,15 @@ fn score_provider(p: &Provider, max_latency: f64) -> f64 {
         0.2
     };
     let error_factor = (1.0 - finite_or(p.error_rate, 1.0)).clamp(0.0, 1.0);
-    latency_factor * priority_factor * weight_factor * health_factor * error_factor
+    // 容量降权:剩余量低 / 预计很快耗尽时降低权重,让其它渠道优先(提前切换)。
+    // 明确的耗尽在 select_provider 里直接过滤,不走这里。
+    let capacity_factor = crate::channel::capacity::evaluate(p, chrono::Utc::now()).factor;
+    latency_factor
+        * priority_factor
+        * weight_factor
+        * health_factor
+        * error_factor
+        * finite_or(capacity_factor, 1.0).clamp(0.01, 1.0)
 }
 
 /// Weighted random selection among candidates based on `score_provider`.
@@ -86,6 +94,9 @@ fn pinned_usable(p: &Provider, exclude: &HashSet<String>, cipher: &KeyCipher) ->
     p.health_status != "unhealthy"
         && !credit_exhausted(p)
         && !cooldown::is_active(p)
+        && crate::channel::capacity::evaluate(p, chrono::Utc::now())
+            .exhausted_until
+            .is_none()
         && !exclude.contains(&p.id)
         && !(p.api_key.starts_with(crate::crypto::ENC_PREFIX)
             && cipher.decrypt(&p.api_key).is_none())
@@ -165,10 +176,16 @@ pub async fn select_provider(
     // 限流 / 额度不足冷却:冷却窗口内的渠道直接退出选路,到期自动恢复。
     // 与熔断不同,这里不回退「全部冷却时忽略」——冷却就是上游明确让
     // 我们暂时别打,硬打只会继续吃 429/额度错误。
+    let now = chrono::Utc::now();
     let ready: Vec<&ChannelEntry> = candidates
         .iter()
         .copied()
-        .filter(|e| !cooldown::is_active(&e.provider))
+        .filter(|e| {
+            !cooldown::is_active(&e.provider)
+                && crate::channel::capacity::evaluate(&e.provider, now)
+                    .exhausted_until
+                    .is_none()
+        })
         .collect();
     if ready.is_empty() {
         return None;
@@ -246,15 +263,17 @@ pub async fn cooldown_wait(
             continue;
         }
         candidates += 1;
-        let until = e
+        let cooldown_at = e
             .provider
             .cooldown_until
             .as_deref()
             .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-            .map(|t| t.with_timezone(&chrono::Utc))?;
-        if until <= now {
-            return None;
-        }
+            .map(|t| t.with_timezone(&chrono::Utc))
+            .filter(|t| *t > now);
+        let capacity_at = crate::channel::capacity::evaluate(&e.provider, now)
+            .exhausted_until
+            .filter(|t| *t > now);
+        let until = cooldown_at.into_iter().chain(capacity_at).max()?;
         soonest = Some(match soonest {
             Some(prev) if prev < until => prev,
             _ => until,
@@ -570,6 +589,8 @@ mod tests {
             cooldown_reason: String::new(),
             rate_limit_cooldown_secs: 0,
             quota_cooldown_secs: 0,
+            daily_token_budget: 0,
+            monthly_token_budget: 0,
             id: "p".into(),
             name: "p".into(),
             provider_type: "openai".into(),

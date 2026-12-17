@@ -36,6 +36,49 @@ export interface ProviderDetail {
   /** 每渠道冷却时长覆盖(秒);0 = 全局默认 */
   rate_limit_cooldown_secs?: number
   quota_cooldown_secs?: number
+  /** 每渠道每日/每月 Token 预算;0 = 不限制 */
+  daily_token_budget?: number
+  monthly_token_budget?: number
+}
+
+/** 渠道容量快照(GET /api/channels/capacity 的单条)。 */
+export interface ChannelCapacity {
+  provider_id: string
+  name: string
+  channel_kind: string
+  is_active: boolean
+  health_status?: string
+  cooldown_until?: string | null
+  cooldown_kind?: string
+  credit_balance?: number | null
+  daily_token_budget: number
+  monthly_token_budget: number
+  used_today: number
+  used_month: number
+  tokens_10m: number
+  tokens_1h: number
+  requests_10m: number
+  burn_tokens_per_min: number
+  rate_limit: {
+    requests: { remaining: number | null; limit: number | null; reset_at: string | null }
+    tokens: { remaining: number | null; limit: number | null; reset_at: string | null }
+    updated_at: string | null
+  }
+  quota: {
+    source: string
+    remaining: number | null
+    total: number | null
+    unit: string
+    reset_at: string | null
+    exhausted: boolean
+    updated_at: string | null
+  } | null
+  remaining_ratio: number | null
+  eta_secs: number | null
+  factor: number
+  exhausted_until: string | null
+  exhausted_reason: string | null
+  usage_updated_at: string | null
 }
 
 /** 渠道当前是否处于冷却窗口内(到期即恢复)。 */

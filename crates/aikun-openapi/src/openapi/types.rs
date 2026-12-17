@@ -484,6 +484,10 @@ pub struct UpdateProviderRequest {
     ///true = 手动解除限流/额度冷却(到期本来也会自动恢复)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub clear_cooldown: Option<bool>,
+    ///每渠道每日 Token 预算;0 = 不限制
+    ///Constraint: minimum=0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub daily_token_budget: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_protocol: Option<UpdateProviderRequestDefaultProtocol>,
     ///true 顺带清自动禁用状态(disabled_reason、consecutive_failures)
@@ -496,6 +500,10 @@ pub struct UpdateProviderRequest {
     pub model_mapping: Option<UpdateProviderRequestModelMapping>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub models: Option<Vec<String>>,
+    ///每渠道每月 Token 预算;0 = 不限制
+    ///Constraint: minimum=0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub monthly_token_budget: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -921,6 +929,9 @@ pub struct Provider {
     )]
     pub cooldown_until: Option<Option<chrono::DateTime<chrono::Utc>>>,
     pub created_at: chrono::DateTime<chrono::Utc>,
+    ///每渠道每日 Token 预算(UTC 零点重置);0 = 不限制。选路时据此估算剩余量并提前切换
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub daily_token_budget: Option<i64>,
     ///上行流量协议;必须已在 protocols 内
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_protocol: Option<ProviderDefaultProtocol>,
@@ -948,6 +959,9 @@ pub struct Provider {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_mapping: Option<ProviderModelMapping>,
     pub models: Vec<String>,
+    ///每渠道每月 Token 预算(UTC 月初重置);0 = 不限制
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub monthly_token_budget: Option<i64>,
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
@@ -1714,6 +1728,10 @@ pub struct CreateProvidersBatchRequest {
     pub balance_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub channel_kind: Option<String>,
+    ///每渠道每日 Token 预算;0 = 不限制
+    ///Constraint: minimum=0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub daily_token_budget: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_protocol: Option<CreateProvidersBatchRequestDefaultProtocol>,
     ///Constraint: minimum=0, maximum=10
@@ -1722,6 +1740,10 @@ pub struct CreateProvidersBatchRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_mapping: Option<CreateProvidersBatchRequestModelMapping>,
     pub models: Vec<String>,
+    ///每渠道每月 Token 预算;0 = 不限制
+    ///Constraint: minimum=0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub monthly_token_budget: Option<i64>,
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
@@ -1762,9 +1784,11 @@ impl CreateProvidersBatchRequest {
             anthropic_base_url: None,
             balance_url: None,
             channel_kind: None,
+            daily_token_budget: None,
             default_protocol: None,
             max_retries: None,
             model_mapping: None,
+            monthly_token_budget: None,
             note: None,
             openai_base_url: None,
             priority: None,
@@ -1818,6 +1842,12 @@ impl CreateProvidersBatchRequestBuilder {
         self.value.channel_kind = Some(channel_kind);
         self
     }
+    #[doc = concat!("Set the optional `", "daily_token_budget", "` request field.")]
+    #[must_use]
+    pub fn daily_token_budget(mut self, daily_token_budget: i64) -> Self {
+        self.value.daily_token_budget = Some(daily_token_budget);
+        self
+    }
     #[doc = concat!("Set the optional `", "default_protocol", "` request field.")]
     #[must_use]
     pub fn default_protocol(
@@ -1837,6 +1867,12 @@ impl CreateProvidersBatchRequestBuilder {
     #[must_use]
     pub fn model_mapping(mut self, model_mapping: CreateProvidersBatchRequestModelMapping) -> Self {
         self.value.model_mapping = Some(model_mapping);
+        self
+    }
+    #[doc = concat!("Set the optional `", "monthly_token_budget", "` request field.")]
+    #[must_use]
+    pub fn monthly_token_budget(mut self, monthly_token_budget: i64) -> Self {
+        self.value.monthly_token_budget = Some(monthly_token_budget);
         self
     }
     #[doc = concat!("Set the optional `", "note", "` request field.")]
@@ -2020,6 +2056,10 @@ pub struct CreateProviderRequest {
     pub balance_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub channel_kind: Option<String>,
+    ///每渠道每日 Token 预算;0 = 不限制
+    ///Constraint: minimum=0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub daily_token_budget: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_protocol: Option<CreateProviderRequestDefaultProtocol>,
     ///Constraint: minimum=0, maximum=10
@@ -2028,6 +2068,10 @@ pub struct CreateProviderRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_mapping: Option<CreateProviderRequestModelMapping>,
     pub models: Vec<String>,
+    ///每渠道每月 Token 预算;0 = 不限制
+    ///Constraint: minimum=0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub monthly_token_budget: Option<i64>,
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
@@ -2068,9 +2112,11 @@ impl CreateProviderRequest {
             anthropic_base_url: None,
             balance_url: None,
             channel_kind: None,
+            daily_token_budget: None,
             default_protocol: None,
             max_retries: None,
             model_mapping: None,
+            monthly_token_budget: None,
             note: None,
             openai_base_url: None,
             priority: None,
@@ -2124,6 +2170,12 @@ impl CreateProviderRequestBuilder {
         self.value.channel_kind = Some(channel_kind);
         self
     }
+    #[doc = concat!("Set the optional `", "daily_token_budget", "` request field.")]
+    #[must_use]
+    pub fn daily_token_budget(mut self, daily_token_budget: i64) -> Self {
+        self.value.daily_token_budget = Some(daily_token_budget);
+        self
+    }
     #[doc = concat!("Set the optional `", "default_protocol", "` request field.")]
     #[must_use]
     pub fn default_protocol(
@@ -2143,6 +2195,12 @@ impl CreateProviderRequestBuilder {
     #[must_use]
     pub fn model_mapping(mut self, model_mapping: CreateProviderRequestModelMapping) -> Self {
         self.value.model_mapping = Some(model_mapping);
+        self
+    }
+    #[doc = concat!("Set the optional `", "monthly_token_budget", "` request field.")]
+    #[must_use]
+    pub fn monthly_token_budget(mut self, monthly_token_budget: i64) -> Self {
+        self.value.monthly_token_budget = Some(monthly_token_budget);
         self
     }
     #[doc = concat!("Set the optional `", "note", "` request field.")]
@@ -2585,6 +2643,9 @@ pub struct ProviderExportItem {
     pub balance_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub channel_kind: Option<String>,
+    ///每渠道每日 Token 预算;0 / 缺省 = 不限制
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub daily_token_budget: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_protocol: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2592,6 +2653,9 @@ pub struct ProviderExportItem {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_mapping: Option<ProviderExportItemModelMapping>,
     pub models: Vec<String>,
+    ///每渠道每月 Token 预算;0 / 缺省 = 不限制
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub monthly_token_budget: Option<i64>,
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,

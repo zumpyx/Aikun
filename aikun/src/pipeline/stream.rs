@@ -541,6 +541,17 @@ async fn finalize_stream(
     let latency = outcome.latency_ms;
     // 9.6:流式请求的总耗时与状态在收尾时打点(非流式在管线入口打)。
     ctx.span.record("total_ms", latency as u64);
+    // 平台排队(如 Qoder SSE 里的排队信封):按上游给的等待秒数冷却该渠道,
+    // 下一请求直接换渠道,不再撞同一个队列。
+    if let Some((wait, _len)) = outcome.queued {
+        crate::channel::cooldown::spawn_apply_by_id(
+            state,
+            provider_id,
+            crate::channel::cooldown::CooldownKind::RateLimit,
+            Some(wait),
+            format!("上游排队,约 {wait} 秒后重试"),
+        );
+    }
     if let Some(err_msg) = &outcome.stream_error {
         // The upstream stream was unusable (stall / transport error / 空流) —
         // count it as a provider failure.

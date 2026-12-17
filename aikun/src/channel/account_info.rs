@@ -45,6 +45,8 @@ pub fn credits_of(kind: &str, payload: &Value) -> Option<f64> {
 
 /// 把一次账号信息抓取结果落库(含积分回写)。尽力而为,失败只留痕。
 pub async fn save(state: &AppState, provider_id: &str, kind: &str, payload: &Value) {
+    // 额度快照进进程内容量状态:选路据此估算剩余量,管理端展示。
+    crate::channel::capacity::observe_account_info(provider_id, kind, payload);
     let credits = credits_of(kind, payload);
     if let Err(e) = state
         .store

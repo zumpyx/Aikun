@@ -275,6 +275,8 @@ impl AdminProvidersService {
                     balance_url: None,
                     rate_limit_cooldown_secs: None,
                     quota_cooldown_secs: None,
+                    daily_token_budget: None,
+                    monthly_token_budget: None,
                 };
                 match validate_candidate(&cand) {
                     Ok(config) => match insert_checked(self.store.as_ref(), &cand, config).await {
@@ -482,6 +484,22 @@ impl AdminProvidersService {
             }
         };
 
+        // 无业务 token 时本次拿不到订阅/额度:不要用 null 覆盖上一次已缓存的值,
+        // 否则后台定时刷新会把 5h/周额度快照抹掉(容量调度与详情页都会失去数据)。
+        let (mut quota, mut subscription) = (quota, subscription);
+        let quota_missing = !quota.as_ref().is_some_and(Option::is_some);
+        let sub_missing = !subscription.as_ref().is_some_and(Option::is_some);
+        if (quota_missing || sub_missing)
+            && let Ok(Some((old_json, _))) = self.store.find_zcode_account(&id).await
+            && let Ok(old) = serde_json::from_str::<serde_json::Value>(&old_json)
+        {
+            if quota_missing && let Some(q) = old.get("quota").filter(|v| !v.is_null()) {
+                quota = Some(Some(q.clone()));
+            }
+            if sub_missing && let Some(sub) = old.get("subscription").filter(|v| !v.is_null()) {
+                subscription = Some(Some(sub.clone()));
+            }
+        }
         // 账号标识:常见字段里取第一个非空字符串
         let pick = |keys: &[&str]| -> Option<String> {
             keys.iter().find_map(|k| {

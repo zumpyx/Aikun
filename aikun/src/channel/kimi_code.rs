@@ -1058,6 +1058,17 @@ pub fn parse_wallet(body: &Value) -> Option<Value> {
 
 /// `GET|POST /api/providers/{id}/kimi/account-info`:换好 access token 后拉三节;
 /// 拿到模型时写回渠道 `models`。凭证作废返回 200 + `revoked: true`。全程强制直连。
+/// 后台定时刷新账号额度快照(容量估算用);复用 GET/POST 处理器,
+/// 错误只留痕不影响调用方。
+pub(crate) async fn refresh_account_info(state: &crate::AppState, id: &str) {
+    let _ = account_info_handler(
+        State(state.clone()),
+        Path(id.to_string()),
+        axum::http::Method::POST,
+    )
+    .await;
+}
+
 async fn account_info_handler(
     State(state): State<AppState>,
     Path(id): Path<String>,
