@@ -102,6 +102,16 @@ function useNow(intervalMs = 1000): number {
   return now
 }
 
+// 会话内账号信息内存缓存:关闭详情再打开时**先用上次已获取的结果**立即渲染
+// (不等待请求,也不再点「获取」),随后 GET 缓存 / 后台自动刷新的新结果到达再
+// 替换。页面整页刷新后内存缓存失效,但服务端仍保留落库的账号信息缓存。
+const accountInfoCache = new Map<string, Record<string, unknown>>()
+const accountCacheKey = (kind: string, id: string) => `${kind}:${id}`
+const readAccountCache = (kind: string, id: string) => accountInfoCache.get(accountCacheKey(kind, id)) ?? null
+const writeAccountCache = (kind: string, id: string, info: Record<string, unknown>) => {
+  accountInfoCache.set(accountCacheKey(kind, id), info)
+}
+
 // 粗略数量格式:1.2M / 34.5K / 原值(保留最多两位小数)。
 function fmtAmount(v?: number | null): string {
   if (v == null || !Number.isFinite(v)) return '-'
@@ -130,9 +140,13 @@ export function ChannelDetailDialog({ target, onClose, onDone, onClaim, claiming
   const isKimi = kind === 'kimi-code'
   const isWorkBuddy = kind === 'workbuddy'
   const isQoder = kind === 'qoder'
-  const [mmInfo, setMmInfo] = useState<Record<string, unknown> | null>(null)
+  const [mmInfo, setMmInfo] = useState<Record<string, unknown> | null>(() =>
+    isMiniMax ? readAccountCache('minimax', target.id) : null,
+  )
   const [mmBusy, setMmBusy] = useState(false)
-  const [oauthInfo, setOauthInfo] = useState<Record<string, unknown> | null>(null)
+  const [oauthInfo, setOauthInfo] = useState<Record<string, unknown> | null>(() =>
+    isGrok || isKimi ? readAccountCache(isGrok ? 'grok' : 'kimi', target.id) : null,
+  )
   const [oauthError, setOauthError] = useState<AccountPanelError | null>(null)
   const [oauthBusy, setOauthBusy] = useState(false)
   const [resetBusy, setResetBusy] = useState<string | null>(null)
@@ -183,6 +197,7 @@ export function ChannelDetailDialog({ target, onClose, onDone, onClaim, claiming
       const r = await api<Record<string, unknown>>('POST', `/api/providers/${target.id}/minimax/account-info`, undefined, 60000)
       if (r.ok) {
         setMmInfo(r.data)
+        writeAccountCache('minimax', target.id, r.data)
         if (!silent) sonnerToast.success('已拉取账号信息、额度与签到状态')
         invalidate()
       } else sonnerToast.error(`获取失败:${errMsg(r)}`)
@@ -214,6 +229,7 @@ export function ChannelDetailDialog({ target, onClose, onDone, onClaim, claiming
       const r = await api<Record<string, unknown>>('POST', `/api/providers/${target.id}/${prefix}/account-info`, undefined, 60000)
       if (r.ok) {
         setOauthInfo(r.data)
+        writeAccountCache(isGrok ? 'grok' : 'kimi', target.id, r.data)
         setOauthError(null)
         if (r.data.revoked === true) sonnerToast.warning('登录已失效,请重新在线登录')
         else sonnerToast.success('已拉取账号信息')
@@ -233,8 +249,10 @@ export function ChannelDetailDialog({ target, onClose, onDone, onClaim, claiming
     queryFn: async () => (await api<{ fetched_at?: string | null; info?: ZcodeAccountInfo | null }>(
       'GET', `/api/providers/${target.id}/zcode/account-info`)).data,
     enabled: isZcode, retry: false,
-    // 后台自动刷新完成后,开着的详情页自动跟着更新(只读缓存,零上游调用)
+    // 后台自动刷新完成后,开着的详情页自动跟着更新(只读缓存,零上游调用);
+    // 关闭详情后保留缓存一小时,重开先显示上次结果再静默校准。
     refetchInterval: 20000,
+    gcTime: 60 * 60_000,
   })
 
   // 打开详情自动读缓存(MiniMax / Grok / Kimi 以前要点「获取」才显示):
@@ -255,6 +273,7 @@ export function ChannelDetailDialog({ target, onClose, onDone, onClaim, claiming
         // 只读缓存(零上游调用);后台调度刷新完成后轮询自动更新。
         const r = await api<Record<string, unknown>>('GET', path)
         if (!alive || !r.ok || !hasData(r.data)) return
+        writeAccountCache(prefix, target.id, r.data)
         if (isMiniMax) setMmInfo(r.data)
         else {
           setOauthInfo(r.data)
@@ -838,10 +857,10 @@ function creditsOf(kind: 'workbuddy' | 'qoder', info: Record<string, unknown> | 
 }
 
 function CnActivityPanel({ kind, id }: { kind: 'workbuddy' | 'qoder'; id: string }) {
-  const [info, setInfo] = useState<Record<string, unknown> | null>(null)
+  const [info, setInfo] = useState<Record<string, unknown> | null>(() => readAccountCache(kind, id))
   const [busy, setBusy] = useState(false)
   const [note, setNote] = useState('')
-  const [fetchedAt, setFetchedAt] = useState('')
+  const [fetchedAt, setFetchedAt] = useState(() => String(readAccountCache(kind, id)?.fetched_at ?? ''))
   // 打开详情页读缓存;之后每 30s 只轮询缓存(零上游调用),后台自动刷新
   // 的结果会自己出现。没有缓存时由后台调度拉取,也可点「账号信息」立即刷新。
   useEffect(() => {
@@ -856,6 +875,7 @@ function CnActivityPanel({ kind, id }: { kind: 'workbuddy' | 'qoder'; id: string
       try {
         const r = await api<Record<string, unknown>>('GET', path)
         if (!alive || !r.ok || !hasData(r.data)) return
+        writeAccountCache(kind, id, r.data)
         setInfo(r.data)
         setFetchedAt(String(r.data.fetched_at ?? ''))
         if (first) setNote(accountNote(r.data))
@@ -872,9 +892,14 @@ function CnActivityPanel({ kind, id }: { kind: 'workbuddy' | 'qoder'; id: string
     try {
       const r = await api<Record<string, unknown>>('POST', path, body, 60000)
       if (r.ok) {
-        setInfo(r.data)
+        // 只有「账号信息」响应替换账号数据;签到 / 领取 / 任务的结果只更新
+        // note,不能把已显示的账号信息覆盖掉。
+        if (path.endsWith('/account-info')) {
+          writeAccountCache(kind, id, r.data)
+          setInfo(r.data)
+          if (typeof r.data.fetched_at === 'string') setFetchedAt(r.data.fetched_at)
+        }
         setNote(summarize(r.data))
-        if (typeof r.data.fetched_at === 'string') setFetchedAt(r.data.fetched_at)
       } else setNote(errMsg(r))
     } finally { setBusy(false) }
   }

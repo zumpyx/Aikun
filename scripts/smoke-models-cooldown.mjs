@@ -250,7 +250,12 @@ async function handleApi(req, res) {
       usage: { limit_5h: { used_ratio: 0.1, reset_time: iso(now + 3_600_000) } },
       wallet: null,
     }
-    if (req.method === 'GET') return json(res, 200, kimiCached ? payload : null)
+    // 重开时故意让 GET 慢 3s:前端会话缓存若生效,应在 GET 返回前就显示上次结果
+    if (req.method === 'GET') {
+      if (!kimiCached) return json(res, 200, null)
+      await sleep(3000)
+      return json(res, 200, payload)
+    }
     if (req.method === 'POST') { kimiCached = true; return json(res, 200, payload) }
   }
   const m = p.match(/^\/api\/providers\/([^/]+)$/)
@@ -762,7 +767,8 @@ async function stepJ(port) {
     await waitFor('详情关闭', `window.__smoke.dialogCount() === 0`, { timeout: 5000 })
     // 重新打开:自动 GET 缓存并直接展示,不再 POST
     assert(await evaluate(`window.__smoke.rowAction('kimi-demo', '详情')`), '重开时找不到 kimi-demo 行的「详情」')
-    await waitFor('重新打开自动显示', `window.__smoke.dialogText().includes('moon@kimi.com') || window.__smoke.dialogText().includes('Moon')`, { timeout: 8000 })
+    // GET 被拖慢 3s:必须在它返回前就用会话缓存显示出来(先显示,更新后替换)
+    await waitFor('重新打开先用缓存显示', `window.__smoke.dialogText().includes('moon@kimi.com') || window.__smoke.dialogText().includes('Moon')`, { timeout: 2000 })
     assertEq(apiLog.filter((x) => x.method === 'POST' && x.path === '/api/providers/p-kimi/kimi/account-info').length, 1, '重开不应再 POST')
     assert(apiLog.some((x) => x.method === 'GET' && x.path === '/api/providers/p-kimi/kimi/account-info'), '重开应 GET 缓存')
     // 上游目录有 k3.1-pro 未在渠道清单 ['k3'] → 只提醒
