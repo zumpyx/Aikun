@@ -1,7 +1,7 @@
 // 渠道详情弹窗(所有类型共用):条目信息 + 账号信息(ZCode:缓存优先,可拉新;
 // MiniMax:模型 / 额度 / 签到;Grok Build / Kimi Code:身份 / 档位 / 套餐与额度)
 // + 逐模型测试。
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { api, errMsg } from '@/lib/api'
 import { Badge } from '@/components/ui/badge'
@@ -19,6 +19,7 @@ import {
   readAccountCache, writeAccountCache, type AccountPanelError,
 } from './AccountPanelShared'
 import { ModelPickerDialog, mergeModels, splitModelInput } from './ModelPicker'
+import { ModelMappingEditor, mappingKind, toMapping, type ModelMapping } from './ModelMapping'
 import { cooldownLabel, cooldownLeftSecs, coolingDown, fmtDuration, type ChannelCapacity, type ProviderDetail } from './types'
 
 // ---- 账号信息(订阅 / 5h·周额度 / 重置次数) ----
@@ -115,6 +116,12 @@ function fmtAmount(v?: number | null): string {
   return Number.isInteger(v) ? String(v) : v.toFixed(2)
 }
 
+/// 映射表的规范形态(键排序后序列化):服务端把键按字典序回,比较时不看插入顺序。
+const canonMapping = (v: unknown): string => {
+  const m = toMapping(v)
+  return JSON.stringify(Object.keys(m).sort().map((k) => [k, m[k]]))
+}
+
 // ---- 详情 ----
 
 export function ChannelDetailDialog({ target, onClose, onDone, onClaim, claiming }: {
@@ -176,6 +183,21 @@ export function ChannelDetailDialog({ target, onClose, onDone, onClaim, claiming
   }
   const [testingModel, setTestingModel] = useState<string | null>(null)
   const [modelResult, setModelResult] = useState<Record<string, string>>({})
+
+  // 模型映射(请求的模型名 → 发往上游的模型名):详情里直接改,编辑器先按新值显示。
+  // 保存期间及其之后,列表自动刷新带回的旧值不覆盖本地(服务端把键按字典序回,
+  // 比较先排序);失败才退回。
+  const [mapping, setMapping] = useState<ModelMapping>(() => toMapping(target.model_mapping))
+  const [savingMapping, setSavingMapping] = useState(false)
+  // 「起别名」入口:预填右边的模型并把焦点挪到新增行
+  const [aliasPrefill, setAliasPrefill] = useState<{ target: string; nonce: number } | null>(null)
+  const mappingInFlight = useRef<string | null>(null)
+  useEffect(() => {
+    const incoming = canonMapping(target.model_mapping)
+    if (mappingInFlight.current && incoming !== mappingInFlight.current) return
+    mappingInFlight.current = null
+    setMapping(toMapping(target.model_mapping))
+  }, [target.model_mapping])
 
   const invalidate = () => {
     void qc.invalidateQueries({ queryKey: ['channels'] })
@@ -383,6 +405,30 @@ export function ChannelDetailDialog({ target, onClose, onDone, onClaim, claiming
   const removeModel = (model: string) => {
     void applyModels((target.models ?? []).filter((m) => m !== model))
   }
+  const saveMapping = async (next: ModelMapping) => {
+    const prev = mapping
+    setMapping(next)
+    mappingInFlight.current = canonMapping(next)
+    setSavingMapping(true)
+    try {
+      const r = await api('PATCH', `/api/providers/${target.id}`, { model_mapping: next })
+      if (r.ok) {
+        sonnerToast.success(Object.keys(next).length === 0 ? '模型映射已清空' : '模型映射已保存')
+        invalidate()
+      } else {
+        mappingInFlight.current = null
+        setMapping(prev)
+        sonnerToast.error(errMsg(r))
+      }
+    } finally {
+      setSavingMapping(false)
+    }
+  }
+  // 指向某个模型的别名(键本身也是渠道模型的算「重定向」,不列在这里)
+  const aliasesOf = (model: string) =>
+    Object.entries(mapping)
+      .filter(([a, t]) => t.toLowerCase() === model.toLowerCase() && mappingKind(a, target.models ?? []) === 'alias')
+      .map(([a]) => a)
   // 重置运行态:清冷却 / 连败 / 错误率 / 延迟,健康回未测;自动禁用的会重新启用。
   const resetState = async () => {
     if (!confirm(`重置「${target.name}」的运行状态?\n清空冷却、连败计数、错误率与延迟,健康状态回到「未测」;被自动禁用的渠道会重新启用,手动禁用的保持禁用。`)) return
@@ -716,10 +762,23 @@ export function ChannelDetailDialog({ target, onClose, onDone, onClaim, claiming
                       <span className="font-mono">{lane.model}</span>
                       {lane.badge && <Badge tone={lane.tone}>{lane.badge}</Badge>}
                       {lane.hint && <span className="text-[10px] text-muted-foreground">{lane.hint}</span>}
+                      {aliasesOf(lane.model).length > 0 && (
+                        <span className="text-[10px] text-muted-foreground">别名 {aliasesOf(lane.model).join('、')}</span>
+                      )}
                     </span>
                     <span className={result?.startsWith('✓') ? 'text-emerald-600' : result ? 'text-amber-600' : 'text-muted-foreground'}>
                       {testing ? '测试中…' : result ?? '点击测试'}
                     </span>
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={`给 ${lane.model} 起别名`}
+                    title="给这个模型起一个请求时用的名字"
+                    disabled={savingModels}
+                    onClick={() => setAliasPrefill({ target: lane.model, nonce: Date.now() })}
+                    className="shrink-0 rounded-md border border-border px-2 py-1 text-xs text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-50"
+                  >
+                    起别名
                   </button>
                   <button
                     type="button"
@@ -739,6 +798,25 @@ export function ChannelDetailDialog({ target, onClose, onDone, onClaim, claiming
                 闲时窗口(北京时间 23:00–09:00 / 周末全天)内网关优先消耗免费额度,免费桶并发超限自动落回订阅额度。
               </p>
             )}
+          </section>
+
+          {/* 模型映射:请求左边的名字,发往上游的是右边的模型;改完即保存 */}
+          <section className="space-y-1.5">
+            <div className="flex items-center justify-between">
+              <h4 className="font-medium">
+                模型映射 <span className="text-xs font-normal text-muted-foreground">({Object.keys(mapping).length})</span>
+              </h4>
+            </div>
+            <ModelMappingEditor
+              mapping={mapping}
+              models={models}
+              disabled={savingMapping}
+              onChange={(next) => void saveMapping(next)}
+              onTest={(alias) => void testOne(`map:${alias}`, alias)}
+              testingKey={testingModel}
+              testResult={modelResult}
+              prefill={aliasPrefill ?? undefined}
+            />
           </section>
         </div>
         {modelPicker && (

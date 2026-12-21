@@ -150,7 +150,10 @@ pub async fn probe_model(
     offpeak_take: bool,
     bm_token: Option<&str>,
 ) -> ModelProbe {
-    let body = build_probe_body(model, protocol, &messages, max_tokens, stream);
+    let mut body = build_probe_body(model, protocol, &messages, max_tokens, stream);
+    // 被测的可能是渠道模型映射里的别名:与对话路径同一口径换成发往上游的名字,
+    // 实测结果仍记在别名名下(调用方拿 `model` 落 model_health)。
+    crate::pipeline::apply_model_mapping(provider, &mut body);
     let (resp, latency) = match send_request(
         clients,
         provider,

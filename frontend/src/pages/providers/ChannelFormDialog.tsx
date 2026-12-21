@@ -12,6 +12,7 @@ import { Label } from '@/components/ui/label'
 import { sonnerToast } from '@/lib/toast'
 import { PROXY_KEEP, ProxyField } from './ProxyField'
 import { ModelsEditor, mergeModels, splitModelInput } from './ModelPicker'
+import { ModelMappingEditor, toMapping, type ModelMapping } from './ModelMapping'
 import { QUICK_FILLS, isOAuthManaged, type BuiltinDef, type QuickFill } from './registry'
 import type { ProviderDetail } from './types'
 
@@ -33,7 +34,8 @@ interface FormState {
   timeout: string
   /** '' = 直连;PROXY_KEEP = 不改动;其余 = 代理 URL */
   proxy: string
-  mapping: string
+  /** 模型映射:请求的模型名 → 发往上游的模型名 */
+  mapping: ModelMapping
   modelsAuto: string
   modelsStatus: string
   balanceStatus: string
@@ -80,7 +82,7 @@ function initialForm(def: BuiltinDef | null, editing: ProviderDetail | null): Fo
     timeout: String(editing?.timeout_secs ?? 120),
     // 新建:内置定义带了默认代理就用它(Grok Build 默认 7897),否则直连;编辑态不改动
     proxy: editing ? PROXY_KEEP : (def?.defaultProxy ?? ''),
-    mapping: editing?.model_mapping && Object.keys(editing.model_mapping).length > 0 ? JSON.stringify(editing.model_mapping) : '',
+    mapping: toMapping(editing?.model_mapping),
     modelsAuto: '',
     fetched: null,
     fetching: false,
@@ -140,8 +142,7 @@ function buildBody(form: FormState, batch: boolean, def: BuiltinDef | null, edit
   }
   if (batch) body.api_keys = keyList(form.key)
   else body.api_key = form.key
-  if (form.mapping.trim()) body.model_mapping = JSON.parse(form.mapping)
-  else body.model_mapping = {}
+  body.model_mapping = form.mapping
   return body
 }
 
@@ -171,12 +172,7 @@ export function ChannelFormDialog({ def, batch = false, editing = null, onOpenCh
   }
 
   const save = async () => {
-    let body: Record<string, unknown>
-    try {
-      body = buildBody(form, batch, def, editing)
-    } catch {
-      return sonnerToast.error('模型重定向不是有效的 JSON')
-    }
+    const body = buildBody(form, batch, def, editing)
     const v = validate(form, batch, editing, def)
     if (v) return sonnerToast.error(v)
     setBusy(true)
@@ -495,6 +491,17 @@ function ChannelFormFields({ form, setForm, batch, def, editing, noteLocked }: {
         fetching={form.fetching}
         hint={form.modelsStatus || (oauthManaged ? '留空则使用默认模型' : undefined)}
       />
+      <div className="space-y-1.5">
+        <div className="flex items-center justify-between">
+          <Label>模型映射（可选）</Label>
+          <span className="text-xs text-muted-foreground">已设 {Object.keys(form.mapping).length} 个</span>
+        </div>
+        <ModelMappingEditor
+          mapping={form.mapping}
+          models={modelList(form.models)}
+          onChange={(m) => setForm((f) => ({ ...f, mapping: m }))}
+        />
+      </div>
       {(def?.balance_url || form.balanceUrl.trim()) && (
         <div className="flex items-center gap-2">
           <Button type="button" variant="outline" onClick={() => void pullBalance()}>查询余额</Button>
@@ -537,7 +544,6 @@ function ChannelFormFields({ form, setForm, batch, def, editing, noteLocked }: {
           def?.proxyIgnored ? '该类型一律直连,选了代理也会被网关忽略' : '',
         ].filter(Boolean).join(' · ') || undefined}
       />
-      <div className="space-y-1.5"><Label>模型重定向（可选，JSON 对象）</Label><Textarea value={form.mapping} onChange={(e) => setForm((f) => ({ ...f, mapping: e.target.value }))} placeholder='{"gpt-4": "gpt-4-turbo"}' /></div>
     </div>
   )
 }

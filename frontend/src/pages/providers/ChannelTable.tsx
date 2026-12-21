@@ -10,6 +10,7 @@ import { Table, TBody, TD, TH, THead, TR } from '@/components/ui/table'
 import { healthLabel } from '@/lib/utils'
 import { cooldownLabel, coolingDown, type ChannelCapacity, type ProviderDetail } from './types'
 import { typeLabel } from './registry'
+import { mappingKind } from './ModelMapping'
 
 /** 冷却截止的本地时刻(跨天带日期),列表里不做逐秒倒计时。 */
 function cooldownEnd(until: string): string {
@@ -121,13 +122,18 @@ function CapacityCell({ cap }: { cap?: ChannelCapacity }) {
   )
 }
 
-/** 模型单元格:前两个 + 「+N」。 */
+/** 模型单元格:前两个 + 「+N」;有别名映射时标出别名数。 */
 export function ModelsCell({ p }: { p: ProviderDetail }) {
-  const n = p.models?.length ?? 0
+  const models = p.models ?? []
+  const n = models.length
+  const aliases = Object.keys(p.model_mapping ?? {}).filter((a) => mappingKind(a, models) === 'alias').length
   return (
     <TD className="text-xs">
-      {(p.models ?? []).slice(0, 2).join(', ')}
+      {models.slice(0, 2).join(', ')}
       {n > 2 && <Badge className="ml-1" tone="muted">+{n - 2}</Badge>}
+      {aliases > 0 && (
+        <Badge className="ml-1" tone="muted" title="另有可以通过别名请求的模型,见详情「模型映射」">别名 {aliases}</Badge>
+      )}
     </TD>
   )
 }

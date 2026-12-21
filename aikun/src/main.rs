@@ -2230,6 +2230,9 @@ impl providers_port::ProviderProbes for GatewayProbes {
         if protocol != aikun_protocol::Protocol::Anthropic {
             body["max_completion_tokens"] = json!(max_tokens);
         }
+        // 被测的可能是渠道模型映射里的别名:与非流式实测、对话路径同一口径换成
+        // 发往上游的名字(结果仍由调用方记在别名名下)。
+        crate::pipeline::apply_model_mapping(&provider, &mut body);
 
         let stream = async_stream::stream! {
             // 流式探针的 deadline / SSE 缓冲 / 可见文本上限同

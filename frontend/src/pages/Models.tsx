@@ -14,6 +14,8 @@ interface ProviderRow {
   id: string
   name: string
   models: string[]
+  /** 模型映射:请求的模型名 → 发往上游的模型名(键也由这条渠道提供服务) */
+  model_mapping?: Record<string, string> | null
   is_active: boolean
   health_status: string
   latency_ms: number
@@ -176,8 +178,20 @@ export default function Models() {
   }
 
   const provMap: Record<string, ProviderRow[]> = {}
-  // /v1/models 对外统一小写;渠道清单保留各自写法,按小写归并后才能对上
-  for (const p of providers.data) for (const m of p.models ?? []) (provMap[m.toLowerCase()] ??= []).push(p)
+  // /v1/models 对外统一小写;渠道清单保留各自写法,按小写归并后才能对上。
+  // 模型映射的键(别名)也由这条渠道提供服务:行要能对上渠道,方块取映射目标的实测。
+  const aliasTarget: Record<string, string> = {}
+  const addProv = (key: string, p: ProviderRow) => {
+    const list = (provMap[key] ??= [])
+    if (!list.includes(p)) list.push(p)
+  }
+  for (const p of providers.data) {
+    for (const m of p.models ?? []) addProv(m.toLowerCase(), p)
+    for (const [alias, target] of Object.entries(p.model_mapping ?? {})) {
+      addProv(alias.toLowerCase(), p)
+      aliasTarget[`${p.id}|${alias.toLowerCase()}`] = target
+    }
+  }
   const healthMap: Record<string, HealthRow> = {}
   for (const h of health.data ?? []) healthMap[`${h.provider_id}|${h.model.toLowerCase()}`] = h
   const priceMap = new Map<string, PriceRow>()
@@ -219,7 +233,10 @@ export default function Models() {
                         style={{ gridTemplateColumns: `repeat(${Math.min(12, Math.max(4, Math.ceil(Math.sqrt(provs.length))))}, 10px)` }}
                       >
                         {provs.map((p) => {
+                          // 别名自己没实测记录时,看映射目标的实测(它测的就是这条上游路径)
+                          const mapped = aliasTarget[`${p.id}|${m.id.toLowerCase()}`]
                           const h = healthMap[`${p.id}|${m.id.toLowerCase()}`]
+                            ?? (mapped ? healthMap[`${p.id}|${mapped.toLowerCase()}`] : undefined)
                           const kind = cellKind(p, h)
                           const pct = healthPct(p, h)
                           const tip = `${p.name}\n健康度 ${pct}%\n${kind === 'ok' ? '正常' : kind === 'limited' ? '限速' : kind === 'bad' ? '故障' : '未测/禁用'}${h?.latency_ms ? ` · ${Math.round(h.latency_ms)}ms` : ''}${h?.checked_at ? `\n最近实测 ${new Date(h.checked_at).toLocaleString('zh-CN', { hour12: false })}` : ''}${h?.error ? `\n${h.error}` : ''}`

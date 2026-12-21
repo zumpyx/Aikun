@@ -817,6 +817,89 @@ async fn model_test_streams_sse() {
     .await;
 }
 
+/// 模型实测套用渠道的模型映射:测别名时发往上游的是映射后的模型名(非流式与
+/// 流式两条路径同一口径),结果记在别名名下。
+#[tokio::test]
+async fn model_test_applies_channel_model_mapping() {
+    let mock = MockUpstream::start().await;
+    let app = TestApp::spawn().await;
+    let p1 = app
+        .seed_provider(&ProviderSeed {
+            name: "alias",
+            base_url: &mock.base,
+            weight: 1.0,
+            models: &["deepseek-v4.1-flash"],
+            model_mapping: Some(json!({"deepseek-flash": "deepseek-v4.1-flash"})),
+            ..ProviderSeed::default()
+        })
+        .await;
+    let client = app.client();
+    let jwt = app.admin_token().await;
+    // 上游收到的 model(按先后)
+    let sent_models = || {
+        mock.requests()
+            .iter()
+            .filter(|r| r.path == "/v1/chat/completions")
+            .map(|r| serde_json::from_str::<Value>(&r.body).unwrap()["model"].clone())
+            .collect::<Vec<_>>()
+    };
+
+    // 非流式:发出去的是映射目标
+    let r = client
+        .post(format!("{}/api/providers/{p1}/model-tests", app.base))
+        .bearer_auth(&jwt)
+        .json(&json!({"model": "deepseek-flash", "message": "hi"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201, "{:?}", r.text().await);
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(body["ok"], true, "{body}");
+    assert_eq!(
+        sent_models(),
+        vec![json!("deepseek-v4.1-flash")],
+        "非流式实测应把别名换成发往上游的模型名"
+    );
+
+    // 流式:同一口径
+    mock.push_sse(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"OK\"}}]}\n\n\
+         data: [DONE]\n\n",
+    );
+    let r = client
+        .post(format!("{}/api/providers/{p1}/model-tests", app.base))
+        .bearer_auth(&jwt)
+        .json(&json!({"model": "deepseek-flash", "message": "hi", "stream": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201, "{:?}", r.text().await);
+    let text = r.text().await.unwrap();
+    assert!(
+        text.contains("event: result"),
+        "流式实测应以 result 事件收尾:\n{text}"
+    );
+    assert_eq!(
+        sent_models(),
+        vec![json!("deepseek-v4.1-flash"), json!("deepseek-v4.1-flash")],
+        "流式实测也应把别名换成发往上游的模型名"
+    );
+
+    // 结果记在别名名下
+    app.wait_admin(
+        &format!("/api/model-health?provider_id={p1}"),
+        std::time::Duration::from_secs(5),
+        |mh| {
+            mh["items"].as_array().is_some_and(|items| {
+                items.iter().any(|m| {
+                    m["model"] == json!("deepseek-flash") && m["status"] == json!("healthy")
+                })
+            })
+        },
+    )
+    .await;
+}
+
 /// 管理面守护:匿名 401(problem+json)、非 admin 403 forbidden。
 /// (auth_middleware + require_admin 在装配层;码词表按 spec 401/403。)
 #[tokio::test]
