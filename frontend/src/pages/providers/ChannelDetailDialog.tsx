@@ -14,7 +14,10 @@ import { isDomestic } from './registry'
 import { MiniMaxAccountPanel } from './MiniMaxAccount'
 import { GrokAccountPanel } from './GrokAccount'
 import { KimiAccountPanel } from './KimiAccount'
-import type { AccountPanelError } from './AccountPanelShared'
+import { WorkBuddyAccountPanel } from './WorkBuddyAccount'
+import {
+  readAccountCache, writeAccountCache, type AccountPanelError,
+} from './AccountPanelShared'
 import { ModelPickerDialog, mergeModels, splitModelInput } from './ModelPicker'
 import { cooldownLabel, cooldownLeftSecs, coolingDown, fmtDuration, type ChannelCapacity, type ProviderDetail } from './types'
 
@@ -100,16 +103,6 @@ function useNow(intervalMs = 1000): number {
     return () => window.clearInterval(t)
   }, [intervalMs])
   return now
-}
-
-// 会话内账号信息内存缓存:关闭详情再打开时**先用上次已获取的结果**立即渲染
-// (不等待请求,也不再点「获取」),随后 GET 缓存 / 后台自动刷新的新结果到达再
-// 替换。页面整页刷新后内存缓存失效,但服务端仍保留落库的账号信息缓存。
-const accountInfoCache = new Map<string, Record<string, unknown>>()
-const accountCacheKey = (kind: string, id: string) => `${kind}:${id}`
-const readAccountCache = (kind: string, id: string) => accountInfoCache.get(accountCacheKey(kind, id)) ?? null
-const writeAccountCache = (kind: string, id: string, info: Record<string, unknown>) => {
-  accountInfoCache.set(accountCacheKey(kind, id), info)
 }
 
 // 粗略数量格式:1.2M / 34.5K / 原值(保留最多两位小数)。
@@ -668,12 +661,8 @@ export function ChannelDetailDialog({ target, onClose, onDone, onClaim, claiming
               账号信息后台自动刷新中(约每 5 分钟,错峰限速){accountFetchedAt ? ` · 上次刷新:${fmtTime(accountFetchedAt)}` : ''}
             </p>
           )}
-          {(isWorkBuddy || isQoder) && (
-            <CnActivityPanel
-              kind={isWorkBuddy ? 'workbuddy' : 'qoder'}
-              id={target.id}
-            />
-          )}
+          {isWorkBuddy && <WorkBuddyAccountPanel id={target.id} />}
+          {isQoder && <CnActivityPanel kind="qoder" id={target.id} />}
 
           {/* 逐模型测试(zcode 另标注闲时 / 订阅) */}
           <section className="space-y-1.5">
@@ -781,35 +770,6 @@ function accountNote(d: Record<string, unknown>): string {
   return got === 0 ? `账号信息没取到(${missed.join(' / ')})` : `已获取账号信息,${missed.join(' / ')} 没取到`
 }
 
-function benefitsNote(d: Record<string, unknown>): string {
-  if (str(d.skipped)) return `已跳过:${d.skipped}`
-  const steps = arr(d.steps).map(obj)
-  if (steps.length === 0) return '上游没有返回任何步骤结果'
-  const failed = steps.flatMap((s) => {
-    if (s.ok === false) return [str(s.step) || '未知步骤']
-    const missed = arr(s.redeemed).map(obj).filter((r) => r.ok === false).length
-    return missed > 0 ? [`${missed} 次连登兑换`] : []
-  })
-  return failed.length === 0
-    ? `签到 / 连登 / 旅行已跑完(${steps.length} 步)`
-    : `签到 / 连登 / 旅行跑完,失败:${failed.join(', ')}`
-}
-
-function tasksNote(d: Record<string, unknown>): string {
-  const report = obj(d.report)
-  const tasks = obj(d.tasks)
-  const parts = [report.ok === true ? '活跃已上报' : `活跃上报失败:${str(report.detail) || '原因未知'}`]
-  if (tasks.skipped === true) parts.push('成长任务已跳过')
-  else if (tasks.ok === false) {
-    const failed = arr(tasks.failed).length
-    parts.push(failed > 0 ? `成长任务 ${failed} 项领取失败` : `成长任务处理失败:${str(tasks.detail) || '原因未知'}`)
-  } else {
-    const claimed = arr(tasks.claimed).length
-    parts.push(claimed > 0 ? `已领取 ${claimed} 个达标任务` : '没有达标可领的任务')
-  }
-  return parts.join(';')
-}
-
 function claimPart(d: Record<string, unknown>): string {
   if (str(d.error)) return `领取失败:${d.error}`
   const failed = arr(d.failed).map(obj)
@@ -834,29 +794,17 @@ function proPart(pro: unknown): string {
 }
 
 
-/** 可用积分:与后端 account_info::credits_of 同口径(解析不出返回 null)。 */
+/** Qoder 可用积分:与后端 account_info::credits_of 同口径(解析不出返回 null)。 */
 const MIN_CREDITS = 100
-function creditsOf(kind: 'workbuddy' | 'qoder', info: Record<string, unknown> | null): number | null {
+function creditsOf(info: Record<string, unknown> | null): number | null {
   if (!info) return null
-  const pick = (o: unknown, path: string[]): unknown =>
-    path.reduce<unknown>((acc, k) => (acc && typeof acc === 'object' ? (acc as Record<string, unknown>)[k] : undefined), o)
-  if (kind === 'qoder') {
-    const v = pick(info, ['quota', 'userQuota', 'remaining'])
-    return typeof v === 'number' ? v : null
-  }
-  const accounts = pick(info, ['quota', 'Response', 'Data', 'Accounts'])
-  if (!Array.isArray(accounts)) return null
-  let sum = 0
-  let any = false
-  for (const a of accounts) {
-    const raw = pick(a, ['CycleCapacityRemainPrecise']) ?? pick(a, ['CapacityRemainPrecise']) ?? pick(a, ['CycleCapacityRemain'])
-    const n = typeof raw === 'string' ? Number.parseFloat(raw) : typeof raw === 'number' ? raw : null
-    if (n !== null && Number.isFinite(n)) { sum += n; any = true }
-  }
-  return any ? sum : null
+  const v = pick(info, ['quota', 'userQuota', 'remaining'])
+  return typeof v === 'number' ? v : null
 }
+const pick = (o: unknown, path: string[]): unknown =>
+  path.reduce<unknown>((acc, k) => (acc && typeof acc === 'object' ? (acc as Record<string, unknown>)[k] : undefined), o)
 
-function CnActivityPanel({ kind, id }: { kind: 'workbuddy' | 'qoder'; id: string }) {
+function CnActivityPanel({ kind, id }: { kind: 'qoder'; id: string }) {
   const [info, setInfo] = useState<Record<string, unknown> | null>(() => readAccountCache(kind, id))
   const [busy, setBusy] = useState(false)
   const [note, setNote] = useState('')
@@ -903,7 +851,7 @@ function CnActivityPanel({ kind, id }: { kind: 'workbuddy' | 'qoder'; id: string
       } else setNote(errMsg(r))
     } finally { setBusy(false) }
   }
-  const credits = creditsOf(kind, info)
+  const credits = creditsOf(info)
   const claim = (mode: 'daily' | 'all' | 'pro') => {
     const summarize = (d: Record<string, unknown>) => {
       const pro = proPart(d.pro)
@@ -921,18 +869,9 @@ function CnActivityPanel({ kind, id }: { kind: 'workbuddy' | 'qoder'; id: string
           <Button size="sm" variant="outline" disabled={busy} onClick={() => void run(`/api/providers/${id}/${kind}/account-info`, accountNote)}>
             账号信息
           </Button>
-          {kind === 'workbuddy' ? (
-            <>
-              <Button size="sm" variant="outline" disabled={busy} onClick={() => void run(`/api/providers/${id}/workbuddy/benefits`, benefitsNote)}>签到与旅行</Button>
-              <Button size="sm" variant="outline" disabled={busy} onClick={() => void run(`/api/providers/${id}/workbuddy/tasks`, tasksNote)}>成长任务</Button>
-            </>
-          ) : (
-            <>
-              <Button size="sm" variant="outline" disabled={busy} onClick={() => claim('daily')}>每日积分</Button>
-              <Button size="sm" variant="outline" disabled={busy} onClick={() => claim('all')}>全部可领</Button>
-              <Button size="sm" variant="outline" disabled={busy} onClick={() => claim('pro')}>Pro 包</Button>
-            </>
-          )}
+          <Button size="sm" variant="outline" disabled={busy} onClick={() => claim('daily')}>每日积分</Button>
+          <Button size="sm" variant="outline" disabled={busy} onClick={() => claim('all')}>全部可领</Button>
+          <Button size="sm" variant="outline" disabled={busy} onClick={() => claim('pro')}>Pro 包</Button>
         </div>
       </div>
       {credits !== null && (

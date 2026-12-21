@@ -55,6 +55,21 @@ export function usedPercent(ratio: unknown): number | undefined {
 
 export const RELOGIN_HINT = '重新在线登录'
 
+// 会话内账号信息内存缓存:关闭详情再打开时**先用上次已获取的结果**立即渲染
+// (不等待请求,也不再点「获取」),随后 GET 缓存 / 后台自动刷新的新结果到达再
+// 替换。页面整页刷新后内存缓存失效,但服务端仍保留落库的账号信息缓存。
+const accountInfoCache = new Map<string, Record<string, unknown>>()
+const accountCacheKey = (kind: string, id: string) => `${kind}:${id}`
+export const readAccountCache = (kind: string, id: string): Record<string, unknown> | null =>
+  accountInfoCache.get(accountCacheKey(kind, id)) ?? null
+export const writeAccountCache = (kind: string, id: string, info: Record<string, unknown>) => {
+  accountInfoCache.set(accountCacheKey(kind, id), info)
+}
+
+/** 有内容的一个对象(非空、非数组)。GET 账号信息没抓过时返回 null,用它过滤。 */
+export const hasData = (v: unknown): v is Record<string, unknown> =>
+  isRecord(v) && Object.keys(v).length > 0
+
 /// 凭证作废(登录已失效)。后端不用 401 报告——前端 api() 把除登录接口外的 401 一律
 /// 当作管理员会话过期——而是 non-401 的 problem(code=credentials_revoked),或 200 且
 /// 各节缺省、*_error 写明并带顶层 revoked:true。文案里带「重新在线登录」的也按此认。

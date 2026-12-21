@@ -209,7 +209,9 @@ fn already_checkin(text: &str) -> bool {
 
 // ---------- 活动 ----------
 
-/// 账号概况：额度、签到活动状态、连登。
+/// 账号概况：额度、签到活动状态、连登，外加几项**只读**的活动状态（抽奖次数、
+/// 猫猫旅行、礼包、成长任务）。活动本身由 [`run_benefits`] / [`claim_ready_tasks`]
+/// 去做；这里不改账号状态，详情页打开时直接读落库的快照。
 pub async fn account_snapshot(
     client: &reqwest::Client,
     token: &str,
@@ -217,40 +219,49 @@ pub async fn account_snapshot(
     enterprise: bool,
 ) -> Value {
     let mut out = json!({ "uid": uid, "personal": is_personal(enterprise, token) });
-    match send(
-        client,
-        "POST",
-        &url("/v2/billing/meter/get-user-resource"),
-        token,
-        uid,
-        Some("{}"),
-        true,
-    )
-    .await
-    {
-        Ok((_, v, _)) if ok_code(&v) => out["quota"] = v.get("data").cloned().unwrap_or(v),
-        Ok((_, v, t)) => out["quota_error"] = json!(biz_msg(&v, &t)),
-        Err(e) => out["quota_error"] = json!(e),
+    // (快照里的键, 方法, 路径, 请求体)
+    const SECTIONS: &[(&str, &str, &str, Option<&str>)] = &[
+        (
+            "quota",
+            "POST",
+            "/v2/billing/meter/get-user-resource",
+            Some("{}"),
+        ),
+        (
+            "checkin",
+            "POST",
+            "/v2/billing/meter/checkin-activity-status",
+            Some("{}"),
+        ),
+        ("streak", "GET", "/activity/growth/streak", None),
+        ("lottery", "GET", "/activity/growth/lottery/summary", None),
+        (
+            "travel",
+            "GET",
+            "/activity/growth/buddy/travel/status",
+            None,
+        ),
+        (
+            "gift",
+            "POST",
+            "/billing/meter/check-gift-claimed",
+            Some("{}"),
+        ),
+    ];
+    for (key, method, path, body) in SECTIONS {
+        match send(client, method, &url(path), token, uid, *body, true).await {
+            Ok((_, v, _)) if ok_code(&v) => {
+                out[*key] = v.get("data").cloned().unwrap_or(v);
+            }
+            Ok((_, v, t)) => out[format!("{key}_error")] = json!(biz_msg(&v, &t)),
+            Err(e) => out[format!("{key}_error")] = json!(e),
+        }
     }
-    match send(
-        client,
-        "POST",
-        &url("/v2/billing/meter/checkin-activity-status"),
-        token,
-        uid,
-        Some("{}"),
-        true,
-    )
-    .await
-    {
-        Ok((_, v, _)) if ok_code(&v) => out["checkin"] = v.get("data").cloned().unwrap_or(v),
-        Ok((_, v, t)) => out["checkin_error"] = json!(biz_msg(&v, &t)),
-        Err(e) => out["checkin_error"] = json!(e),
-    }
+    // 成长任务：原始列表很长，落库前先归成「按状态计数 + 每项进度」。
     match send(
         client,
         "GET",
-        &url("/activity/growth/streak"),
+        &url("/v2/activity/growth/tasks"),
         token,
         uid,
         None,
@@ -258,9 +269,11 @@ pub async fn account_snapshot(
     )
     .await
     {
-        Ok((_, v, _)) if ok_code(&v) => out["streak"] = v.get("data").cloned().unwrap_or(v),
-        Ok((_, v, t)) => out["streak_error"] = json!(biz_msg(&v, &t)),
-        Err(e) => out["streak_error"] = json!(e),
+        Ok((_, v, _)) if ok_code(&v) => {
+            out["tasks"] = task_summary(v.get("data").unwrap_or(&v));
+        }
+        Ok((_, v, t)) => out["tasks_error"] = json!(biz_msg(&v, &t)),
+        Err(e) => out["tasks_error"] = json!(e),
     }
     out
 }
@@ -689,6 +702,70 @@ fn progress_of(t: &Value) -> (i64, i64) {
         t.get("current").and_then(|n| n.as_i64()).unwrap_or(0),
         t.get("target").and_then(|n| n.as_i64()).unwrap_or(0),
     )
+}
+
+/// 成长任务概况：按状态计数 + 每项的进度。面板据此画「可领 / 进行中 / 已领」，
+/// 不必把上游整张任务表原样摆出来。
+///
+/// 状态：`locked`（上游标记未解锁）、`claimed`（已领取）、`claimable`（进度达标、
+/// 还没领）、`not_accepted`（没接受）、`in_progress`。
+fn task_summary(data: &Value) -> Value {
+    let tasks = data
+        .get("tasks")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut items = Vec::new();
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for t in &tasks {
+        let code = t
+            .get("task_code")
+            .or_else(|| t.get("code"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let locked = code.is_empty() || t.get("locked").and_then(Value::as_bool).unwrap_or(false);
+        let accept = t.get("accept_status").and_then(Value::as_str).unwrap_or("");
+        let (current, target) = progress_of(t);
+        let status = if locked {
+            "locked"
+        } else if accept == "claimed" {
+            "claimed"
+        } else if target > 0 && current >= target {
+            "claimable"
+        } else if accept.is_empty() || accept == "not_accepted" {
+            "not_accepted"
+        } else {
+            "in_progress"
+        };
+        *counts.entry(status).or_default() += 1;
+        // 奖励字段上游叫 reward_credit / reward_energy，早期形态是 credit / energy
+        let reward = |a: &str, b: &str| {
+            t.get(a)
+                .or_else(|| t.get(b))
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+        };
+        items.push(json!({
+            "code": code,
+            "title": t.get("title").and_then(Value::as_str).unwrap_or(""),
+            "desc": t.get("task_desc").and_then(Value::as_str).unwrap_or(""),
+            "credit": reward("reward_credit", "credit"),
+            "energy": reward("reward_energy", "energy"),
+            "status": status,
+            "current": current,
+            "target": target,
+        }));
+    }
+    let count = |k: &str| counts.get(k).copied().unwrap_or(0);
+    json!({
+        "total": tasks.len(),
+        "claimable": count("claimable"),
+        "in_progress": count("in_progress"),
+        "claimed": count("claimed"),
+        "not_accepted": count("not_accepted"),
+        "locked": count("locked"),
+        "items": items,
+    })
 }
 
 /// 模型目录（`/v3/config`）：`base` 是渠道行地址，留空按配置的 API 根。
@@ -1361,6 +1438,43 @@ mod tests {
     fn progress_reads_nested() {
         let t = json!({"progress": {"current": 3, "target": 3}, "current": 0, "target": 9});
         assert_eq!(progress_of(&t), (3, 3));
+    }
+
+    /// 任务概况:进度达标且未领 = 可领;已领 / 没接受 / 进行中 / 未解锁各归各位,
+    /// 奖励读上游的 reward_* 字段(没有时退回早期写法)。
+    #[test]
+    fn task_summary_groups_by_status() {
+        let data = json!({"tasks": [
+            {"task_code": "A", "title": "完成首次对话", "task_desc": "发一条消息", "reward_credit": 10, "accept_status": "accepted", "progress": {"current": 1, "target": 1}},
+            {"task_code": "B", "title": "连续 3 天", "credit": 30, "accept_status": "accepted", "progress": {"current": 1, "target": 3}},
+            {"task_code": "C", "title": "已领", "accept_status": "claimed", "progress": {"current": 2, "target": 2}},
+            {"task_code": "D", "title": "没接受", "accept_status": "not_accepted", "target": 5, "current": 0},
+            {"task_code": "E", "title": "锁着", "locked": true},
+            {"title": "没有代码的任务"}
+        ]});
+        let s = task_summary(&data);
+        for (k, n) in [
+            ("total", 6),
+            ("claimable", 1),
+            ("in_progress", 1),
+            ("claimed", 1),
+            ("not_accepted", 1),
+            ("locked", 2),
+        ] {
+            assert_eq!(s[k], json!(n), "{k}: {s}");
+        }
+        let status = |i: usize| s["items"][i]["status"].clone();
+        assert_eq!(status(0), json!("claimable"));
+        assert_eq!(s["items"][0]["credit"], json!(10));
+        assert_eq!(s["items"][0]["desc"], json!("发一条消息"));
+        assert_eq!(status(1), json!("in_progress"));
+        assert_eq!(s["items"][1]["credit"], json!(30));
+        assert_eq!(status(2), json!("claimed"));
+        assert_eq!(status(3), json!("not_accepted"));
+        assert_eq!(status(4), json!("locked"));
+        assert_eq!(status(5), json!("locked"));
+        // 上游没给任务表
+        assert_eq!(task_summary(&json!({}))["total"], json!(0));
     }
 
     #[test]

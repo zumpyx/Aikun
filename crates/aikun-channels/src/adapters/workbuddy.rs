@@ -3,6 +3,9 @@
 //! 对话是 OpenAI Chat Completions，打在 `/v2/chat/completions`。鉴权是登录后的
 //! access token；渠道行存的是 refresh token，由二进制侧在发送前换发。
 //! 国际站 `www.workbuddy.ai` 不在这里。
+//!
+//! 出站请求体在发送前要过上游的几道校验（提示词指纹门、`tool_choice` 形态、
+//! 工具 schema 写法），见 [`sanitize`] 与 [`schema`]。
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -12,6 +15,9 @@ use serde_json::Value;
 
 use crate::ChannelAdapter;
 use crate::provider::Provider;
+
+mod sanitize;
+mod schema;
 
 pub struct WorkBuddyAdapter;
 
@@ -89,10 +95,16 @@ impl ChannelAdapter for WorkBuddyAdapter {
         format!("{base}/v3/config")
     }
 
+    /// 发送前的修补:角色归一(developer 上游不收)、输出上限、恒为流式,然后是上游的
+    /// 几道校验(提示词指纹、`tool_choice` 形态、工具 schema 写法,见 [`sanitize`])。
     fn prepare_request(&self, _provider: &Provider, _protocol: Protocol, body: &mut Value) {
         if let Some(msgs) = body.get_mut("messages").and_then(|m| m.as_array_mut()) {
             for msg in msgs {
-                if msg.get("role").and_then(|r| r.as_str()) == Some("developer") {
+                let developer = msg
+                    .get("role")
+                    .and_then(|r| r.as_str())
+                    .is_some_and(|r| r.trim().eq_ignore_ascii_case("developer"));
+                if developer {
                     msg["role"] = Value::String("system".into());
                 }
             }
@@ -117,6 +129,7 @@ impl ChannelAdapter for WorkBuddyAdapter {
         if body.get("stream_options").is_none() {
             body["stream_options"] = serde_json::json!({ "include_usage": true });
         }
+        sanitize::prepare(body);
     }
 
     fn extra_headers_for(

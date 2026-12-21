@@ -1015,7 +1015,10 @@ fn queued_failure(
     AttemptOutcome::Failed(error)
 }
 
-/// 4xx 时把上游错误体(已脱敏)截一段用于日志;其它状态码不记。
+/// 4xx 时把上游错误体(已脱敏)截一段用于日志;其它状态码不记。错误信封自带业务码
+/// (`code`)与内部原因(`msg`)时先把这两项摆到最前面:WorkBuddy / CodeBuddy 系的信封
+/// 键按字母序排,`msg` 落在很长的 `displayTips` 后面,截 200 字时正好被切掉——
+/// 2026-12-21 排查 11128「请求被拦截」时,内部原因只能从另一条路径的日志里翻出来。
 fn upstream_snippet(error: &GatewayError, status: u16) -> Option<String> {
     if !(400..500).contains(&status) {
         return None;
@@ -1027,11 +1030,57 @@ fn upstream_snippet(error: &GatewayError, status: u16) -> Option<String> {
     if text.is_empty() || text == "null" || text == "{}" {
         return None;
     }
-    let mut out: String = text.chars().take(200).collect();
-    if text.chars().count() > 200 {
+    let msg = body
+        .get("msg")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let mut out = match (body.get("code"), msg) {
+        (Some(code), Some(msg)) => format!("code={code} msg={msg} "),
+        (Some(code), None) => format!("code={code} "),
+        (None, _) => String::new(),
+    };
+    let mut chars = text.chars();
+    out.extend(chars.by_ref().take(200));
+    if chars.next().is_some() {
         out.push('…');
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod snippet_tests {
+    use serde_json::json;
+
+    use super::*;
+
+    /// 信封里的业务码与内部原因排在截断之前;没有业务码的信封保持原样。
+    #[test]
+    fn snippet_puts_envelope_code_and_internal_msg_first() {
+        let body = json!({
+            "actions": ["EDIT_INPUT"],
+            "code": 11128,
+            "msg": "first message is not system prompt",
+            "displayMsg": {"zh": "请求被拦截，请重新发送"},
+            "displayTips": {"zh": "这次调用没通过渠道校验，可能不是官方客户端发出的。请用官方版本重新发送。"},
+            "trace": "x".repeat(300)
+        });
+        let e = GatewayError::upstream(body, 400, Protocol::OpenAi, false, &[]);
+        let s = upstream_snippet(&e, 400).unwrap();
+        assert!(
+            s.starts_with("code=11128 msg=first message is not system prompt {\"actions\":[\"EDIT_INPUT\"],\"code\":11128,"),
+            "{s}"
+        );
+        assert!(s.ends_with('…'), "正文仍按 200 字截断: {s}");
+
+        let plain = json!({"error": {"message": "input too long"}});
+        let e = GatewayError::upstream(plain, 400, Protocol::OpenAi, false, &[]);
+        assert_eq!(
+            upstream_snippet(&e, 400).as_deref(),
+            Some(r#"{"error":{"message":"input too long"}}"#)
+        );
+        assert_eq!(upstream_snippet(&e, 500), None);
+    }
 }
 
 /// 渠道的 BigModel 业务 token(zcode_oauth 解密;无/失败 None——

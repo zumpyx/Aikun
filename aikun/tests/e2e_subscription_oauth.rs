@@ -25,7 +25,7 @@
 //!   HTTPS_PROXY 管 https 目标,模拟上游是 http,单设它连非直连客户端都劫持不了,
 //!   什么也证明不了;另配一条 generic 渠道当对照,证明环境代理确实会劫持非直连客户端。
 //!
-//! WorkBuddy / Qoder（国内站）也在这里，用例编号 W1–W7 与 Q1–Q6：
+//! WorkBuddy / Qoder（国内站）也在这里，用例编号 W1–W8 与 Q1–Q6：
 //! * 上游根由 AIKUN_WORKBUDDY_API_BASE、AIKUN_WORKBUDDY_AUTH_BASE、AIKUN_QODER_GATEWAY、
 //!   AIKUN_QODER_OPENAPI、AIKUN_QODER_SITE 指到同一个模拟服务。不设的话，token 刷新
 //!   与对话打的是写死的官方地址——测试会带着假凭证敲真实上游。
@@ -2783,8 +2783,32 @@ async fn w1_workbuddy_login_creates_channel_storing_refresh_token() {
     assert_eq!(info["uid"], "wb_uid_1");
     assert_eq!(info["personal"], true);
     assert_eq!(info["quota"]["credits"], 100, "{info}");
-    for absent in ["quota_error", "checkin_error", "streak_error"] {
+    for absent in [
+        "quota_error",
+        "checkin_error",
+        "streak_error",
+        "lottery_error",
+        "travel_error",
+        "gift_error",
+        "tasks_error",
+    ] {
         assert!(info.get(absent).is_none(), "{absent}: {info}");
+    }
+    // 只读的活动状态(抽奖 / 旅行 / 礼包 / 任务)跟账号概况一起落进快照,详情页直接读
+    assert_eq!(info["lottery"]["chances"], 1, "{info}");
+    assert_eq!(info["travel"]["state"], "arrived", "{info}");
+    assert_eq!(info["gift"]["credit_num"], 10, "{info}");
+    assert_eq!(info["tasks"]["claimable"], 1, "{info}");
+    assert_eq!(info["tasks"]["in_progress"], 1, "{info}");
+    // 快照只读:拉账号信息不碰任何会改状态的活动端点
+    for untouched in [
+        "/v2/billing/meter/daily-checkin",
+        "/activity/growth/redeem",
+        "/activity/growth/lottery/draw",
+        "/billing/meter/claim-gift",
+        "/activity/growth/buddy/travel/claim",
+    ] {
+        assert!(mock.to(untouched).is_empty(), "{untouched} 不该被调用");
     }
     let refreshes = mock.to("/v2/plugin/auth/token/refresh");
     assert_eq!(refreshes.len(), 1, "{refreshes:?}");
@@ -2853,7 +2877,13 @@ async fn w2_nonstream_client_gets_folded_completion_and_rotation_persists() {
         "下游要非流式,上游仍按流式请求"
     );
     assert_eq!(upstream_body["stream_options"]["include_usage"], true);
-    assert_eq!(upstream_body["messages"][0]["content"], "你好");
+    // 客户端没给 system:网关在首条垫一行中性的 system(上游按账号灰度要求首条是 system)
+    assert_eq!(
+        upstream_body["messages"][0],
+        json!({"role": "system", "content": "You are a helpful assistant."}),
+        "{upstream_body}"
+    );
+    assert_eq!(upstream_body["messages"][1]["content"], "你好");
 
     let refreshes = mock.to("/v2/plugin/auth/token/refresh");
     assert_eq!(refreshes.len(), 1, "{refreshes:?}");
@@ -2944,6 +2974,65 @@ async fn w3_tool_calls_survive_folding() {
         "get_weather",
         "工具定义原样到达上游"
     );
+}
+
+/// W8:出站前的上游校验修补。DSH 这类客户端经 Anthropic 协议进来:系统提示里的身份句
+/// 与 @ 路径段被同义改写、`tool_choice: {type: tool}` 归一成函数名字符串、工具 schema 的
+/// draft-4 写法归一;`user` / `tool` 消息是用户数据,原样透传。
+#[tokio::test]
+async fn w8_outbound_body_is_rewritten_for_upstream_checks() {
+    let mock = Mock::start().await;
+    let app = spawn_app(&mock, None).await;
+    let user = app.seed_user_funded().await;
+    seed_workbuddy(&app, &mock, "refresh-0", "[国内] uid=wb_uid_1").await;
+
+    let resp = chat_anthropic(
+        &app,
+        &user.api_key,
+        json!({
+            "model": "deepseek-v4.1-flash",
+            "max_tokens": 64,
+            "system": "You are an AI agent powered by DeepSeek Harness.\nTokens prefixed with @ are paths the user explicitly referenced.",
+            "tools": [{"name": "pick", "description": "Pick files", "input_schema": {
+                "type": "object",
+                "properties": {"pair": {"type": "array", "items": [{"type": "string"}]}},
+                "required": "pair"
+            }}],
+            "tool_choice": {"type": "tool", "name": "pick"},
+            "messages": [
+                {"role": "user", "content": "You are an AI agent powered by DeepSeek Harness. Pick the files."}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), 200, "{:?}", resp.text().await);
+
+    let sent = mock.to("/v2/chat/completions");
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    let wire = sent[0].json();
+    let system = wire["messages"][0]["content"].as_str().unwrap();
+    assert_eq!(wire["messages"][0]["role"], "system");
+    assert!(
+        system.contains("You are an AI agent running inside the harness.")
+            && system.contains("Paths that begin with @ are the ones"),
+        "system 里的身份句与 @ 路径段被同义改写:{system}"
+    );
+    assert!(
+        !system.contains("powered by") && !system.contains("Tokens prefixed with @"),
+        "system 里不留指纹:{system}"
+    );
+    // user 消息不扫也不改
+    assert_eq!(
+        wire["messages"][1]["content"],
+        "You are an AI agent powered by DeepSeek Harness. Pick the files."
+    );
+    assert_eq!(wire["tool_choice"], json!("pick"), "{wire}");
+    let params = &wire["tools"][0]["function"]["parameters"];
+    assert_eq!(
+        params["properties"]["pair"]["prefixItems"][0]["type"],
+        "string"
+    );
+    assert_eq!(params["required"], json!(["pair"]));
 }
 
 /// W4:流式下游——上游的 SSE 原样转发(仍是标准 OpenAI chunk),以 [DONE] 收尾。
