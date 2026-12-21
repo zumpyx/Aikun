@@ -343,11 +343,22 @@ function Credits({ info }: { info: Info }) {
 }
 
 const WEEKDAYS = ['一', '二', '三', '四', '五', '六', '日']
+const WEEKDAY_KEYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']
+
+/** 北京时间的今天是周几(周一 = 0);算不出来返回 -1。 */
+function beijingWeekday(): number {
+  const name = new Intl.DateTimeFormat('en-US', { timeZone: 'Asia/Shanghai', weekday: 'short' }).format(new Date())
+  return WEEKDAY_KEYS.indexOf(name)
+}
 
 function Checkin({ checkin }: { checkin: Info }) {
   const active = checkin.active !== false
   const today = checkin.today_checked_in === true
   const week = Array.isArray(checkin.week_progress) ? checkin.week_progress.map((v) => v === true) : []
+  // 上游的周进度数组偶尔不反映今天(实测「今日已签到」而数组全空):今天那一格以 today_checked_in
+  // 为准,免得同一张卡里这句话和圆点对不上。
+  const todayIndex = beijingWeekday()
+  if (today && week.length === WEEKDAYS.length && todayIndex >= 0) week[todayIndex] = true
   return (
     <Card title="每日签到" extra={fmtDay(checkin.end_time) ? <span className="text-[11px] text-muted-foreground">本期至 {fmtDay(checkin.end_time)}</span> : undefined}>
       <div className="mt-1.5 flex items-baseline justify-between gap-2">
