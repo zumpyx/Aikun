@@ -33,6 +33,13 @@
 - **模型页**:别名行能对上渠道(此前显示「无渠道」),健康方块取映射目标的实测。
 - 口径不变,写明:别名参与选路并出现在 `/v1/models`;响应回显请求名;**计价与密钥白名单都按别名算**——价格表里要有别名的条目,否则走通配 / 兜底价(未定价则为 0)。
 
+### 构建与 CI
+
+- **Release 的 macOS / Windows 二进制恢复构建**(自 v0.8.0 起这四个目标一直失败,Release 里只剩 Linux 两个包和镜像):
+  - macOS:`.cargo/config.toml` 给 apple 目标加的 `-Wl,-no_compact_unwind`(当初为消 SurrealDB 时代 `__eh_frame` 过大的链接警告)zig 的链接器不支持,`cargo zigbuild` 报 `unsupported linker arg`。SurrealDB 早已移除,现在 `__eh_frame` 只有约 1MB,原生构建零警告——直接去掉。顺带修好一个副作用:该参数会让 macOS 构建里没有 `__unwind_info`,`catch_unwind` 接不住 panic,任何 panic 都变成整进程中止。
+  - Windows(`*-pc-windows-gnullvm`):Rust 把栈展开交给系统 libunwind,靠 `--unwindlib=libunwind` 让链接器驱动带上,而 zig cc 不认这个参数,`_Unwind_*` 全部未定义。给这两个目标显式链上 `-lunwind`(zig 自带 libunwind 源码,按需编出)。
+- **dev 的 CI 不再概率性失败**:`cooled_channel_is_skipped_in_favour_of_healthy_one` 假定高优先级渠道一定先被打到,但选路是「优先级 × 权重」的加权随机——首个请求有约 8% 直接落到备用渠道并钉住,限流渠道一次都不会被打到,末尾断言「已进入冷却」失败(2026-12-17 `dev` 上这样红过,同一提交在 `main` 上是绿的)。改成确定性铺排:先只建会被限流的渠道、成功一次把它钉住,再建备用渠道;冷却落库改为轮询等待。
+
 ## [0.9.0] - 2026-12-17
 
 ### 渠道冷却退避

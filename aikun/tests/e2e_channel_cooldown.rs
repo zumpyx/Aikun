@@ -357,6 +357,12 @@ async fn quota_style_403_cools_down_instead_of_disabling() {
 }
 
 /// 多渠道:一个渠道限流进入冷却后,请求落到另一个渠道,客户端无感。
+///
+/// 铺排必须确定(同 e2e.rs 的 channel_affinity_sticks_then_repins_after_failure):
+/// 先只建会被限流的渠道并成功一次,这把 key 的请求就钉在它上面;再建备用渠道。
+/// 两个渠道一开始就都在的话,选路是按「优先级 × 权重」加权的随机:首个请求有
+/// 小概率直接落到备用渠道并钉住,限流渠道一次都不会被打到,冷却也就不会发生
+/// (2026-12-17 CI 上这样失败过)。
 #[tokio::test]
 async fn cooled_channel_is_skipped_in_favour_of_healthy_one() {
     let limited = MockUpstream::start().await;
@@ -372,6 +378,16 @@ async fn cooled_channel_is_skipped_in_favour_of_healthy_one() {
             ..ProviderSeed::default()
         })
         .await;
+
+    // 唯一渠道成功一次 → (api_key, gpt-4) 钉到 p-limited;钉住写库是
+    // fire-and-forget,留 500ms 收敛。
+    let resp = chat(&app, &user.api_key).await;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(chat_hits(&limited), 1, "只有 p-limited 时这次请求必然经它");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    // 备用渠道加入。之后 p-limited 限流一次 → 冷却;这次请求由 p-healthy 接手
+    // (客户端无感),之后的请求不再选它。
     app.seed_provider(&ProviderSeed {
         name: "p-healthy",
         base_url: &healthy.base,
@@ -380,26 +396,39 @@ async fn cooled_channel_is_skipped_in_favour_of_healthy_one() {
         ..ProviderSeed::default()
     })
     .await;
-
-    // 高优先级渠道限流一次 → 冷却;之后的请求不再选它。
     limited.push_json(
         429,
         json!({"error": {"message": "rate limit exceeded", "type": "rate_limit_error"}}),
     );
+    let before = chat_hits(&limited);
     for _ in 0..6 {
         let resp = chat(&app, &user.api_key).await;
         assert_eq!(resp.status(), 200);
     }
-    let limited_hits = limited
-        .requests()
-        .iter()
-        .filter(|r| r.path.ends_with("/chat/completions"))
-        .count();
+    let limited_after = chat_hits(&limited) - before;
+    let healthy_hits = chat_hits(&healthy);
     assert!(
-        limited_hits <= 2,
-        "冷却中的渠道至多再被打一次(冷却落库前的在途请求),实际 {limited_hits}"
+        limited_after >= 1,
+        "钉住的 p-limited 应先吃到这次限流,实际额外命中 {limited_after}"
     );
-    let p = app.provider(&limited_id).await;
+    assert!(
+        limited_after <= 2,
+        "冷却中的渠道至多再被打一次(冷却落库前的在途请求),实际 {limited_after}"
+    );
+    assert!(
+        healthy_hits >= 6 - limited_after,
+        "没落到 p-limited 的请求都应由 p-healthy 承接:healthy {healthy_hits} / limited {limited_after}"
+    );
+
+    // 失败记录(冷却)是 fire-and-forget 写库:轮询到为止。
+    let mut p = app.provider(&limited_id).await;
+    for _ in 0..50 {
+        if p["cooldown_kind"] == "rate_limit" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        p = app.provider(&limited_id).await;
+    }
     assert_eq!(p["cooldown_kind"], "rate_limit", "{p}");
 }
 

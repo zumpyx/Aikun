@@ -1,8 +1,8 @@
-# macOS ld: 大型二进制（surrealdb 等）的 __eh_frame 超过 16MB 时，
-# 无法编码 compact unwind，只影响异常展开性能，不影响正确性。
-# 跳过 compact unwind 表以消除该链接器警告。
-[target.aarch64-apple-darwin]
-rustflags = ["-C", "link-arg=-Wl,-no_compact_unwind"]
+# Windows GNU LLVM 目标(发布用的交叉编译):Rust 的 gnullvm 目标把栈展开交给
+# 系统 libunwind,靠 --unwindlib=libunwind 让链接器驱动自己带上;zig cc 不认这个
+# 参数,_Unwind_* 会全部未定义。显式链上 libunwind(zig 自带源码,按需编出)。
+[target.x86_64-pc-windows-gnullvm]
+rustflags = ["-C", "link-arg=-lunwind"]
 
-[target.x86_64-apple-darwin]
-rustflags = ["-C", "link-arg=-Wl,-no_compact_unwind"]
+[target.aarch64-pc-windows-gnullvm]
+rustflags = ["-C", "link-arg=-lunwind"]
