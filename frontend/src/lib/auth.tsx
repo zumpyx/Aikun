@@ -26,33 +26,46 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [version, setVersion] = useState<string | null>(null)
   const [ready, setReady] = useState(false)
 
+  /** 拉当前用户与版本号;返回登录态是否有效(401 时 api() 直接抛 UnauthorizedError)。 */
+  const load = useCallback(async () => {
+    const r = await api('GET', '/api/users/me')
+    if (!r.ok) return false
+    setUser(r.data as unknown as CurrentUser)
+    const v = await api<{ version?: string }>('GET', '/api/system/version')
+    if (v.ok && v.data.version) setVersion(v.data.version)
+    return true
+  }, [])
+
   useEffect(() => {
     if (!getToken()) {
       setReady(true)
       return
     }
+    // 存着的 token 已失效时 api() 抛 UnauthorizedError(它会顺手清掉 token):这里同样要走到
+    // 就绪、落回登录表单——此前异常把 setReady(true) 跳过了,页面停在加载动画,刷新一次才好。
     ;(async () => {
-      const r = await api('GET', '/api/users/me')
-      if (r.ok) {
-        setUser(r.data as unknown as CurrentUser)
-        const v = await api<{ version?: string }>('GET', '/api/system/version')
-        if (v.ok && v.data.version) setVersion(v.data.version)
-      } else {
+      try {
+        if (!(await load())) clearToken()
+      } catch {
         clearToken()
       }
       setReady(true)
     })()
-  }, [])
+  }, [load])
 
-  const login = useCallback(async (token: string) => {
-    localStorage.setItem('token', token)
-    const r = await api('GET', '/api/users/me')
-    if (r.ok) {
-      setUser(r.data as unknown as CurrentUser)
-      const v = await api<{ version?: string }>('GET', '/api/system/version')
-      if (v.ok && v.data.version) setVersion(v.data.version)
-    }
-  }, [])
+  const login = useCallback(
+    async (token: string) => {
+      localStorage.setItem('token', token)
+      try {
+        await load()
+      } catch (e) {
+        // 刚登录就被拒:别把用不了的 token 留在浏览器里
+        clearToken()
+        throw e
+      }
+    },
+    [load],
+  )
 
   const logout = useCallback(() => {
     clearToken()

@@ -25,6 +25,9 @@ export function LoginForm() {
       } else {
         sonnerToast.error(errMsg(r) || '登录失败')
       }
+    } catch {
+      // login() 只在读账号信息被拒(401)时抛:token 已清掉,留在登录表单
+      sonnerToast.error('登录态没能建立,请重试')
     } finally {
       setBusy(false)
     }
