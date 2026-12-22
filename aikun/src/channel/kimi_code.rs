@@ -737,6 +737,11 @@ async fn get_json(
         .send()
         .await
         .map_err(|e| UpstreamError::Transport(describe(e)))?;
+    if resp.status().as_u16() == 401 {
+        // access token 被上游提前吊销(本地缓存还没到期):标成已失效,下次取
+        // token 先换发。
+        TokenManager::shared().note_rejected(token);
+    }
     json_or_upstream_error(resp).await
 }
 
@@ -1129,7 +1134,25 @@ async fn fetch_and_save_account_info(
         state.config.connect_timeout_secs,
     );
     let region = Region::of(&p);
-    let info = account_info(&client, &token, &api_root_of(&p), region).await;
+    let root = api_root_of(&p);
+    let mut info = account_info(&client, &token, &root, region).await;
+    // 账号接口回 401(access token 被上游提前吊销,见 `TokenManager::note_rejected`):
+    // 当场换发一次重拉。换发不回来按凭证作废处理(同上);暂时失败保留首次结果。
+    if TokenManager::shared().is_rejected(&token) {
+        match TokenManager::shared()
+            .force_refresh(&state.store, &p, &state.clients, &token)
+            .await
+        {
+            Ok(token) => info = account_info(&client, &token, &root, region).await,
+            Err(CredentialError::Permanent(_)) => {
+                return Ok(Json(revoked_account_info()));
+            }
+            Err(e) => tracing::warn!(
+                "kimi 账号信息:access token 被上游拒绝,换发暂时失败:{}",
+                e.message()
+            ),
+        }
+    }
     if sync_models
         && let Some(models) = info["models"].as_array()
         && !models.is_empty()

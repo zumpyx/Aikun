@@ -566,6 +566,14 @@ impl TestApp {
         self.client.clone()
     }
 
+    /// 直连这个用例独占的临时 schema——侧表没有管理面入口时往里写夹具
+    /// (如 `zcode_oauth` 的业务 token)。用完 `close()`。
+    pub async fn db_pool(&self) -> aikun_store::postgres::PgPool {
+        aikun_store::postgres::PgPool::connect(self.db.url(), self.db.name(), 1)
+            .await
+            .expect("connect to the test schema")
+    }
+
     // ---------- 检查通道:管理面 API ----------
 
     /// 登录任意用户拿 JWT(断言 200)。

@@ -106,6 +106,8 @@ async fn async_main() {
     // MiniMax Code 同款:渠道行存 refresh token,access token 发送前换(官方客户端
     // 也是靠 refresh token 续期;只存 access token 的渠道过一阵就失效)。
     channel::minimax_code::init(config.minimax_oauth_origin.clone());
+    // ZCode 的 PAT 签发链(国内账号的订阅鉴权):源站覆盖值,空 = 官方。
+    zcode::pat::init(config.zcode_bm_origin.clone());
     // WorkBuddy / Qoder 国内版同款：注入上游根的覆盖值（空 = 官方），登记应用。
     channel::workbuddy::init(
         config.workbuddy_api_base.clone(),
@@ -1413,6 +1415,33 @@ impl GatewayProbes {
         }
     }
 
+    /// 手动实测的一发探针(非流式;首测与 401 后的重测共用)。
+    #[allow(clippy::too_many_arguments)]
+    async fn probe_once(
+        &self,
+        provider: &aikun_channels::Provider,
+        protocol: aikun_protocol::Protocol,
+        model: &str,
+        messages: Vec<Value>,
+        max_tokens: u32,
+        bm_token: Option<&str>,
+    ) -> crate::channel::model_test::ModelProbe {
+        crate::channel::model_test::probe_model(
+            &self.clients,
+            provider,
+            protocol,
+            model,
+            messages,
+            max_tokens,
+            false,
+            self.config.connect_timeout_secs,
+            self.config.ttfb_timeout_secs,
+            true, // 手动测试允许 off-peak 取号(用户主动验证,值得花限额)
+            bm_token,
+        )
+        .await
+    }
+
     /// 管理面拉模型:OAuth 凭证托管类型的分流。
     /// * key 就是库里的当前值且带 provider_id(编辑态没改 key / 详情窗):按渠道
     ///   换 access token(轮换落库),真打上游目录;
@@ -2164,7 +2193,8 @@ impl providers_port::ProviderProbes for GatewayProbes {
         // OAuth 凭证托管渠道(Grok Build / Kimi Code):行内 api_key 是 refresh
         // token,先换 access token;换发失败按探针失败回报(凭证作废 → 401,
         // 文案含重新登录),由管理面照常落 model_health。
-        let provider = match self.with_access_token(&provider).await {
+        let row = provider;
+        let provider = match self.with_access_token(&row).await {
             Ok(p) => p,
             Err(e) => {
                 return providers_port::ModelProbeOutcome {
@@ -2177,20 +2207,49 @@ impl providers_port::ProviderProbes for GatewayProbes {
                 };
             }
         };
-        let probe = crate::channel::model_test::probe_model(
-            &self.clients,
-            &provider,
-            protocol,
-            &model,
-            messages,
-            max_tokens,
-            false,
-            self.config.connect_timeout_secs,
-            self.config.ttfb_timeout_secs,
-            true, // 手动测试允许 off-peak 取号(用户主动验证,值得花限额)
-            self.bm_token_for_test(&provider).await.as_deref(),
-        )
-        .await;
+        let bm_token = self.bm_token_for_test(&provider).await;
+        let mut probe = self
+            .probe_once(
+                &provider,
+                protocol,
+                &model,
+                messages.clone(),
+                max_tokens,
+                bm_token.as_deref(),
+            )
+            .await;
+        // 托管渠道的 access token 被上游 401 拒绝(提前吊销,本地缓存还没到期):
+        // 当场换发一次重测,别让用户对着「401」再点一次。
+        let tm = crate::channel::oauth::TokenManager::shared();
+        if !probe.ok && probe.status == 401 && tm.is_managed(&row) {
+            let mut plain = row.clone();
+            plain.api_key = crate::crypto::decrypt_or_plain(&self.store.cipher, &plain.api_key);
+            match tm
+                .force_refresh(&self.store, &plain, &self.clients, &provider.api_key)
+                .await
+            {
+                Ok(token) => {
+                    let mut again = provider.clone();
+                    again.api_key = token;
+                    probe = self
+                        .probe_once(
+                            &again,
+                            protocol,
+                            &model,
+                            messages,
+                            max_tokens,
+                            bm_token.as_deref(),
+                        )
+                        .await;
+                }
+                Err(e) => tracing::warn!(
+                    "Model test [{}/{}]: 上游 401 后换发 access token 失败:{}",
+                    row.name,
+                    model,
+                    e.message()
+                ),
+            }
+        }
         providers_port::ModelProbeOutcome {
             ok: probe.ok,
             latency_ms: probe.latency_ms,
@@ -2252,9 +2311,13 @@ impl providers_port::ProviderProbes for GatewayProbes {
             // OAuth 凭证托管渠道(Grok Build / Kimi Code):行内 api_key 是 refresh
             // token,先换 access token。本函数同步返回 Sse,换发只能写在 stream!
             // 块内;失败直接以 fatal 收尾(凭证作废 → 401,文案含重新登录)。
+            let managed = {
+                let tm = crate::channel::oauth::TokenManager::shared();
+                tm.is_managed(&provider)
+            };
             let credential = {
                 let tm = crate::channel::oauth::TokenManager::shared();
-                if tm.is_managed(&provider) {
+                if managed {
                     tm.provider_with_token(&store, &provider, &clients)
                         .await
                         .map(Some)
@@ -2301,6 +2364,13 @@ impl providers_port::ProviderProbes for GatewayProbes {
                     Ok((resp, lat)) => {
                         latency = lat;
                         let status = resp.status().as_u16();
+                        if status == 401 && managed {
+                            // 流式探针不重放:access token 被上游拒绝就标成已失效
+                            // (见 `TokenManager::note_rejected`),下一次实测 / 面板
+                            // 刷新取 token 时自动换发。
+                            crate::channel::oauth::TokenManager::shared()
+                                .note_rejected(&provider.api_key);
+                        }
                         if status != 200 {
                             let v = crate::channel::transport::read_json_limited(
                                 resp,
@@ -2519,6 +2589,7 @@ async fn minimax_provider_token(
     id: &str,
 ) -> Result<
     (
+        aikun_channels::Provider,
         String,
         reqwest::Client,
         crate::channel::minimax_code::Region,
@@ -2575,7 +2646,7 @@ async fn minimax_provider_token(
         30,
         state.config.connect_timeout_secs,
     );
-    Ok((token, client, region))
+    Ok((row, token, client, region))
 }
 
 async fn minimax_account_info(
@@ -2603,8 +2674,33 @@ async fn refresh_minimax_account_info(
     id: &str,
     sync_models: bool,
 ) -> Result<serde_json::Value, MinimaxError> {
-    let (token, client, region) = minimax_provider_token(state, id).await?;
-    let info = crate::channel::minimax_code::account_info(&client, &token, region).await;
+    let (row, token, client, region) = minimax_provider_token(state, id).await?;
+    let mut info = crate::channel::minimax_code::account_info(&client, &token, region).await;
+    // 账号接口回 401(access token 被上游提前吊销,见 `TokenManager::note_rejected`):
+    // 当场换发一次重拉。换发不回来按凭证作废 / 暂时失败处理(同取 token 时);
+    // 签到等写操作不重放,只靠上面的标记在下次取 token 时自愈。
+    if crate::channel::oauth::TokenManager::shared().is_rejected(&token) {
+        match crate::channel::oauth::TokenManager::shared()
+            .force_refresh(&state.store, &row, &state.clients, &token)
+            .await
+        {
+            Ok(token) => {
+                info = crate::channel::minimax_code::account_info(&client, &token, region).await
+            }
+            Err(e) => match e {
+                crate::channel::oauth::CredentialError::Permanent(_) => {
+                    return Err(minimax_error(
+                        axum::http::StatusCode::BAD_GATEWAY,
+                        "credentials_revoked",
+                        crate::channel::oauth::RELOGIN_HINT,
+                    ));
+                }
+                crate::channel::oauth::CredentialError::Transient(m) => {
+                    tracing::warn!("minimax 账号信息:access token 被上游拒绝,换发暂时失败:{m}")
+                }
+            },
+        }
+    }
     if sync_models && let Some(models) = info.get("models").and_then(|m| m.as_array()) {
         let names: Vec<String> = models
             .iter()
@@ -2648,7 +2744,7 @@ async fn minimax_checkin(
     axum::extract::State(state): axum::extract::State<AppState>,
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> Result<axum::Json<serde_json::Value>, MinimaxError> {
-    let (token, client, region) = minimax_provider_token(&state, &id).await?;
+    let (_row, token, client, region) = minimax_provider_token(&state, &id).await?;
     match crate::channel::minimax_code::claim_signin(&client, &token, region).await {
         Ok(v) => Ok(axum::Json(v)),
         Err(e) => Err(minimax_error(

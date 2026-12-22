@@ -172,6 +172,11 @@ async fn send(
     let status = resp.status().as_u16();
     let text = resp.text().await.unwrap_or_default();
     let value = serde_json::from_str(&text).unwrap_or(Value::Null);
+    if status == 401 || crate::channel::oauth::session_dead(&value) {
+        // access token 被上游提前吊销(本地缓存还没到期):标成已失效,下次取
+        // token 先换发。
+        TokenManager::shared().note_rejected(token);
+    }
     Ok((status, value, text))
 }
 
@@ -1167,9 +1172,10 @@ async fn login_poll(
     })))
 }
 
-/// 一条 WorkBuddy 渠道换好 access token 之后的东西:客户端、token、备注里的 uid 与
-/// 企业标记。
+/// 一条 WorkBuddy 渠道换好 access token 之后的东西:渠道行(api_key 已解密成
+/// refresh token,换发用)、客户端、token、备注里的 uid 与企业标记。
 struct Loaded {
+    row: aikun_channels::Provider,
     client: reqwest::Client,
     token: String,
     uid: String,
@@ -1205,6 +1211,8 @@ async fn load_provider(
                 e.message().to_string(),
             )
         })?;
+    let enterprise = is_enterprise(&p.note);
+    let uid = note_uid(&p.note);
     let client = crate::channel::transport::cached_client(
         &state.clients,
         &p.proxy_url,
@@ -1213,10 +1221,11 @@ async fn load_provider(
         state.config.connect_timeout_secs,
     );
     Ok(Loaded {
+        row: p,
         client,
         token,
-        uid: note_uid(&p.note),
-        enterprise: is_enterprise(&p.note),
+        uid,
+        enterprise,
     })
 }
 
@@ -1250,7 +1259,21 @@ async fn account_info(
     if !is_personal(l.enterprise, &l.token) && l.uid.is_empty() {
         return Ok(Json(json!({ "personal": false })));
     }
-    let info = account_snapshot(&l.client, &l.token, &l.uid, l.enterprise).await;
+    let mut info = account_snapshot(&l.client, &l.token, &l.uid, l.enterprise).await;
+    // 账号接口回 401(access token 被上游提前吊销,见 `TokenManager::note_rejected`):
+    // 当场换发一次重拉;换发不回来就按首次结果展示(各节带 *_error)。
+    if TokenManager::shared().is_rejected(&l.token) {
+        match TokenManager::shared()
+            .force_refresh(&state.store, &l.row, &state.clients, &l.token)
+            .await
+        {
+            Ok(token) => info = account_snapshot(&l.client, &token, &l.uid, l.enterprise).await,
+            Err(e) => tracing::warn!(
+                "workbuddy 账号信息:access token 被上游拒绝,换发失败:{}",
+                e.message()
+            ),
+        }
+    }
     crate::channel::account_info::save(&state, &id, "workbuddy", &info).await;
     Ok(Json(info))
 }

@@ -1975,6 +1975,135 @@ async fn oauth_health_probe_exchanges_token_and_judges_revoked() {
     assert_eq!(p["is_active"], json!(true), "探测不禁用渠道:{p}");
 }
 
+/// G8:账号接口(非对话路径)拿到 401——access token 被上游提前吊销、本地缓存还没到期。
+/// 此前面板要把「上游返回 HTTP 401」挂到下一次定时刷新才换发(2026-12-22 修复):
+/// 现在当场换发一次重拉,结果不带 `*_error`;之后别的路径(对话)拿到的也是新 token。
+#[tokio::test]
+async fn g8_account_info_401_refreshes_token_and_refetches() {
+    let mock = Mock::start().await;
+    let app = spawn_app(&mock, None).await;
+    let base = format!("{}/v1", mock.base);
+    let pid = seed_grok(&app, &base, "refresh-0", "openai", &["grok-4.6"]).await;
+
+    // 先拉一次:缓存里有了一枚「本地还有效」的 access token
+    let warm = account_info(&app, &pid, "grok").await;
+    assert!(warm["identity_error"].is_null(), "{warm}");
+    let mark = mock.request_count();
+    mock.on(
+        "/v1/user",
+        vec![Step::once(
+            401,
+            json!({"error": {"message": "access token revoked early"}}),
+        )],
+    );
+
+    let info = account_info(&app, &pid, "grok").await;
+    assert_eq!(info["revoked"], json!(false), "{info}");
+    for key in [
+        "identity_error",
+        "subscription_error",
+        "billing_error",
+        "models_error",
+    ] {
+        assert!(info[key].is_null(), "{key}: {info}");
+    }
+
+    // /user 被拉两次:第一发带着被拒的 access-N,换发后的 access-(N+1) 成功
+    let users = to_in(&mock.since(mark), "/v1/user");
+    assert_eq!(users.len(), 2, "{users:?}");
+    let used: Vec<u32> = users
+        .iter()
+        .map(|r| {
+            token_number(
+                r.header("authorization")
+                    .as_deref()
+                    .unwrap_or_default()
+                    .trim_start_matches("Bearer "),
+            )
+            .expect("Bearer access-N")
+        })
+        .collect();
+    assert_eq!(used[1], used[0] + 1, "第二发用换发后的 token:{users:?}");
+    // token 端点只多换发这一次
+    assert_eq!(refresh_exchanges_in(&mock.since(mark)).len(), 1);
+
+    // 换发后的 token 也给别的路径用:下一个对话请求直接带新 token
+    let user = app.seed_user_funded().await;
+    let resp = chat_openai(&app, &user.api_key, "grok-4.6").await;
+    assert_eq!(resp.status(), 200, "{:?}", resp.text().await);
+    let sent = mock.to("/v1/chat/completions");
+    let expected = format!("Bearer access-{}", used[0] + 1);
+    assert_eq!(
+        sent.last().unwrap().header("authorization").as_deref(),
+        Some(expected.as_str()),
+        "{sent:?}"
+    );
+}
+
+/// G9:手动实测拿到 401(同 G8 的成因)→ 当场换发一次重测,结果按重测那一发算。
+/// 此前直接把 401 记成「模型不可用」,要等用户再点一次才好。
+#[tokio::test]
+async fn g9_model_test_401_refreshes_token_and_reprobes() {
+    let mock = Mock::start().await;
+    let app = spawn_app(&mock, None).await;
+    let base = format!("{}/v1", mock.base);
+    let pid = seed_grok(&app, &base, "refresh-0", "openai", &["grok-4.6"]).await;
+    mock.on(
+        "/v1/chat/completions",
+        vec![
+            Step::once(
+                401,
+                json!({"error": {"message": "access token revoked early"}}),
+            ),
+            Step::once(200, openai_completion("OK-after-refresh")),
+        ],
+    );
+
+    let jwt = app.admin_token().await;
+    let r = app
+        .client()
+        .post(format!("{}/api/providers/{pid}/model-tests", app.base))
+        .bearer_auth(&jwt)
+        .json(&json!({"model": "grok-4.6", "message": "hi"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201, "{:?}", r.text().await);
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(body["ok"], true, "{body}");
+    assert!(
+        body.to_string().contains("OK-after-refresh"),
+        "结果取自重测那一发:{body}"
+    );
+
+    // 上游收到两发:被拒的 access-1,换发后的 access-2;token 端点恰好两次
+    let sent = mock.to("/v1/chat/completions");
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert_eq!(
+        sent[0].header("authorization").as_deref(),
+        Some("Bearer access-1")
+    );
+    assert_eq!(
+        sent[1].header("authorization").as_deref(),
+        Some("Bearer access-2")
+    );
+    assert_eq!(mock.refresh_exchanges().len(), 2);
+
+    // 结果记成健康(按重测那一发)
+    app.wait_admin(
+        &format!("/api/model-health?provider_id={pid}"),
+        WAIT,
+        |mh| {
+            mh["items"].as_array().is_some_and(|items| {
+                items
+                    .iter()
+                    .any(|m| m["model"] == json!("grok-4.6") && m["status"] == json!("healthy"))
+            })
+        },
+    )
+    .await;
+}
+
 // ---------- Kimi Code ----------
 
 /// K1:同 G1,断言 Kimi 的头。OpenAI 协议客户端 → Kimi 默认协议 anthropic:上游

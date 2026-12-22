@@ -47,6 +47,9 @@ pub struct AppConfig {
     /// ZCode OAuth 在线登录端点(渠道拆分批次):默认官方
     /// https://zcode.z.ai/api/v1;e2e 用 mock 覆盖。
     pub zcode_oauth_base: String,
+    /// ZCode PAT 签发链所在的 BigModel 业务域源站(国内账号的订阅鉴权):默认
+    /// 官方 https://bigmodel.cn;端到端测试用它把签发链指到模拟服务。
+    pub zcode_bm_origin: String,
     /// Grok Build 的 OAuth issuer(设备码登录与 token 刷新都挂在它下面):
     /// 默认官方 https://auth.x.ai;端到端测试用它指向模拟服务。
     pub grok_oauth_issuer: String,
@@ -177,6 +180,7 @@ impl Default for AppConfig {
             minimax_checkin_minute: 0,
             minimax_checkin_jitter_secs: 300,
             zcode_oauth_base: "https://zcode.z.ai/api/v1".to_string(),
+            zcode_bm_origin: String::new(),
             grok_oauth_issuer: "https://auth.x.ai".to_string(),
             kimi_oauth_host: "https://auth.kimi.com".to_string(),
             minimax_oauth_origin: String::new(),
@@ -302,6 +306,11 @@ const SETTINGS: &[(&str, &str, &str)] = &[
         "zcode-oauth-base",
         "AIKUN_ZCODE_OAUTH_BASE",
         "ZCode OAuth 在线登录端点(默认 https://zcode.z.ai/api/v1;测试可指 mock)",
+    ),
+    (
+        "zcode-bm-origin",
+        "AIKUN_ZCODE_BM_ORIGIN",
+        "ZCode PAT 签发链的 BigModel 业务域源站(默认空 = 官方 https://bigmodel.cn;测试可指 mock)",
     ),
     (
         "grok-oauth-issuer",
@@ -566,6 +575,10 @@ impl AppConfig {
                 panic!("zcode-oauth-base 不能为空");
             }
             config.zcode_oauth_base = v.to_string();
+        }
+        // 空白 = 官方 BigModel 业务域。
+        if let Some(val) = get("zcode-bm-origin", "AIKUN_ZCODE_BM_ORIGIN") {
+            config.zcode_bm_origin = val.trim().trim_end_matches('/').to_string();
         }
         if let Some(val) = get("grok-oauth-issuer", "AIKUN_GROK_OAUTH_ISSUER") {
             let v = val.trim().trim_end_matches('/');

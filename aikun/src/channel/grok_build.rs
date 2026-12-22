@@ -755,6 +755,11 @@ async fn get_json(
     )
     .await
     .map_err(|e| UpstreamError::Read(format!("读取上游响应失败:{}", e.zh())))?;
+    if status == 401 {
+        // access token 被上游提前吊销(本地缓存还没到期):标成已失效,下次取
+        // token 先换发。
+        TokenManager::shared().note_rejected(token);
+    }
     if status != 200 {
         return Err(UpstreamError::Status(status, error_message(&body)));
     }
@@ -1087,7 +1092,24 @@ async fn fetch_and_save_account_info(
         state.config.connect_timeout_secs,
     );
     let base = base_url_for(&p, aikun_protocol::Protocol::OpenAi).to_string();
-    let info = account_info(&client, &token, &base).await;
+    let mut info = account_info(&client, &token, &base).await;
+    // 账号接口回 401(access token 被上游提前吊销,见 `TokenManager::note_rejected`):
+    // 当场换发一次重拉。换发不回来按凭证作废处理(同上);暂时失败保留首次结果。
+    if TokenManager::shared().is_rejected(&token) {
+        match TokenManager::shared()
+            .force_refresh(&state.store, &p, &state.clients, &token)
+            .await
+        {
+            Ok(token) => info = account_info(&client, &token, &base).await,
+            Err(CredentialError::Permanent(_)) => {
+                return Ok(Json(revoked_account_info()));
+            }
+            Err(e) => tracing::warn!(
+                "grok 账号信息:access token 被上游拒绝,换发暂时失败:{}",
+                e.message()
+            ),
+        }
+    }
     if sync_models
         && let Some(models) = info["models"].as_array()
         && !models.is_empty()

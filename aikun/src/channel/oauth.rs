@@ -227,8 +227,9 @@ fn text_of(body: &Value) -> String {
 
 /// 订阅渠道 token 端点「登录态已作废」的判定。业务码只认名为 `code` 的字段
 /// （不对整个响应体做数字子串匹配——token、时间戳里都可能撞上同样的数字）；
-/// 文案类标记在任意字符串字段里找。
-fn session_dead(body: &Value) -> bool {
+/// 文案类标记在任意字符串字段里找。账号接口(WorkBuddy 的 `send`)也拿它认
+/// 「HTTP 200 + 登录态作废业务码」形态的 401。
+pub(crate) fn session_dead(body: &Value) -> bool {
     fn walk(v: &Value, key: &str, dead: &mut bool) {
         match v {
             Value::Number(n) if key.eq_ignore_ascii_case("code") => {
@@ -459,6 +460,33 @@ impl TokenManager {
     ) -> Result<String, CredentialError> {
         self.token_for(store, provider, clients, Some(rejected))
             .await
+    }
+
+    /// 账号 / 活动类接口拿到上游 401 时用:`rejected` 是刚被拒绝的 access token
+    /// (缓存按本地 `expires_in` 还认为它有效——被上游提前吊销了)。把它在缓存里
+    /// 标成已失效:之后任何一次 [`Self::access_token`](账号面板、活动、模型目录、
+    /// 实测)都会先换发,不用每条调用路径各写一遍重试。缓存里已是别的 token
+    /// (并发请求先换新过)就不动。
+    pub fn note_rejected(&self, rejected: &str) {
+        if rejected.trim().is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let mut cache = lock(&self.cache);
+        for e in cache.values_mut().filter(|e| e.access_token == rejected) {
+            if e.expires_at > now {
+                e.expires_at = now;
+            }
+        }
+    }
+
+    /// 这枚 access token 是否已被上游拒绝、且还没换新([`Self::note_rejected`])。
+    /// 面板类调用方据此决定要不要当场换发再拉一次。
+    pub fn is_rejected(&self, token: &str) -> bool {
+        let now = Instant::now();
+        lock(&self.cache)
+            .values()
+            .any(|e| e.access_token == token && e.expires_at <= now)
     }
 
     /// 不落库、不写缓存的一次性换发。

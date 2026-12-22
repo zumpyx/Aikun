@@ -131,10 +131,20 @@ pub async fn account_info(client: &reqwest::Client, token: &str, region: Region)
         .send()
         .await
     {
-        Ok(r) => match r.json::<Value>().await {
-            Ok(v) => out["quota"] = v,
-            Err(e) => out["quota_error"] = Value::String(e.to_string()),
-        },
+        Ok(r) => {
+            let status = r.status().as_u16();
+            if status == 401 {
+                TokenManager::shared().note_rejected(token);
+            }
+            match r.json::<Value>().await {
+                // 401 的错误体不是额度数据:报错,别把 `{base_resp: …}` 当 quota 展示。
+                Ok(v) if status != 401 => out["quota"] = v,
+                Ok(v) => {
+                    out["quota_error"] = Value::String(format!("HTTP {status}{}", status_msg(&v)))
+                }
+                Err(e) => out["quota_error"] = Value::String(e.to_string()),
+            }
+        }
         Err(e) => out["quota_error"] = Value::String(format!("请求失败: {}", describe(e))),
     }
     match fetch_models(client, token, region).await {
@@ -406,6 +416,11 @@ async fn gateway_request(
         .map_err(|e| format!("请求失败: {}", describe(e)))?;
     let status = resp.status();
     let parsed: Value = resp.json().await.unwrap_or(Value::Null);
+    if status.as_u16() == 401 {
+        // access token 被上游提前吊销(本地缓存还没到期):标成已失效,下次取
+        // token 先换发。
+        TokenManager::shared().note_rejected(token);
+    }
     if !status.is_success() {
         return Err(format!("HTTP {status}{}", status_msg(&parsed)));
     }

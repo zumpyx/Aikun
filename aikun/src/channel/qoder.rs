@@ -943,7 +943,15 @@ pub async fn account_snapshot(client: &reqwest::Client, token: &str) -> Value {
         }
         match req.send().await {
             Ok(r) if r.status().is_success() => out[key] = r.json().await.unwrap_or(Value::Null),
-            Ok(r) => out[format!("{key}_error")] = json!(format!("HTTP {}", r.status().as_u16())),
+            Ok(r) => {
+                let status = r.status().as_u16();
+                if status == 401 {
+                    // access token 被上游提前吊销(本地缓存还没到期):标成已失效,
+                    // 下次取 token 先换发。
+                    TokenManager::shared().note_rejected(token);
+                }
+                out[format!("{key}_error")] = json!(format!("HTTP {status}"));
+            }
             Err(e) => out[format!("{key}_error")] = json!(e.to_string()),
         }
     }
@@ -1155,10 +1163,14 @@ async fn finish_login(
     ))
 }
 
+/// 渠道行(api_key 已解密成 refresh token,换发用)、access token、客户端。
 async fn with_token(
     state: &AppState,
     id: &str,
-) -> Result<(String, String, reqwest::Client), (axum::http::StatusCode, Json<Value>)> {
+) -> Result<
+    (aikun_channels::Provider, String, reqwest::Client),
+    (axum::http::StatusCode, Json<Value>),
+> {
     let Some(mut p) = state.store.channels.get_provider(id).await.ok().flatten() else {
         return Err(problem(
             axum::http::StatusCode::NOT_FOUND,
@@ -1191,7 +1203,7 @@ async fn with_token(
         30,
         state.config.connect_timeout_secs,
     );
-    Ok((p.id, token, client))
+    Ok((p, token, client))
 }
 
 /// 后台定时刷新账号信息/额度快照(容量估算与界面自动更新用);不含模型变更。
@@ -1220,8 +1232,22 @@ async fn account_info(
                 .unwrap_or(serde_json::Value::Null),
         ));
     }
-    let (_pid, token, client) = with_token(&state, &id).await?;
-    let info = account_snapshot(&client, &token).await;
+    let (p, token, client) = with_token(&state, &id).await?;
+    let mut info = account_snapshot(&client, &token).await;
+    // 账号接口回 401(access token 被上游提前吊销,见 `TokenManager::note_rejected`):
+    // 当场换发一次重拉;换发不回来就按首次结果展示(各节带 *_error)。
+    if TokenManager::shared().is_rejected(&token) {
+        match TokenManager::shared()
+            .force_refresh(&state.store, &p, &state.clients, &token)
+            .await
+        {
+            Ok(token) => info = account_snapshot(&client, &token).await,
+            Err(e) => tracing::warn!(
+                "qoder 账号信息:access token 被上游拒绝,换发失败:{}",
+                e.message()
+            ),
+        }
+    }
     crate::channel::account_info::save(&state, &id, "qoder", &info).await;
     Ok(Json(info))
 }
@@ -1232,8 +1258,8 @@ async fn claim_handler(
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, (axum::http::StatusCode, Json<Value>)> {
     let mode = body.get("mode").and_then(|m| m.as_str()).unwrap_or("all");
-    let (pid, token, client) = with_token(&state, &id).await?;
-    Ok(Json(claim(&client, &pid, &token, mode).await))
+    let (p, token, client) = with_token(&state, &id).await?;
+    Ok(Json(claim(&client, &p.id, &token, mode).await))
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]

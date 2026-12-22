@@ -598,6 +598,32 @@ async fn zcode_business_token(store: &AppStore, row: &Provider) -> Option<String
     (!plain.trim().is_empty()).then_some(plain)
 }
 
+/// 周期实测的一发探针(首测与 401 后的重测共用)。
+#[allow(clippy::too_many_arguments)]
+async fn probe_once(
+    clients: &Arc<Mutex<std::collections::HashMap<String, reqwest::Client>>>,
+    provider: &Provider,
+    protocol: Protocol,
+    model: &str,
+    config: &crate::config::AppConfig,
+    bm_token: Option<&str>,
+) -> ModelProbe {
+    probe_model(
+        clients,
+        provider,
+        protocol,
+        model,
+        vec![json!({"role": "user", "content": "Say OK"})],
+        16,
+        false,
+        config.connect_timeout_secs,
+        config.ttfb_timeout_secs,
+        false, // 周期诊断不烧 off-peak 每日取号限额
+        bm_token,
+    )
+    .await
+}
+
 /// Pop (channel, model) pairs from the shared queue and probe them until
 /// the queue is empty. The queue lock is never held across an await.
 async fn model_test_worker(
@@ -648,20 +674,47 @@ async fn model_test_worker(
         // 把渠道 error_rate EMA 推到 1.0(进而影响选路权重)。这里带上业务
         // token(与手动测试同源);off-peak 取号仍关闭,不烧每日免费票。
         let bm_token = zcode_business_token(&store, row).await;
-        let probe = probe_model(
+        let mut probe = probe_once(
             &clients,
             provider,
             protocol,
             &model,
-            vec![json!({"role": "user", "content": "Say OK"})],
-            16,
-            false,
-            config.connect_timeout_secs,
-            config.ttfb_timeout_secs,
-            false, // 周期诊断不烧 off-peak 每日取号限额
+            &config,
             bm_token.as_deref(),
         )
         .await;
+        // 托管渠道的 access token 被上游 401 拒绝(提前吊销,本地缓存还没到期):
+        // 换发一次重测,别把一次凭证抖动记成「模型不可用」在矩阵里挂半小时。
+        // 换发不回来按首次结果记账(凭证作废的文案由 record_model_health 落下)。
+        if !probe.ok
+            && probe.status == 401
+            && let Some(authed) = authed.as_ref()
+        {
+            match oauth
+                .force_refresh(&store, row, &clients, &authed.api_key)
+                .await
+            {
+                Ok(token) => {
+                    let mut again = authed.clone();
+                    again.api_key = token;
+                    probe = probe_once(
+                        &clients,
+                        &again,
+                        protocol,
+                        &model,
+                        &config,
+                        bm_token.as_deref(),
+                    )
+                    .await;
+                }
+                Err(e) => tracing::warn!(
+                    "Model test [{}/{}]: 上游 401 后换发 access token 失败:{}",
+                    row.name,
+                    model,
+                    e.message()
+                ),
+            }
+        }
         tested.fetch_add(1, Ordering::Relaxed);
         // 上游排队(平台资源限制)与真失败分开:前者不该把渠道测到禁用。
         let queued = provider.channel_kind.trim() == aikun_channels::adapters::qoder::KIND

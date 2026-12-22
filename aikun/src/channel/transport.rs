@@ -463,51 +463,70 @@ pub async fn send_request(
         // 官方 ZCode 逻辑：有业务 token 时签发 PAT，打 ultra 路径。
         // 订阅额度只认 PAT；纯 JWT 常被算到免费桶，免费桶空了就「额度已用尽」。
         if let Some(bm) = bm_token.filter(|t| !t.trim().is_empty()) {
-            match crate::zcode::pat::ensure_pat(bm).await {
-                Ok(pat) => {
-                    // 用 PAT 作为 key，打 adapter 决定的 ultra 路径（CN）
-                    let mut p = provider.clone();
-                    p.api_key = pat;
-                    let ultra_adapter = aikun_channels::adapter_for(&p);
-                    ultra_adapter.prepare_request(&p, protocol, &mut request_body);
-                    let ultra_url = ultra_adapter.chat_url(&p, protocol);
-                    let mut req = client.post(&ultra_url).json(&request_body);
-                    for (k, v) in ultra_adapter.auth_headers(&p.api_key, protocol) {
-                        req = req.header(k, v);
+            // 用 PAT 作为 key，打 adapter 决定的 ultra 路径（国内=ultra）
+            let mut p = provider.clone();
+            let ultra_adapter = aikun_channels::adapter_for(&p);
+            ultra_adapter.prepare_request(&p, protocol, &mut request_body);
+            let ultra_url = ultra_adapter.chat_url(&p, protocol);
+            // 最多两轮:PAT 被上游 401 拒绝就丢弃这一枚、重签一次再发(官方
+            // 客户端的恢复路径)。PAT 平时在到期前换新;401 只在它被提前吊销
+            // 或本地时效算错时出现——2026-12-22 前这里把 401 直接当最终结果
+            // 返回,转发链路会按"上游 401"立刻自动禁用渠道,两条 ZCode 渠道
+            // 同时中招时 GLM 请求成片 503。
+            for attempt in 0..2 {
+                let pat = match crate::zcode::pat::ensure_pat(bm).await {
+                    Ok(pat) => pat,
+                    // 没签出 PAT(业务 token 过期等):下面走 JWT。
+                    Err(e) => {
+                        tracing::warn!("zcode PAT 签发失败:{e}");
+                        break;
                     }
-                    for (k, v) in ultra_adapter.extra_headers(protocol) {
-                        req = req.header(k, v);
-                    }
-                    match req.send().await {
-                        Ok(resp) if resp.status().is_success() => {
-                            let latency = start.elapsed().as_millis() as f64;
-                            debug!(
-                                "zcode 官方 ultra 通道(PAT)命中:{}",
-                                sanitize_log_url(&ultra_url)
-                            );
-                            return Ok((resp, latency));
-                        }
-                        // 上游对订阅通道的正式答复(429 限额 / 4xx 等)即最终
-                        // 结果:**不再回落裸 JWT**。免费桶要先取号(上面的
-                        // off-peak 分支),裸 JWT 打 ultra 只会得到 401「令牌
-                        // 已过期或验证不正确」——2026-11-29 实录:周额度用尽
-                        // (429 [1310])被这层 401 盖住,界面上像凭据过期,
-                        // 转发链路还会按"上游 401"把渠道自动禁用。
-                        Ok(resp) => {
-                            let status = resp.status().as_u16();
-                            let latency = start.elapsed().as_millis() as f64;
-                            tracing::warn!("zcode ultra(PAT)非 2xx({status}),作为最终结果返回");
-                            return Ok((resp, latency));
-                        }
-                        // 传输层失败(连接 / 超时):下面仍用渠道 JWT 再试一次。
-                        Err(e) => {
-                            tracing::warn!("zcode ultra(PAT)请求失败:{e}");
-                        }
-                    }
+                };
+                p.api_key = pat.clone();
+                let mut req = client.post(&ultra_url).json(&request_body);
+                for (k, v) in ultra_adapter.auth_headers(&p.api_key, protocol) {
+                    req = req.header(k, v);
                 }
-                // 没签出 PAT(业务 token 过期等):下面走 JWT。
-                Err(e) => {
-                    tracing::warn!("zcode PAT 签发失败:{e}");
+                for (k, v) in ultra_adapter.extra_headers(protocol) {
+                    req = req.header(k, v);
+                }
+                match req.send().await {
+                    Ok(resp) if resp.status().is_success() => {
+                        let latency = start.elapsed().as_millis() as f64;
+                        debug!(
+                            "zcode 官方 ultra 通道(PAT)命中:{}",
+                            sanitize_log_url(&ultra_url)
+                        );
+                        return Ok((resp, latency));
+                    }
+                    Ok(resp) if resp.status().as_u16() == 401 && attempt == 0 => {
+                        // 只丢弃被拒的这一枚:并发请求里迟到的 401 不会误删
+                        // 已经换新的代次。
+                        crate::zcode::pat::invalidate(bm, &pat);
+                        tracing::warn!("zcode ultra(PAT) 回 401:丢弃这枚 PAT,重新签发后重试一次");
+                        continue;
+                    }
+                    // 上游对订阅通道的正式答复(429 限额 / 4xx 等)即最终
+                    // 结果:**不再回落裸 JWT**。免费桶要先取号(上面的
+                    // off-peak 分支),裸 JWT 打 ultra 只会得到 401「令牌
+                    // 已过期或验证不正确」——2026-11-29 实录:周额度用尽
+                    // (429 [1310])被这层 401 盖住,界面上像凭据过期,
+                    // 转发链路还会按"上游 401"把渠道自动禁用。
+                    Ok(resp) => {
+                        let status = resp.status().as_u16();
+                        if status == 401 {
+                            // 重签后仍被拒:这枚也不能留着给后面的请求用。
+                            crate::zcode::pat::invalidate(bm, &pat);
+                        }
+                        let latency = start.elapsed().as_millis() as f64;
+                        tracing::warn!("zcode ultra(PAT)非 2xx({status}),作为最终结果返回");
+                        return Ok((resp, latency));
+                    }
+                    // 传输层失败(连接 / 超时):下面仍用渠道 JWT 再试一次。
+                    Err(e) => {
+                        tracing::warn!("zcode ultra(PAT)请求失败:{e}");
+                        break;
+                    }
                 }
             }
         } else {

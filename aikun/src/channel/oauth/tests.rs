@@ -434,6 +434,57 @@ fn force_refresh_ignores_cache() {
     });
 }
 
+/// 上游 401(note_rejected):标记只认被拒的那一枚;之后任何一次 access_token
+/// (账号面板 / 活动 / 模型目录)都会先换发,不必各自调 force_refresh。
+#[test]
+fn rejected_token_is_refreshed_on_next_fetch() {
+    run_big_stack(async {
+        let server = TokenServer::start().await;
+        server.script(vec![
+            ok("access-1", 3600),
+            ok("access-2", 3600),
+            ok("access-3", 3600),
+        ]);
+        let store = test_store().await;
+        let p = seed(&store, &server, TEST_KIND, "refresh-0").await;
+        let tm = manager();
+        let clients = no_clients();
+
+        assert_eq!(
+            tm.access_token(&store, &p, &clients).await.unwrap(),
+            "access-1"
+        );
+        assert!(!tm.is_rejected("access-1"), "没被拒过");
+        tm.note_rejected("access-0");
+        assert!(!tm.is_rejected("access-1"), "别的 token 被拒不影响它");
+        // 账号接口拿到 401:面板当场换发重拉
+        tm.note_rejected("access-1");
+        assert!(tm.is_rejected("access-1"));
+        assert_eq!(
+            tm.force_refresh(&store, &p, &clients, "access-1")
+                .await
+                .unwrap(),
+            "access-2"
+        );
+        assert!(!tm.is_rejected("access-1"), "缓存已换新,旧标记随之消失");
+        // 另一条路径(活动 / 模型目录)只调 access_token 也会换发
+        tm.note_rejected("access-2");
+        assert_eq!(
+            tm.access_token(&store, &p, &clients).await.unwrap(),
+            "access-3"
+        );
+        assert_eq!(server.hits().len(), 3);
+        // 空串 / 缓存里没有的 token:无副作用
+        tm.note_rejected("");
+        tm.note_rejected("access-9");
+        assert_eq!(
+            tm.access_token(&store, &p, &clients).await.unwrap(),
+            "access-3"
+        );
+        assert_eq!(server.hits().len(), 3);
+    });
+}
+
 /// 管理面换了凭证(行内值既不是条目来源、也不是缓存的最新值):丢弃缓存,
 /// 改用行内值换发——不会拿旧 token 去刷把刚修好的渠道再判死。
 #[test]
