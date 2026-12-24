@@ -40,11 +40,11 @@ export default function Providers() {
   const qc = useQueryClient()
   const routing = useQuery({
     queryKey: ['routing-pref'],
-    queryFn: async () => (await api<{ prefer_free_quota: boolean }>('GET', '/api/settings/routing')).data,
+    queryFn: async () => (await api<{ prefer_free_quota: boolean; affinity_mode?: string }>('GET', '/api/settings/routing')).data,
   })
   const setPreferFree = useMutation({
-    mutationFn: async (v: boolean) => {
-      await api('POST', '/api/settings/routing', { prefer_free_quota: v })
+    mutationFn: async (body: { prefer_free_quota: boolean; affinity_mode?: string }) => {
+      await api('POST', '/api/settings/routing', body)
     },
     onSuccess: () => qc.invalidateQueries({ queryKey: ['routing-pref'] }),
   })
@@ -273,6 +273,16 @@ export default function Providers() {
             />
             免费额度优先
           </label>
+          <select
+            className="h-7 rounded border bg-background px-1.5 text-xs"
+            value={routing.data?.affinity_mode ?? 'soft'}
+            onChange={(e) => setRouting.mutate({ prefer_free_quota: routing.data?.prefer_free_quota ?? false, affinity_mode: e.target.value })}
+            title="亲和模式：soft 容量过低时降级；hard 永不降级；none 不钉"
+          >
+            <option value="soft">亲和 soft</option>
+            <option value="hard">亲和 hard</option>
+            <option value="none">无亲和</option>
+          </select>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <select

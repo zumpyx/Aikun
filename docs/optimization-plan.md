@@ -23,14 +23,18 @@
   - 订阅渠道积分加成覆盖 workbuddy / qoder / zcode / kimi-code / minimax-code / bigmodel-plan / zai-plan / grok-build
   - 免费优先开关仍控制加成强度（1.4/1.2 vs 1.15/1.05）
 
+## 已完成（续）
+
+- [x] **成本感知选路**
+  - `prefer_free_quota` 开启时，订阅渠道高剩余积分额外获得 cost_factor（1.25 / 1.1）
+  - 与 credit_boost 叠加，容量相近时优先还有大量免费额度的渠道
+- [x] **亲和模式可配**
+  - `soft`（默认，容量 < 0.35 时降级）/ `hard`（永不降级）/ `none`（不钉）
+  - `/api/settings/routing` 增加 `affinity_mode` 字段；渠道页下拉即时切换
+
 ## 待做（按优先级）
 
-1. **成本感知选路**
-   - 渠道增加相对成本系数（或从价格表反推）
-   - 容量相近时优先低成本渠道
-   - 验收：同模型多渠道时便宜渠道命中率上升
-
-2. **缓存命中率上 Dashboard**
+1. **缓存命中率上 Dashboard**
    - 已有 hit/miss 计数，前端展示命中率与按模型分布
    - 日志行标记缓存命中
 

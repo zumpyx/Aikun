@@ -2829,6 +2829,29 @@ async fn minimax_checkin(
 #[derive(serde::Serialize, serde::Deserialize)]
 struct RoutingPref {
     prefer_free_quota: bool,
+    /// "soft" | "hard" | "none"；缺省 soft。
+    #[serde(default = "default_affinity")]
+    affinity_mode: String,
+}
+
+fn default_affinity() -> String {
+    "soft".into()
+}
+
+fn parse_affinity(s: &str) -> crate::channel::selector::AffinityMode {
+    match s.trim() {
+        "hard" => crate::channel::selector::AffinityMode::Hard,
+        "none" => crate::channel::selector::AffinityMode::None,
+        _ => crate::channel::selector::AffinityMode::Soft,
+    }
+}
+
+fn affinity_str(m: crate::channel::selector::AffinityMode) -> &'static str {
+    match m {
+        crate::channel::selector::AffinityMode::Hard => "hard",
+        crate::channel::selector::AffinityMode::None => "none",
+        crate::channel::selector::AffinityMode::Soft => "soft",
+    }
 }
 
 async fn routing_pref_get(
@@ -2843,8 +2866,21 @@ async fn routing_pref_get(
         .flatten()
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let mode = state
+        .store
+        .channels
+        .get_setting("routing:affinity_mode")
+        .await
+        .ok()
+        .flatten()
+        .and_then(|v| v.as_str().map(|s| s.to_string()))
+        .unwrap_or_else(|| "soft".into());
     crate::channel::selector::set_prefer_free_quota(v);
-    axum::Json(RoutingPref { prefer_free_quota: v })
+    crate::channel::selector::set_affinity_mode(parse_affinity(&mode));
+    axum::Json(RoutingPref {
+        prefer_free_quota: v,
+        affinity_mode: mode,
+    })
 }
 
 async fn routing_pref_set(
@@ -2860,7 +2896,17 @@ async fn routing_pref_set(
         )
         .await
         .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    state
+        .store
+        .channels
+        .set_setting(
+            "routing:affinity_mode",
+            &serde_json::Value::String(body.affinity_mode.clone()),
+        )
+        .await
+        .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     crate::channel::selector::set_prefer_free_quota(body.prefer_free_quota);
+    crate::channel::selector::set_affinity_mode(parse_affinity(&body.affinity_mode));
     Ok(axum::Json(body))
 }
 

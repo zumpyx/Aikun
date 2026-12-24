@@ -19,6 +19,53 @@ pub fn prefer_free_quota() -> bool {
     PREFER_FREE_QUOTA.load(Ordering::Relaxed)
 }
 
+/// 亲和模式：soft 容量过低时降级；hard 永不降级；none 不钉。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AffinityMode {
+    #[default]
+    Soft,
+    Hard,
+    None,
+}
+
+static AFFINITY_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+pub fn set_affinity_mode(m: AffinityMode) {
+    let v = match m {
+        AffinityMode::Soft => 0,
+        AffinityMode::Hard => 1,
+        AffinityMode::None => 2,
+    };
+    AFFINITY_MODE.store(v, Ordering::Relaxed);
+}
+
+pub fn affinity_mode() -> AffinityMode {
+    match AFFINITY_MODE.load(Ordering::Relaxed) {
+        1 => AffinityMode::Hard,
+        2 => AffinityMode::None,
+        _ => AffinityMode::Soft,
+    }
+}
+
+/// 相对成本系数：订阅渠道有剩余积分时视为低成本，给予评分加成。
+/// 仅在 prefer_free_quota 开启时生效，与 credit_boost 叠加。
+fn cost_factor(p: &Provider) -> f64 {
+    if !prefer_free_quota() {
+        return 1.0;
+    }
+    const SUBSCRIPTION_KINDS: &[&str] = &[
+        "workbuddy", "qoder", "zcode", "kimi-code", "minimax-code",
+        "bigmodel-plan", "zai-plan", "grok-build",
+    ];
+    let is_sub = SUBSCRIPTION_KINDS.contains(&p.channel_kind.trim());
+    match p.credit_balance {
+        Some(c) if is_sub && c >= 500.0 => 1.25,
+        Some(c) if is_sub && c >= 200.0 => 1.1,
+        Some(c) if is_sub && c > 0.0 => 1.0,
+        _ => 1.0,
+    }
+}
+
 use crate::channel::registry::{self, ChannelEntry};
 use crate::channel::{breaker, cooldown};
 use crate::crypto::KeyCipher;
@@ -80,6 +127,7 @@ fn score_provider(p: &Provider, max_latency: f64) -> f64 {
         * error_factor
         * finite_or(capacity_factor, 1.0).clamp(0.01, 1.0)
         * credit_boost
+        * cost_factor(p)
 }
 
 /// Weighted random selection among candidates based on `score_provider`.
@@ -162,14 +210,18 @@ pub async fn select_provider(
 ) -> Option<Provider> {
     // 亲和点查先行(悬空亲和——渠道已删——读侧自然降级 None):快照的
     // 读锁守卫非 Send,不得跨 await 持有,故先取钉住 id 再进守卫。
-    let pinned_id = match api_key_id.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(key_id) => store
-            .billing
-            .get_affinity(key_id, model)
-            .await
-            .ok()
-            .flatten(),
-        None => None,
+    let pinned_id = if affinity_mode() == AffinityMode::None {
+        None
+    } else {
+        match api_key_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(key_id) => store
+                .billing
+                .get_affinity(key_id, model)
+                .await
+                .ok()
+                .flatten(),
+            None => None,
+        }
     };
     let snap = registry::shared().current(store).await;
     let entries = snap.entries();
@@ -186,11 +238,19 @@ pub async fn select_provider(
                 && !breaker::is_skipped(&e.provider.id)
         })
     {
-        // 容量极低时放弃亲和：继续钉住会把剩余额度快速打光，且上游提示缓存
-        // 在即将耗尽的渠道上价值有限。阈值与 capacity 模块的强降权对齐。
-        let cap = crate::channel::capacity::evaluate(&e.provider, chrono::Utc::now());
-        if cap.factor >= 0.35 && !credit_exhausted(&e.provider) {
-            return Some(decrypt_provider(&e.provider, cipher));
+        // 亲和模式：hard 永不降级；soft 容量极低时放弃（阈值与 capacity 强降权对齐）；
+        // none 在外层已跳过。继续钉住即将耗尽的渠道会把剩余额度快速打光。
+        match affinity_mode() {
+            AffinityMode::Hard => {
+                return Some(decrypt_provider(&e.provider, cipher));
+            }
+            AffinityMode::Soft => {
+                let cap = crate::channel::capacity::evaluate(&e.provider, chrono::Utc::now());
+                if cap.factor >= 0.35 && !credit_exhausted(&e.provider) {
+                    return Some(decrypt_provider(&e.provider, cipher));
+                }
+            }
+            AffinityMode::None => {}
         }
     }
 
@@ -882,4 +942,37 @@ mod tests {
 
     // DB 行为断言(EMA 写库、亲和钉住、快照失效)在 aikun-store 的单测里;
     // 本文件保留纯函数测试,端到端行为由 e2e 覆盖。
+
+    #[test]
+    fn affinity_mode_roundtrip() {
+        set_affinity_mode(AffinityMode::Hard);
+        assert_eq!(affinity_mode(), AffinityMode::Hard);
+        set_affinity_mode(AffinityMode::None);
+        assert_eq!(affinity_mode(), AffinityMode::None);
+        set_affinity_mode(AffinityMode::Soft);
+        assert_eq!(affinity_mode(), AffinityMode::Soft);
+    }
+
+    #[test]
+    fn cost_factor_prefers_high_credit_subscription() {
+        set_prefer_free_quota(true);
+        let mut p = provider(r#"["gpt-4"]"#, "");
+        p.channel_kind = "workbuddy".into();
+        p.credit_balance = Some(800.0);
+        assert!(cost_factor(&p) > 1.0);
+        p.credit_balance = Some(50.0);
+        assert_eq!(cost_factor(&p), 1.0);
+        set_prefer_free_quota(false);
+        p.credit_balance = Some(800.0);
+        assert_eq!(cost_factor(&p), 1.0);
+    }
+
+    #[test]
+    fn cost_factor_ignores_non_subscription() {
+        set_prefer_free_quota(true);
+        let mut p = provider(r#"["gpt-4"]"#, "");
+        p.channel_kind = "openai".into();
+        p.credit_balance = Some(1000.0);
+        assert_eq!(cost_factor(&p), 1.0);
+    }
 }
