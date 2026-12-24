@@ -1,78 +1,143 @@
-// 侧栏布局:导航 + 用户区(core.js renderLayout 迁移;admin 项按角色显隐)
+// 顶栏:和主页同一条玻璃标题栏。菜单在上,最右是头像,点开才看到名字和退出。
+import { useEffect, useRef, useState } from 'react'
 import { NavLink, useNavigate } from 'react-router-dom'
-import {
-  Activity, BookOpen, Coins, Gauge, Globe, KeyRound, ScrollText,
-  Users, Zap, Boxes,
-} from 'lucide-react'
+import { Menu, X } from 'lucide-react'
 import { useAuth } from '@/lib/auth'
 import { Button } from '@/components/ui/button'
 import { sonnerToast } from '@/lib/toast'
 
 const NAV = [
-  { to: '/', label: '面板', icon: Gauge, admin: false },
-  { to: '/wallet', label: '钱包', icon: Coins, admin: false },
-  { to: '/keys', label: '密钥', icon: KeyRound, admin: false },
-  { to: '/logs', label: '日志', icon: ScrollText, admin: false },
-  { to: '/docs', label: '文档', icon: BookOpen, admin: false },
-  { to: '/providers', label: '渠道', icon: Boxes, admin: true },
-  { to: '/proxy-pool', label: '代理', icon: Globe, admin: true },
-  { to: '/models', label: '模型', icon: Zap, admin: true },
-  { to: '/users', label: '用户', icon: Users, admin: true },
-  { to: '/billing', label: '价格', icon: Activity, admin: true },
+  { to: '/', label: '面板', admin: false },
+  { to: '/wallet', label: '钱包', admin: false },
+  { to: '/keys', label: '密钥', admin: false },
+  { to: '/logs', label: '日志', admin: false },
+  { to: '/docs', label: '文档', admin: false },
+  { to: '/providers', label: '渠道', admin: true },
+  { to: '/proxy-pool', label: '代理', admin: true },
+  { to: '/models', label: '模型', admin: true },
+  { to: '/users', label: '用户', admin: true },
+  { to: '/billing', label: '价格', admin: true },
 ]
+
+function Mark() {
+  return (
+    <svg width="22" height="22" viewBox="0 0 22 22" fill="none" aria-hidden className="shrink-0">
+      <rect x="1" y="1" width="20" height="20" rx="5" stroke="currentColor" strokeWidth="1.75" />
+      <path d="M6 11h10M11 6v10" stroke="currentColor" strokeWidth="1.75" />
+    </svg>
+  )
+}
 
 export function Shell({ children }: { children: React.ReactNode }) {
   const { user, version, isAdmin, logout } = useAuth()
   const nav = useNavigate()
+  const [open, setOpen] = useState(false)
+  const menuRef = useRef<HTMLDialogElement>(null)
+  const popRef = useRef<HTMLDivElement>(null)
+  const items = NAV.filter((n) => !n.admin || isAdmin)
+  const name = user?.display_name || user?.username || ''
+  const initial = name.trim().slice(0, 1).toUpperCase() || '?'
+
+  useEffect(() => {
+    if (!open) return
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setOpen(false) }
+    const onDown = (e: MouseEvent) => {
+      if (popRef.current && !popRef.current.contains(e.target as Node)) setOpen(false)
+    }
+    window.addEventListener('keydown', onKey)
+    window.addEventListener('mousedown', onDown)
+    return () => {
+      window.removeEventListener('keydown', onKey)
+      window.removeEventListener('mousedown', onDown)
+    }
+  }, [open])
+
+  const signOut = () => {
+    setOpen(false)
+    menuRef.current?.close()
+    logout()
+    sonnerToast.success('已退出登录')
+    nav('/')
+  }
+
+  const linkCls = ({ isActive }: { isActive: boolean }) =>
+    `inline-flex h-8 items-center rounded-lg px-2.5 text-[13.5px] font-medium ${
+      isActive ? 'text-cobalt' : 'text-muted-foreground hover:text-foreground'
+    }`
+
   return (
-    // 整页固定一屏高、只让右侧主区滚动:外层用 min-h-screen 时,
-    // 内容变长会把整个容器撑高,侧栏也跟着一起滚走。
-    <div className="flex h-screen overflow-hidden bg-background text-foreground">
-      <aside className="flex w-40 shrink-0 flex-col border-r border-border bg-card">
-        <div className="flex items-center gap-2 border-b border-border px-3 py-4">
-          <svg width="22" height="22" viewBox="0 0 22 22" fill="none" aria-hidden className="shrink-0 text-foreground">
-            <rect x="1" y="1" width="20" height="20" rx="5" stroke="currentColor" strokeWidth="1.75" />
-            <path d="M6 11h10M11 6v10" stroke="currentColor" strokeWidth="1.75" />
-          </svg>
-          <div className="text-[15px] font-semibold tracking-tight">Aikun</div>
+    <div className="flex h-screen flex-col overflow-hidden bg-background text-foreground">
+      <div className="px-[clamp(8px,1.4vw,18px)] pt-[clamp(8px,1.4vw,18px)]">
+        <header className="mx-auto flex h-14 max-w-[1240px] items-center gap-2 rounded-2xl border border-border bg-white/85 px-3 shadow-[0_1px_2px_rgb(0_0_0/0.04)] backdrop-blur-[14px]">
+          <NavLink to="/" end className="flex items-center gap-2 text-[15px] font-semibold tracking-tight text-foreground">
+            <Mark />
+            Aikun
+          </NavLink>
+          <nav className="mx-1 hidden min-w-0 flex-1 items-center justify-center gap-0.5 overflow-x-auto lg:flex">
+            {items.map((n) => (
+              <NavLink key={n.to} to={n.to} end={n.to === '/'} className={linkCls}>{n.label}</NavLink>
+            ))}
+          </nav>
+          <div className="relative ml-auto flex items-center gap-1.5" ref={popRef}>
+            <button
+              type="button"
+              className="inline-flex size-[34px] items-center justify-center rounded-lg text-muted-foreground hover:bg-muted hover:text-foreground lg:hidden"
+              aria-label="菜单"
+              onClick={() => menuRef.current?.showModal()}
+            >
+              <Menu size={16} strokeWidth={1.75} />
+            </button>
+            <button
+              type="button"
+              className="flex size-8 items-center justify-center rounded-full border border-border bg-muted text-[13px] font-semibold text-foreground"
+              aria-label="账号"
+              aria-expanded={open}
+              onClick={() => setOpen((v) => !v)}
+            >
+              {initial}
+            </button>
+            {open && (
+              <div className="absolute right-0 top-11 z-50 w-52 rounded-2xl border border-border bg-card p-3 shadow-[0_18px_40px_-24px_rgb(15_23_42/0.18)]">
+                <div className="truncate text-sm font-medium">{name}</div>
+                {user?.username && user.username !== name && (
+                  <div className="truncate text-xs text-muted-foreground">{user.username}</div>
+                )}
+                {version && <div className="mt-1 font-mono text-[11px] text-muted-foreground">v{version}</div>}
+                <Button size="sm" className="mt-3 w-full" onClick={signOut}>退出登录</Button>
+              </div>
+            )}
+          </div>
+        </header>
+      </div>
+      <main className="min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-hidden p-6">{children}</main>
+
+      <dialog
+        ref={menuRef}
+        className="ml-auto mr-0 h-screen w-full max-w-[360px] border-0 border-l border-border bg-card p-0 text-foreground backdrop:bg-[#0d0f12]/40"
+        onClick={(e) => { if (e.target === menuRef.current) menuRef.current?.close() }}
+      >
+        <div className="flex items-center justify-between border-b border-border px-4 py-3">
+          <span className="flex items-center gap-2 font-semibold"><Mark /> Aikun</span>
+          <button type="button" className="inline-flex size-[34px] items-center justify-center rounded-lg hover:bg-muted" onClick={() => menuRef.current?.close()} aria-label="关闭">
+            <X size={16} strokeWidth={1.75} />
+          </button>
         </div>
-        <nav className="flex-1 space-y-0.5 overflow-y-auto p-2">
-          {NAV.filter((n) => !n.admin || isAdmin).map((n) => (
+        <nav className="flex flex-col p-3">
+          {items.map((n) => (
             <NavLink
               key={n.to}
               to={n.to}
               end={n.to === '/'}
+              onClick={() => menuRef.current?.close()}
               className={({ isActive }) =>
-                `flex items-center gap-2 rounded-lg px-2.5 py-2 text-[13.5px] transition-colors ${
-                  isActive ? 'bg-muted font-medium text-cobalt' : 'text-muted-foreground hover:bg-muted hover:text-foreground'
-                }`
+                `flex min-h-11 items-center rounded-lg px-3 text-[15px] ${isActive ? 'bg-muted font-medium text-cobalt' : 'text-foreground'}`
               }
             >
-              <n.icon className="size-4" strokeWidth={1.75} />
               {n.label}
             </NavLink>
           ))}
         </nav>
-        <div className="border-t border-border px-4 py-3">
-          <div className="mb-2 truncate text-center text-xs text-muted-foreground" title={user?.display_name || user?.username}>
-            {user?.display_name || user?.username}
-          </div>
-          <Button
-            variant="outline"
-            size="sm"
-            className="w-full px-2"
-            onClick={() => {
-              logout()
-              sonnerToast.success('已退出登录')
-              nav('/')
-            }}
-          >
-            退出登录
-          </Button>
-          {version && <div className="mt-1.5 text-center text-xs leading-relaxed text-muted-foreground">v{version}</div>}
-        </div>
-      </aside>
-      <main className="min-w-0 flex-1 overflow-y-auto overflow-x-hidden p-6">{children}</main>
+      </dialog>
     </div>
   )
 }
