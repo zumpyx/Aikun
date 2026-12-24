@@ -1,7 +1,8 @@
 // 应用外壳:登录门卫 + 侧栏布局 + 路由(admin 页面按角色守卫)
-import { Suspense, lazy } from 'react'
+import { Suspense, lazy, useState } from 'react'
 import { Navigate, Route, Routes, useLocation } from 'react-router-dom'
 import { LoginForm } from './pages/Login'
+import Landing from './pages/landing/Landing'
 import { Shell } from './components/Shell'
 import { useAuth } from './lib/auth'
 import { Loader2 } from 'lucide-react'
@@ -34,13 +35,18 @@ function AdminRoute({ children }: { children: React.ReactNode }) {
 function LoginGate() {
   const { ready, user } = useAuth()
   const loc = useLocation()
+  const [wantLogin, setWantLogin] = useState(false)
   if (!ready) return <Loading />
-  if (!user)
-    return (
-      <div className="flex min-h-screen items-center justify-center">
-        <LoginForm />
-      </div>
-    )
+  if (!user) {
+    if (wantLogin) {
+      return (
+        <div className="flex min-h-screen items-center justify-center">
+          <LoginForm />
+        </div>
+      )
+    }
+    return <Landing onLogin={() => setWantLogin(true)} />
+  }
   return (
     <Shell>
       <Suspense fallback={<Loading />}>
