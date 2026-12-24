@@ -268,7 +268,7 @@ export default function Providers() {
             <input
               type="checkbox"
               checked={routing.data?.prefer_free_quota ?? false}
-              onChange={(e) => setPreferFree.mutate(e.target.checked)}
+              onChange={(e) => setPreferFree.mutate({ prefer_free_quota: e.target.checked, affinity_mode: routing.data?.affinity_mode ?? 'soft' })}
               className="size-3.5"
             />
             免费额度优先
@@ -276,7 +276,7 @@ export default function Providers() {
           <select
             className="h-7 rounded border bg-background px-1.5 text-xs"
             value={routing.data?.affinity_mode ?? 'soft'}
-            onChange={(e) => setRouting.mutate({ prefer_free_quota: routing.data?.prefer_free_quota ?? false, affinity_mode: e.target.value })}
+            onChange={(e) => setPreferFree.mutate({ prefer_free_quota: routing.data?.prefer_free_quota ?? false, affinity_mode: e.target.value })}
             title="亲和模式：soft 容量过低时降级；hard 永不降级；none 不钉"
           >
             <option value="soft">亲和 soft</option>
