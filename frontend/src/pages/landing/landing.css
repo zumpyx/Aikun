@@ -121,6 +121,11 @@ html[data-theme="dark"] .lp-dots.accent {
   color: var(--muted); display: inline-flex; align-items: center; justify-content: center; cursor: pointer;
 }
 .lp-iconbtn:hover { background: var(--panel-3); color: var(--bright); }
+.lp-login {
+  height: 32px; padding: 0 12px; border-radius: 999px; border: 0; cursor: pointer;
+  background: var(--ink); color: var(--on-ink); font-size: 13px; font-weight: 600;
+}
+.lp-login:active { transform: scale(0.98); }
 .lp-search {
   display: none; align-items: center; gap: 6px;
   width: 13.5rem; height: 34px; padding: 0 8px;

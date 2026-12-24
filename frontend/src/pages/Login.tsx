@@ -6,10 +6,9 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Card, CardContent } from '@/components/ui/card'
-import { Zap } from 'lucide-react'
 import { sonnerToast } from '@/lib/toast'
 
-export function LoginForm() {
+export function LoginForm({ onBack }: { onBack?: () => void }) {
   const { login } = useAuth()
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
@@ -34,36 +33,44 @@ export function LoginForm() {
   }
 
   return (
-    <Card className="w-full max-w-sm">
-      <CardContent className="p-8">
-        <div className="mb-6 flex flex-col items-center gap-2 text-center">
-          <div className="flex size-12 items-center justify-center rounded-xl bg-primary text-primary-foreground">
-            <Zap className="size-6" />
+    <div className="w-full max-w-sm">
+      {onBack && (
+        <button type="button" onClick={onBack} className="mb-4 text-sm text-cobalt hover:underline">
+          返回主页
+        </button>
+      )}
+      <Card>
+        <CardContent className="p-8">
+          <div className="mb-6 flex flex-col items-center gap-2 text-center">
+            <svg width="28" height="28" viewBox="0 0 22 22" fill="none" aria-hidden className="text-foreground">
+              <rect x="1" y="1" width="20" height="20" rx="5" stroke="currentColor" strokeWidth="1.75" />
+              <path d="M6 11h10M11 6v10" stroke="currentColor" strokeWidth="1.75" />
+            </svg>
+            <h1 className="text-xl font-bold tracking-tight">Aikun</h1>
+            <p className="text-sm text-muted-foreground">登录管理端</p>
           </div>
-          <h1 className="text-xl font-bold">Aikun</h1>
-          <p className="text-sm text-muted-foreground">统一管理你的 AI 服务渠道</p>
-        </div>
-        <form
-          className="space-y-4"
-          onSubmit={(e) => {
-            e.preventDefault()
-            void submit()
-          }}
-        >
-          <div className="space-y-1.5">
-            <Label htmlFor="login-user">用户名</Label>
-            <Input id="login-user" value={username} onChange={(e) => setUsername(e.target.value)} placeholder="用户名" autoFocus />
-          </div>
-          <div className="space-y-1.5">
-            <Label htmlFor="login-pass">密码</Label>
-            <Input id="login-pass" type="password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder="密码" />
-          </div>
-          <Button type="submit" className="w-full" disabled={busy}>
-            {busy ? '登录中…' : '登 录'}
-          </Button>
-        </form>
-        <p className="mt-4 text-center text-xs text-muted-foreground">账号由管理员创建，请联系管理员获取</p>
-      </CardContent>
-    </Card>
+          <form
+            className="space-y-4"
+            onSubmit={(e) => {
+              e.preventDefault()
+              void submit()
+            }}
+          >
+            <div className="space-y-1.5">
+              <Label htmlFor="login-user">用户名</Label>
+              <Input id="login-user" value={username} onChange={(e) => setUsername(e.target.value)} placeholder="用户名" autoFocus />
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="login-pass">密码</Label>
+              <Input id="login-pass" type="password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder="密码" />
+            </div>
+            <Button type="submit" className="w-full" disabled={busy}>
+              {busy ? '登录中…' : '登录'}
+            </Button>
+          </form>
+          <p className="mt-4 text-center text-xs text-muted-foreground">账号由管理员创建</p>
+        </CardContent>
+      </Card>
+    </div>
   )
 }

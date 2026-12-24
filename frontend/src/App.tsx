@@ -40,8 +40,8 @@ function LoginGate() {
   if (!user) {
     if (wantLogin) {
       return (
-        <div className="flex min-h-screen items-center justify-center">
-          <LoginForm />
+        <div className="flex min-h-screen items-center justify-center bg-background px-4">
+          <LoginForm onBack={() => setWantLogin(false)} />
         </div>
       )
     }

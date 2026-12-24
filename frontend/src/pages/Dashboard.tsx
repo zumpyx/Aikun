@@ -289,10 +289,14 @@ function ShareBar({ pct, color = 'bg-indigo-400' }: { pct: number; color?: strin
 }
 
 function NeedAttention({ items, summary }: { items: AlertItem[]; summary: ReactNode }) {
+  const [open, setOpen] = useState(false)
+  const limit = 9
+  const shown = open ? items : items.slice(0, limit)
+  const rest = items.length - shown.length
   return (
     <div>
       <div className="mb-2 flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
-        <h3 className="font-semibold">需要关注</h3>
+        <h3 className="font-semibold">需要关注{items.length > 0 ? <span className="ml-2 text-xs font-normal text-muted-foreground tabular-nums">{items.length}</span> : null}</h3>
         <span className={cn('text-xs leading-relaxed', onPageMuted)}>{summary}</span>
       </div>
       {items.length === 0 ? (
@@ -301,21 +305,37 @@ function NeedAttention({ items, summary }: { items: AlertItem[]; summary: ReactN
           没有需要处理的异常
         </div>
       ) : (
-        <ul className="divide-y divide-border rounded-lg border border-border bg-card">
-          {items.map((a) => (
-            <li key={a.key} className="flex items-start gap-2.5 px-3 py-2 text-sm leading-relaxed">
-              {a.tone === 'bad' ? (
-                <AlertTriangle className="mt-0.5 size-4 shrink-0 text-red-600" aria-hidden="true" />
-              ) : (
-                <span className={cn('mt-1.5 size-2 shrink-0 rounded-full', DOT[a.tone])} aria-hidden="true" />
-              )}
-              <span className="min-w-0 break-words">
-                <span className="font-medium">{a.title}</span>
-                {a.detail && <span className="ml-1.5 text-muted-foreground">{a.detail}</span>}
-              </span>
-            </li>
-          ))}
-        </ul>
+        <>
+          <ul className="grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-3">
+            {shown.map((a) => (
+              <li
+                key={a.key}
+                title={a.detail ? `${a.title} · ${a.detail}` : a.title}
+                className={cn(
+                  'flex min-w-0 items-center gap-2 rounded-lg border px-2.5 py-1.5 text-sm leading-snug',
+                  a.tone === 'bad' ? 'border-red-200 bg-red-50/70' : 'border-border bg-card',
+                )}
+              >
+                {a.tone === 'bad' ? (
+                  <AlertTriangle className="size-3.5 shrink-0 text-red-600" aria-hidden="true" />
+                ) : (
+                  <span className={cn('size-2 shrink-0 rounded-full', DOT[a.tone])} aria-hidden="true" />
+                )}
+                <span className="min-w-0 truncate font-medium">{a.title}</span>
+                {a.detail && <span className="min-w-0 truncate text-xs text-muted-foreground">{a.detail}</span>}
+              </li>
+            ))}
+          </ul>
+          {items.length > limit && (
+            <button
+              type="button"
+              className="mt-2 text-xs text-cobalt hover:underline"
+              onClick={() => setOpen((v) => !v)}
+            >
+              {open ? '收起' : `还有 ${rest} 条`}
+            </button>
+          )}
+        </>
       )}
     </div>
   )
