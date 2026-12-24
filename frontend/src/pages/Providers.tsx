@@ -38,6 +38,16 @@ type Dialog =
 
 export default function Providers() {
   const qc = useQueryClient()
+  const routing = useQuery({
+    queryKey: ['routing-pref'],
+    queryFn: async () => (await api<{ prefer_free_quota: boolean }>('GET', '/api/settings/routing')).data,
+  })
+  const setPreferFree = useMutation({
+    mutationFn: async (v: boolean) => {
+      await api('POST', '/api/settings/routing', { prefer_free_quota: v })
+    },
+    onSuccess: () => qc.invalidateQueries({ queryKey: ['routing-pref'] }),
+  })
   const [dialog, setDialog] = useState<Dialog | null>(null)
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const [testing, setTesting] = useState<string | null>(null)
@@ -252,7 +262,18 @@ export default function Providers() {
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <h2 className="text-xl font-bold">渠道管理</h2>
+        <div className="flex items-center gap-3">
+          <h2 className="text-xl font-bold">渠道管理</h2>
+          <label className="flex items-center gap-1.5 text-sm text-muted-foreground" title="开启后对高剩余积分的订阅渠道给予更强评分加成">
+            <input
+              type="checkbox"
+              checked={routing.data?.prefer_free_quota ?? false}
+              onChange={(e) => setPreferFree.mutate(e.target.checked)}
+              className="size-3.5"
+            />
+            免费额度优先
+          </label>
+        </div>
         <div className="flex flex-wrap items-center gap-2">
           <select
             aria-label="按状态筛选"

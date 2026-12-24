@@ -2,7 +2,7 @@
 // 调度),中间是各类型自己的账号区和模型区(由 ChannelDetailDialog 传进来),最后是
 // 折叠起来的渠道配置。原先整段的「条目信息」键值不再平铺——日常要看的进状态带,
 // 只有改配置时才用的字段收进底部,类型和端点放在标题下。
-import { Fragment, type ReactNode } from 'react'
+import { Fragment, useEffect, useRef, type ReactNode } from 'react'
 import { Button } from '@/components/ui/button'
 import { DialogContent } from '@/components/ui/dialog'
 import { cn } from '@/lib/utils'
@@ -58,6 +58,25 @@ function healthTone(status?: string | null): { tone: Tone; label: string } {
 }
 
 /** 运行状态带:五个格子 + 下面一行说明(异常优先,否则是最后检查时间)和少量操作。 */
+
+/** 容量余量迷你趋势：最近若干次采样的 remaining_ratio。 */
+function CapacitySpark({ points }: { points: number[] }) {
+  if (points.length < 2) return null
+  const W = 120, H = 28
+  const min = Math.min(...points), max = Math.max(...points)
+  const span = max - min || 1
+  const d = points.map((v, i) => {
+    const x = (i / (points.length - 1)) * W
+    const y = H - ((v - min) / span) * (H - 4) - 2
+    return `${i === 0 ? 'M' : 'L'}${x.toFixed(1)},${y.toFixed(1)}`
+  }).join(' ')
+  return (
+    <svg width={W} height={H} className="text-amber-600" aria-label="余量趋势">
+      <path d={d} fill="none" stroke="currentColor" strokeWidth="1.5" />
+    </svg>
+  )
+}
+
 function RuntimeBand({ target, now, cap, capLoading, capBusy, resetting, clearingCooldown, onResetState, onRefreshCapacity, onClearCooldown }: {
   target: ProviderDetail
   now: number
@@ -70,6 +89,12 @@ function RuntimeBand({ target, now, cap, capLoading, capBusy, resetting, clearin
   onRefreshCapacity: () => void
   onClearCooldown: () => void
 }) {
+  const history = useRef<number[]>([])
+  useEffect(() => {
+    if (cap?.remaining_ratio != null) {
+      history.current = [...history.current.slice(-23), cap.remaining_ratio]
+    }
+  }, [cap?.remaining_ratio])
   const cooling = coolingDown(target)
   const cooldownLeft = cooldownLeftSecs(target, now)
   const health = healthTone(target.health_status)
@@ -151,6 +176,7 @@ function RuntimeBand({ target, now, cap, capLoading, capBusy, resetting, clearin
               ))}
             </>
           )}
+          <CapacitySpark points={history.current} />
         </div>
         <div className="flex items-center gap-1">
           {cooling && (

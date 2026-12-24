@@ -163,12 +163,22 @@ async fn insert_request_log(
     // 有用量但无价格配置:静默免费必须可见。
     let cost = if billable && p.total_tokens > 0 {
         match crate::billing::find_price_cached(billing, store_id, &p.model).await {
-            Some(prices) => crate::billing::compute_cost(
-                p.prompt_tokens,
-                p.cached_tokens,
-                p.completion_tokens,
-                prices,
-            ),
+            Some(prices) => {
+                // 价格策略：时段倍率 / 表达式规则（settings 表，进程内缓存由调用方刷新）
+                let policy = crate::billing::policy::load_cached();
+                let m = crate::billing::policy::effective_multiplier(
+                    &policy,
+                    &p.model,
+                    chrono::Utc::now(),
+                );
+                let prices = crate::billing::policy::apply_multiplier(prices, m);
+                crate::billing::compute_cost(
+                    p.prompt_tokens,
+                    p.cached_tokens,
+                    p.completion_tokens,
+                    prices,
+                )
+            }
             None => {
                 warn!(
                     "No price configured for model '{}' — {} tokens billed at 0",

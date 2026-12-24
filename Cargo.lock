@@ -127,6 +127,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "aikun-llm"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "chrono",
+ "futures-util",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "aikun-migrate"
 version = "0.8.0"
 dependencies = [

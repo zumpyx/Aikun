@@ -251,6 +251,14 @@ async fn async_main() {
             get(minimax_schedule_get).post(minimax_schedule_set),
         )
         .route(
+            "/api/settings/routing",
+            get(routing_pref_get).post(routing_pref_set),
+        )
+        .route(
+            "/api/settings/price-policy",
+            get(price_policy_get).post(price_policy_set),
+        )
+        .route(
             "/api/providers/minimax/login-init",
             post(minimax_login_init),
         )
@@ -2816,6 +2824,83 @@ async fn minimax_checkin(
         )),
     }
 }
+
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct RoutingPref {
+    prefer_free_quota: bool,
+}
+
+async fn routing_pref_get(
+    axum::extract::State(state): axum::extract::State<AppState>,
+) -> axum::Json<RoutingPref> {
+    let v = state
+        .store
+        .channels
+        .get_setting("routing:prefer_free_quota")
+        .await
+        .ok()
+        .flatten()
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    crate::channel::selector::set_prefer_free_quota(v);
+    axum::Json(RoutingPref { prefer_free_quota: v })
+}
+
+async fn routing_pref_set(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    axum::Json(body): axum::Json<RoutingPref>,
+) -> Result<axum::Json<RoutingPref>, (axum::http::StatusCode, String)> {
+    state
+        .store
+        .channels
+        .set_setting(
+            "routing:prefer_free_quota",
+            &serde_json::Value::Bool(body.prefer_free_quota),
+        )
+        .await
+        .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    crate::channel::selector::set_prefer_free_quota(body.prefer_free_quota);
+    Ok(axum::Json(body))
+}
+
+
+async fn price_policy_get(
+    axum::extract::State(state): axum::extract::State<AppState>,
+) -> axum::Json<crate::billing::policy::PricePolicy> {
+    let v = state
+        .store
+        .channels
+        .get_setting("billing:price_policy")
+        .await
+        .ok()
+        .flatten();
+    let policy = match v {
+        Some(v) => serde_json::from_value(v).unwrap_or_default(),
+        None => crate::billing::policy::PricePolicy::default(),
+    };
+    crate::billing::policy::set_cached(policy.clone());
+    axum::Json(policy)
+}
+
+async fn price_policy_set(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    axum::Json(body): axum::Json<crate::billing::policy::PricePolicy>,
+) -> Result<
+    axum::Json<crate::billing::policy::PricePolicy>,
+    (axum::http::StatusCode, String),
+> {
+    let val = serde_json::to_value(&body).unwrap_or(serde_json::Value::Null);
+    state
+        .store
+        .channels
+        .set_setting("billing:price_policy", &val)
+        .await
+        .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    crate::billing::policy::set_cached(body.clone());
+    Ok(axum::Json(body))
+}
+
 
 async fn minimax_schedule_get(
     axum::extract::State(state): axum::extract::State<AppState>,

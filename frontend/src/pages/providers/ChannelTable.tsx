@@ -110,6 +110,11 @@ function CapacityCell({ cap }: { cap?: ChannelCapacity }) {
           </Badge>
         )}
         {low && <Badge tone="warn" title={detail}>低余量 ×{cap.factor.toFixed(2)}</Badge>}
+        {cap.factor < 0.35 && (
+          <Badge tone="muted" title="容量过低时亲和渠道会自动降级，避免继续打即将耗尽的账号">
+            亲和可能跳过
+          </Badge>
+        )}
       </div>
       {(cap.burn_tokens_per_min > 0 || cap.eta_secs != null) && (
         <div className="mt-0.5 text-xs text-muted-foreground">

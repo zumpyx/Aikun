@@ -5,6 +5,20 @@ use rand::Rng;
 
 use aikun_store::postgres::channels_store::{AttemptRecorded, AttemptResult, ChannelStore};
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// 免费额度优先策略：开启后对高剩余积分的订阅渠道给予更强评分加成。
+/// 由 /api/settings/routing 读写，进程内即时生效。
+static PREFER_FREE_QUOTA: AtomicBool = AtomicBool::new(false);
+
+pub fn set_prefer_free_quota(v: bool) {
+    PREFER_FREE_QUOTA.store(v, Ordering::Relaxed);
+}
+
+pub fn prefer_free_quota() -> bool {
+    PREFER_FREE_QUOTA.load(Ordering::Relaxed)
+}
+
 use crate::channel::registry::{self, ChannelEntry};
 use crate::channel::{breaker, cooldown};
 use crate::crypto::KeyCipher;
@@ -44,12 +58,28 @@ fn score_provider(p: &Provider, max_latency: f64) -> f64 {
     // 容量降权:剩余量低 / 预计很快耗尽时降低权重,让其它渠道优先(提前切换)。
     // 明确的耗尽在 select_provider 里直接过滤,不走这里。
     let capacity_factor = crate::channel::capacity::evaluate(p, chrono::Utc::now()).factor;
+    // 订阅渠道高剩余积分轻微加成：让还有大量免费额度的渠道优先被选中，
+    // 避免把请求打到即将见底的账号上。仅对明确抓到积分且高于门槛的渠道生效。
+    let free_first = PREFER_FREE_QUOTA.load(Ordering::Relaxed);
+    let (hi, mid) = if free_first { (1.4, 1.2) } else { (1.15, 1.05) };
+    // 订阅/套餐类渠道（有积分余额概念）给予剩余额度加成。
+    const SUBSCRIPTION_KINDS: &[&str] = &[
+        "workbuddy", "qoder", "zcode", "kimi-code", "minimax-code",
+        "bigmodel-plan", "zai-plan", "grok-build",
+    ];
+    let is_sub = SUBSCRIPTION_KINDS.contains(&p.channel_kind.trim());
+    let credit_boost = match p.credit_balance {
+        Some(c) if is_sub && c >= 500.0 => hi,
+        Some(c) if is_sub && c >= 200.0 => mid,
+        _ => 1.0,
+    };
     latency_factor
         * priority_factor
         * weight_factor
         * health_factor
         * error_factor
         * finite_or(capacity_factor, 1.0).clamp(0.01, 1.0)
+        * credit_boost
 }
 
 /// Weighted random selection among candidates based on `score_provider`.
@@ -156,7 +186,12 @@ pub async fn select_provider(
                 && !breaker::is_skipped(&e.provider.id)
         })
     {
-        return Some(decrypt_provider(&e.provider, cipher));
+        // 容量极低时放弃亲和：继续钉住会把剩余额度快速打光，且上游提示缓存
+        // 在即将耗尽的渠道上价值有限。阈值与 capacity 模块的强降权对齐。
+        let cap = crate::channel::capacity::evaluate(&e.provider, chrono::Utc::now());
+        if cap.factor >= 0.35 && !credit_exhausted(&e.provider) {
+            return Some(decrypt_provider(&e.provider, cipher));
+        }
     }
 
     let supports: Vec<&ChannelEntry> = entries.iter().filter(|e| e.supports_model(model)).collect();

@@ -33,6 +33,62 @@ interface TxRow {
   note?: string | null
 }
 
+
+interface PricePolicy {
+  off_peak_multiplier?: number | null
+  rules: { model_prefix: string; expression: string; multiplier: number }[]
+}
+
+function PricePolicyCard() {
+  const qc = useQueryClient()
+  const q = useQuery({
+    queryKey: ['price-policy'],
+    queryFn: async () => (await api<PricePolicy>('GET', '/api/settings/price-policy')).data,
+  })
+  const [off, setOff] = useState(q.data?.off_peak_multiplier != null ? String(q.data.off_peak_multiplier) : '')
+  const [rules, setRules] = useState(q.data?.rules ?? [])
+  const save = useMutation({
+    mutationFn: async () => {
+      const body: PricePolicy = {
+        off_peak_multiplier: off.trim() === '' ? null : Number(off),
+        rules: rules.filter((r) => r.multiplier > 0),
+      }
+      await api('POST', '/api/settings/price-policy', body)
+    },
+    onSuccess: () => { sonnerToast.success('价格策略已保存'); void qc.invalidateQueries({ queryKey: ['price-policy'] }) },
+    onError: (e) => sonnerToast.error(String(e)),
+  })
+  return (
+    <Card>
+      <CardContent className="space-y-3 p-4">
+        <div className="flex items-center justify-between">
+          <div>
+            <div className="font-medium">价格策略</div>
+            <div className="text-xs text-muted-foreground">闲时倍率与条件表达式。表达式支持 offpeak、hour>=N、hour<N、&&、||</div>
+          </div>
+          <Button size="sm" onClick={() => save.mutate()} disabled={save.isPending}>保存</Button>
+        </div>
+        <div className="flex items-center gap-2">
+          <Label className="whitespace-nowrap">闲时倍率</Label>
+          <Input className="w-24" placeholder="0.8" value={off} onChange={(e) => setOff(e.target.value)} />
+          <span className="text-xs text-muted-foreground">北京时间 23:00–09:00 及周末生效，空 = 不启用</span>
+        </div>
+        <div className="space-y-1.5">
+          {rules.map((r, i) => (
+            <div key={i} className="flex flex-wrap items-center gap-1.5">
+              <Input className="w-32" placeholder="模型前缀" value={r.model_prefix} onChange={(e) => setRules((rs) => rs.map((x, j) => j === i ? { ...x, model_prefix: e.target.value } : x))} />
+              <Input className="flex-1 min-w-40" placeholder="表达式 如 offpeak" value={r.expression} onChange={(e) => setRules((rs) => rs.map((x, j) => j === i ? { ...x, expression: e.target.value } : x))} />
+              <Input className="w-20" placeholder="倍率" value={String(r.multiplier)} onChange={(e) => setRules((rs) => rs.map((x, j) => j === i ? { ...x, multiplier: Number(e.target.value) || 1 } : x))} />
+              <Button size="sm" variant="ghost" onClick={() => setRules((rs) => rs.filter((_, j) => j !== i))}>删</Button>
+            </div>
+          ))}
+          <Button size="sm" variant="outline" onClick={() => setRules((rs) => [...rs, { model_prefix: '', expression: 'offpeak', multiplier: 0.8 }])}>+ 规则</Button>
+        </div>
+      </CardContent>
+    </Card>
+  )
+}
+
 function PriceModal({ open, onOpenChange, editing }: { open: boolean; onOpenChange: (v: boolean) => void; editing: PriceRow | null }) {
   const qc = useQueryClient()
   const [model, setModel] = useState(editing?.model ?? '')
@@ -114,6 +170,7 @@ export default function Billing() {
         </div>
       </div>
       {modal.open && <PriceModal open={modal.open} onOpenChange={(v) => setModal({ open: v, editing: null })} editing={modal.editing} />}
+      <PricePolicyCard />
       <Card>
         <CardContent className="p-0">
           {(prices.data ?? []).length === 0 ? (

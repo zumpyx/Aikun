@@ -1,0 +1,16 @@
+[package]
+name = "aikun-llm"
+version = "0.1.0"
+edition = "2024"
+description = "OpenAI Chat Completions / Responses / Anthropic Messages 协议实现。仅传输层使用 reqwest 做流式；协议类型、请求构建、响应解析与 SSE 事件处理均在本 crate。"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "rustls"] }
+tokio = { version = "1", features = ["sync", "macros"] }
+futures-util = "0.3"
+bytes = "1"
+thiserror = "2"
+uuid = { version = "1", features = ["v4"] }
+chrono = "0.4"
