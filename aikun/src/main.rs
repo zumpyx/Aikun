@@ -2866,7 +2866,7 @@ async fn routing_pref_get(
         .flatten()
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    let mode = state
+    let raw = state
         .store
         .channels
         .get_setting("routing:affinity_mode")
@@ -2875,6 +2875,7 @@ async fn routing_pref_get(
         .flatten()
         .and_then(|v| v.as_str().map(|s| s.to_string()))
         .unwrap_or_else(|| "soft".into());
+    let mode = affinity_str(parse_affinity(&raw)).to_string();
     crate::channel::selector::set_prefer_free_quota(v);
     crate::channel::selector::set_affinity_mode(parse_affinity(&mode));
     axum::Json(RoutingPref {
