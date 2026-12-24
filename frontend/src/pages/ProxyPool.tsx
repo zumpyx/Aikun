@@ -54,12 +54,7 @@ export default function ProxyPool() {
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div>
-          <h2 className="text-xl font-bold">代理</h2>
-          <p className="text-sm text-muted-foreground">
-            渠道出网代理目录(socks5 / http);在渠道页添加或编辑渠道时选用,删除不影响存量渠道
-          </p>
-        </div>
+        <h2 className="text-xl font-bold">代理</h2>
         <Button onClick={() => setAddOpen(true)}>+ 添加代理</Button>
       </div>
 
@@ -67,7 +62,7 @@ export default function ProxyPool() {
         <CardContent className="p-0">
           {items.length === 0 ? (
             <div className="py-10 text-center text-sm text-muted-foreground">
-              {list.isLoading ? '加载中...' : '暂无代理——添加一个 socks5 或 http 代理,渠道即可通过它出网'}
+              {list.isLoading ? '加载中...' : '暂无代理,点「添加代理」接入'}
             </div>
           ) : (
             <Table>
@@ -149,8 +144,7 @@ function ProxyModal({ initial, onOpenChange }: { initial?: PoolItem; onOpenChang
           <div className="space-y-1.5">
             <label className="text-xs font-medium text-muted-foreground">URL</label>
             <Input className="font-mono text-xs" value={url} onChange={(e) => setUrl(e.target.value)}
-              placeholder="socks5://user:pass@host:port" />
-            <p className="text-xs text-muted-foreground">支持 socks5:// socks5h:// http:// https://;认证信息放在 userinfo 里</p>
+              placeholder="socks5://user:pass@host:port" title="支持 socks5 / socks5h / http / https;账号密码写在地址里" />
           </div>
           <div className="space-y-1.5">
             <label className="text-xs font-medium text-muted-foreground">备注(可选)</label>

@@ -16,8 +16,10 @@
 //! * 钱包:余额/今日/近 30 天合计、30 天补零日序列、top_models;
 //! * 日志:{items,total}、LEFT JOIN 用户名/渠道名(删除后 null)、
 //!   过滤参数(model/success/user_id)与统计口径一致、非 admin 强制只看自己;
-//!   (数据经真实 /v1 请求 + 受控 usage 的 mock 上游产生;历史时间窗的
-//!   库内形态检查随检查通道改造移至 store 单测层,
+//!   关键词搜索(q)覆盖每一列、多词 AND、纯数字按状态码、通配符按字面,
+//!   渠道筛选(provider_id),since 按时间解析;
+//!   (前者数据经真实 /v1 请求 + 受控 usage 的 mock 上游产生;搜索用例的行
+//!   直接落库。历史时间窗的库内形态检查随检查通道改造移至 store 单测层,
 //!   docs/postgres-migration.md)
 //! * 生成器实际行为锚定:success 非 0/1 → 400 `malformed_parameter`
 //!   (spec 示例 invalid_success 不可达,缺口见 playbook/notes)、
@@ -31,6 +33,9 @@ use common::{ProviderSeed, TestApp};
 use serde_json::{Value, json};
 
 const WAIT: Duration = Duration::from_secs(10);
+
+/// 日志搜索用例里「已删除渠道」的 id(providers 表里没有这一行)。
+const GONE_PROVIDER: &str = "01GONEPROVIDER0000000000000";
 
 /// 断言响应为 problem+json 且 code 符合预期,返回整个 body 供补充断言。
 async fn assert_problem(res: reqwest::Response, status: u16, code: &str) -> Value {
@@ -350,12 +355,13 @@ async fn logs_list_and_stats_new_envelope() {
         .await;
     app.adjust_balance(&bob.id, 1.0).await;
     let mock = common::MockUpstream::start().await;
-    app.seed_provider(&ProviderSeed {
-        name: "p-one",
-        base_url: &mock.base,
-        ..ProviderSeed::default()
-    })
-    .await;
+    let p_one = app
+        .seed_provider(&ProviderSeed {
+            name: "p-one",
+            base_url: &mock.base,
+            ..ProviderSeed::default()
+        })
+        .await;
     // claude-3 渠道:先承接一次失败请求,随后删除(LEFT JOIN → null)
     let gone = app
         .seed_provider(&ProviderSeed {
@@ -441,7 +447,36 @@ async fn logs_list_and_stats_new_envelope() {
         "渠道已删 → null:{claude_rows:?}"
     );
     assert!(claude_rows.iter().all(|l| l["success"] == json!(false)));
+    assert!(
+        claude_rows.iter().all(|l| l["status_code"] == json!(500)),
+        "失败行带上游透传的状态码:{claude_rows:?}"
+    );
+    assert!(
+        claude_rows.iter().all(|l| l["provider_id"].is_null()),
+        "渠道删除后行里的渠道 id 随名称一并置 null:{claude_rows:?}"
+    );
+    let p_one_rows: Vec<&Value> = items
+        .iter()
+        .filter(|l| l["provider_name"] == json!("p-one"))
+        .collect();
+    assert_eq!(p_one_rows.len(), 3, "2 admin + 1 bob 成功行都打在 p-one 上");
+    assert!(
+        p_one_rows.iter().all(|l| l["provider_id"] == json!(p_one)),
+        "行里带出渠道 id(不透明字符串,可直接用作 provider_id 筛选值):{p_one_rows:?}"
+    );
     assert!(claude_rows.iter().all(|l| l["cost"] == json!(0.0)));
+    assert!(
+        items
+            .iter()
+            .all(|l| l["request_id"].as_str().is_some_and(|s| !s.is_empty())),
+        "真实请求落下的行都带请求追踪号:{items:?}"
+    );
+    assert!(
+        items
+            .iter()
+            .all(|l| l["api_key_name"] == json!("e2e") || l["api_key_name"] == json!("bob")),
+        "行内带出 API Key 名称:{items:?}"
+    );
     let l1 = items.iter().find(|l| l["total_tokens"] == 100).unwrap();
     assert_eq!(l1["cost"], 0.001, "微元 1_000 → 0.001 元");
     assert_eq!(l1["provider_name"], "p-one");
@@ -531,6 +566,317 @@ async fn logs_list_and_stats_new_envelope() {
         .await
         .unwrap();
     assert_problem(r, 422, "request_validation_failed").await;
+}
+
+/// 往这个用例的库里直接落一行日志(搜索 / 筛选用例的夹具:测的是查询语义,
+/// 不必经 /v1)。成功行的 error 传 None。
+#[allow(clippy::too_many_arguments)]
+async fn insert_log(
+    app: &TestApp,
+    user: &common::TestUser,
+    provider: Option<&str>,
+    request_id: &str,
+    model: &str,
+    status: i32,
+    error: Option<&str>,
+) {
+    let pool = app.db_pool().await;
+    pool.client()
+        .await
+        .unwrap()
+        .execute(
+            "INSERT INTO request_logs (request_id, user_id, api_key_id, provider_id, model, request_type, \
+             prompt_tokens, completion_tokens, total_tokens, cached_tokens, latency_ms, status_code, \
+             success, error_message, cost_micro, created_at) \
+             VALUES ($1, $2, $3, $4, $5, 'chat', 0, 0, 0, 0, 7, $6, $7, $8, 0, now())",
+            &[
+                &request_id.to_string(),
+                &user.id,
+                &user.api_key_id,
+                &provider.map(str::to_string),
+                &model.to_string(),
+                &status,
+                &error.is_none(),
+                &error.map(str::to_string),
+            ],
+        )
+        .await
+        .expect("insert_log");
+    pool.close();
+}
+
+/// GET url(完整地址),断言 200,返回 JSON。
+async fn get_json(app: &TestApp, token: &str, url: &str) -> Value {
+    let r = app
+        .client()
+        .get(url)
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200, "GET {url}: {:?}", r.text().await);
+    r.json().await.unwrap()
+}
+
+/// `/api/logs` / `/api/logs/stats` + 查询参数的完整地址(自动做 URL 编码:
+/// `%` `_` `\` 这些搜索词必须以字面量到达服务端)。
+fn with_query(app: &TestApp, path: &str, query: &[(&str, &str)]) -> String {
+    let mut url = reqwest::Url::parse(&format!("{}{path}", app.base)).unwrap();
+    url.query_pairs_mut().extend_pairs(query.iter().copied());
+    url.to_string()
+}
+
+/// 日志页里各行的请求 ID(排序后),用来断言"命中的恰好是这几行"。
+fn request_ids(page: &Value) -> Vec<String> {
+    let mut ids: Vec<String> = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l["request_id"].as_str().unwrap().to_string())
+        .collect();
+    ids.sort();
+    ids
+}
+
+/// 以 token 的身份按查询参数查 `/api/logs`,返回命中的请求 ID(排序后)。
+async fn hit_ids(app: &TestApp, token: &str, query: &[(&str, &str)]) -> Vec<String> {
+    request_ids(&get_json(app, token, &with_query(app, "/api/logs", query)).await)
+}
+
+async fn stats_of(app: &TestApp, token: &str, query: &[(&str, &str)]) -> i64 {
+    let s = get_json(app, token, &with_query(app, "/api/logs/stats", query)).await;
+    s["total_requests"].as_i64().unwrap_or(-1)
+}
+
+/// 日志搜索与渠道筛选:`q` 覆盖每一列(模型 / 错误信息 / 渠道名 / 用户名 /
+/// Key 名与后缀 / 请求 ID)、多词 AND、纯数字按状态码精确匹配、通配符与
+/// 转义符按字面;`provider_id` 精确过滤(已删除渠道的记录也查得到);列表与
+/// 统计同口径;非 admin 搜索不越权;`since` 按时间解析,解析不了的值被忽略。
+#[tokio::test]
+async fn logs_search_provider_filter_and_since() {
+    let app = TestApp::spawn().await;
+    let user = app.seed_user().await;
+    let bob = app
+        .create_user_with_key("bob", "user", Default::default())
+        .await;
+    let mock = common::MockUpstream::start().await;
+    let alpha = app
+        .seed_provider(&ProviderSeed {
+            name: "prov-alpha",
+            base_url: &mock.base,
+            ..ProviderSeed::default()
+        })
+        .await;
+
+    //              请求 ID     渠道    模型        状态  错误
+    insert_log(
+        &app,
+        &user,
+        Some(&alpha),
+        "req-aaa",
+        "gpt-4o",
+        504,
+        Some("upstream timeout after 30s"),
+    )
+    .await;
+    insert_log(&app, &user, Some(&alpha), "req-bbb", "claude-3", 200, None).await;
+    insert_log(
+        &app,
+        &bob,
+        None,
+        "req-ccc",
+        "gpt-4o",
+        429,
+        Some("HTTP 429 rate limited"),
+    )
+    .await;
+    insert_log(
+        &app,
+        &bob,
+        Some(GONE_PROVIDER),
+        "req-lit",
+        "m-100%",
+        418,
+        Some("100% boom_a \\x rejected"),
+    )
+    .await;
+
+    let admin = user.token.clone();
+    let ids = ["req-aaa", "req-bbb", "req-ccc", "req-lit"];
+    let none: Vec<String> = Vec::new();
+
+    assert_eq!(hit_ids(&app, &admin, &[]).await, ids, "不搜 = 全部");
+    assert_eq!(
+        hit_ids(&app, &admin, &[("q", "   ")]).await,
+        ids,
+        "纯空白 = 不搜"
+    );
+    // 每一列都能命中
+    assert_eq!(
+        hit_ids(&app, &admin, &[("q", "gpt-4o")]).await,
+        ["req-aaa", "req-ccc"],
+        "模型"
+    );
+    assert_eq!(
+        hit_ids(&app, &admin, &[("q", "TIMEOUT")]).await,
+        ["req-aaa"],
+        "错误信息,大小写不敏感"
+    );
+    assert_eq!(
+        hit_ids(&app, &admin, &[("q", "prov-alpha")]).await,
+        ["req-aaa", "req-bbb"],
+        "渠道名"
+    );
+    assert_eq!(
+        hit_ids(&app, &admin, &[("q", "req-bbb")]).await,
+        ["req-bbb"],
+        "请求 ID"
+    );
+    assert_eq!(
+        hit_ids(&app, &admin, &[("q", "bob")]).await,
+        ["req-ccc", "req-lit"],
+        "用户名 / Key 名"
+    );
+    let suffix = bob.api_key[bob.api_key.len() - 4..].to_string();
+    assert_eq!(
+        hit_ids(&app, &admin, &[("q", suffix.as_str())]).await,
+        ["req-ccc", "req-lit"],
+        "Key 后缀"
+    );
+    // 多词 AND
+    assert_eq!(
+        hit_ids(&app, &admin, &[("q", "gpt-4o timeout")]).await,
+        ["req-aaa"]
+    );
+    assert_eq!(
+        hit_ids(&app, &admin, &[("q", "gpt-4o 404")]).await,
+        none,
+        "两个词都要命中"
+    );
+    // 纯数字的词:状态码精确匹配,外加各列里的子串
+    assert_eq!(
+        hit_ids(&app, &admin, &[("q", "429")]).await,
+        ["req-ccc"],
+        "状态码 429"
+    );
+    assert_eq!(
+        hit_ids(&app, &admin, &[("q", "418")]).await,
+        ["req-lit"],
+        "状态码 418"
+    );
+    assert_eq!(
+        hit_ids(&app, &admin, &[("q", "200")]).await,
+        ["req-bbb"],
+        "状态码 200"
+    );
+    // `%` `_` `\` 是字面量
+    assert_eq!(hit_ids(&app, &admin, &[("q", "%")]).await, ["req-lit"]);
+    assert_eq!(hit_ids(&app, &admin, &[("q", "_")]).await, ["req-lit"]);
+    assert_eq!(hit_ids(&app, &admin, &[("q", "\\")]).await, ["req-lit"]);
+    assert_eq!(
+        hit_ids(&app, &admin, &[("q", "boomXa")]).await,
+        none,
+        "`_` 不当通配符"
+    );
+    assert_eq!(hit_ids(&app, &admin, &[("q", "boom_a")]).await, ["req-lit"]);
+    assert_eq!(hit_ids(&app, &admin, &[("q", "m-100%")]).await, ["req-lit"]);
+
+    // provider_id 精确过滤;与其余条件 AND;别的渠道和没有渠道的记录
+    // (req-ccc 的 provider_id 为空,如缓存命中)不混进来
+    let alpha = alpha.as_str();
+    assert_eq!(
+        hit_ids(&app, &admin, &[("provider_id", alpha)]).await,
+        ["req-aaa", "req-bbb"]
+    );
+    assert_eq!(
+        hit_ids(&app, &admin, &[("provider_id", alpha), ("q", "claude")]).await,
+        ["req-bbb"]
+    );
+    assert_eq!(
+        hit_ids(&app, &admin, &[("provider_id", alpha), ("success", "0")]).await,
+        ["req-aaa"]
+    );
+    // 渠道已删除(库里的渠道行不在了):记录仍按原 id 归在一起,按 id 还查得到;
+    // 但行里的渠道名与渠道 id 随之一并置 null(存储层的既有约定,等价
+    // ON DELETE SET NULL)
+    assert_eq!(
+        hit_ids(&app, &admin, &[("provider_id", GONE_PROVIDER)]).await,
+        ["req-lit"]
+    );
+
+    // 行内 id 是不透明字符串(spec 此前写成 int64,库内 ID 解析不成数字,恒为 null),
+    // 渠道还在的行可以直接把 provider_id 回代到筛选参数
+    let row = &get_json(
+        &app,
+        &admin,
+        &with_query(&app, "/api/logs", &[("q", "req-aaa")]),
+    )
+    .await["items"][0];
+    assert_eq!(row["provider_id"], json!(alpha), "{row}");
+    assert_eq!(row["user_id"], json!(user.id), "{row}");
+    assert_eq!(row["api_key_id"], json!(user.api_key_id), "{row}");
+    let row = &get_json(
+        &app,
+        &admin,
+        &with_query(&app, "/api/logs", &[("q", "req-lit")]),
+    )
+    .await["items"][0];
+    assert!(
+        row["provider_id"].is_null() && row["provider_name"].is_null(),
+        "渠道已删除 → id 与名称都是 null:{row}"
+    );
+    assert_eq!(row["api_key_id"], json!(bob.api_key_id), "{row}");
+    let row = &get_json(
+        &app,
+        &admin,
+        &with_query(&app, "/api/logs", &[("q", "req-ccc")]),
+    )
+    .await["items"][0];
+    assert_eq!(
+        row["provider_id"],
+        Value::Null,
+        "库内为空 → 显式 null:{row}"
+    );
+    assert_eq!(row["user_id"], json!(bob.id), "{row}");
+
+    // 统计与列表同口径
+    assert_eq!(stats_of(&app, &admin, &[("q", "gpt-4o")]).await, 2);
+    assert_eq!(
+        stats_of(&app, &admin, &[("provider_id", alpha), ("success", "0")]).await,
+        1
+    );
+
+    // since:按时间解析(RFC3339 的 Z 后缀、纯日期都行);解析不了的值被忽略
+    let tomorrow = (chrono::Utc::now() + chrono::Duration::hours(24))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    assert_eq!(hit_ids(&app, &admin, &[("since", "2000-01-01")]).await, ids);
+    assert_eq!(
+        hit_ids(&app, &admin, &[("since", tomorrow.as_str())]).await,
+        none
+    );
+    assert_eq!(hit_ids(&app, &admin, &[("since", "not-a-date")]).await, ids);
+
+    // 非 admin:搜索与渠道筛选都只在自己的日志里进行,别人的行搜不出来
+    let own = ["req-ccc", "req-lit"];
+    assert_eq!(hit_ids(&app, &bob.token, &[]).await, own);
+    assert_eq!(
+        hit_ids(&app, &bob.token, &[("q", "gpt-4o")]).await,
+        ["req-ccc"],
+        "admin 的 gpt-4o 行不可见"
+    );
+    assert_eq!(hit_ids(&app, &bob.token, &[("q", "timeout")]).await, none);
+    assert_eq!(
+        hit_ids(&app, &bob.token, &[("q", "e2e")]).await,
+        none,
+        "按用户名搜不到别人"
+    );
+    assert_eq!(
+        hit_ids(&app, &bob.token, &[("provider_id", alpha)]).await,
+        none
+    );
+    assert_eq!(hit_ids(&app, &bob.token, &[("q", "%")]).await, ["req-lit"]);
+    assert_eq!(stats_of(&app, &bob.token, &[("q", "gpt-4o")]).await, 1);
 }
 
 /// 兑换码全流程 + 钱包(核心行为锚点,断言强度沿用

@@ -38,8 +38,7 @@ export function ImportDialog({ onClose, onDone }: { onClose: () => void; onDone:
   return (
     <Dialog open onOpenChange={(v) => { if (!v) onClose() }}>
       <DialogContent title="导入渠道">
-        <p className="mb-1 text-xs text-destructive">⚠ 导入内容含明文凭证;同 api_key 已存在的渠道会被跳过(不覆盖)。</p>
-        <p className="mb-2 text-xs text-muted-foreground">ZCode 渠道按备注里的 [国内] 标记或官网地址识别国内账号。</p>
+        <p className="mb-2 text-xs leading-relaxed text-destructive">文件含明文凭证,请在可信环境操作;已存在的渠道会被跳过,不覆盖。</p>
         <div className="mb-2 flex gap-2">
           <Button type="button" variant="outline" size="sm" onClick={() => fileRef.current?.click()}>选择导出文件</Button>
           <input ref={fileRef} type="file" accept=".json,application/json" className="hidden"
@@ -52,7 +51,7 @@ export function ImportDialog({ onClose, onDone }: { onClose: () => void; onDone:
             }} />
         </div>
         <Textarea rows={7} className="font-mono text-xs" value={text} onChange={(e) => setText(e.target.value)}
-          placeholder='粘贴导出文件内容({"version":1,"providers":[...]})' />
+          placeholder="粘贴导出文件的内容" />
         {result && (
           <div className="mt-2 text-xs">
             导入 {result.imported ?? 0} · 跳过 {result.skipped ?? 0}

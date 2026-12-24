@@ -45,7 +45,7 @@ pub enum Region {
 
 impl Region {
     /// 账号网关（身份 / 签到 / 模型目录）。
-    fn gateway(self) -> &'static str {
+    pub(crate) fn gateway(self) -> &'static str {
         match self {
             Self::Cn => "https://agent.minimaxi.com",
             Self::En => "https://agent.minimax.io",
@@ -280,7 +280,17 @@ pub async fn fetch_models(
     token: &str,
     region: Region,
 ) -> Result<Vec<String>, String> {
-    let desc_url = format!("{}{MODELS_DESC}", region.gateway());
+    fetch_models_from(client, token, region.gateway()).await
+}
+
+/// 同 [`fetch_models`],网关根由调用方给:登录成功后的首拉在端到端测试里要改指
+/// 模拟服务(见 `oauth::login_initial_fetch_base`)。
+pub async fn fetch_models_from(
+    client: &reqwest::Client,
+    token: &str,
+    gateway: &str,
+) -> Result<Vec<String>, String> {
+    let desc_url = format!("{}{MODELS_DESC}", gateway.trim_end_matches('/'));
     let Ok(r) = client
         .get(&desc_url)
         .header("Authorization", format!("Bearer {token}"))
@@ -752,13 +762,14 @@ pub fn region_of_base(base_url: &str) -> Region {
 }
 
 fn secs_until(hour: u32, minute: u32, now_unix: i64) -> u64 {
-    let target = i64::from(hour) * 3600 + i64::from(minute) * 60 - 8 * 3600;
-    let now = now_unix.rem_euclid(86_400);
-    let mut delta = target - now;
-    if delta <= 0 {
-        delta += 86_400;
-    }
-    delta as u64
+    // 换到北京时间的「当天第几秒」再算差值,对一天取正余。此前直接用 UTC 的当日秒数
+    // 相减、只补一次一天:签到时刻早于 08:00 时差值是负的,补完还是负的,转成 u64 后
+    // 调度器一睡不醒。
+    let target = i64::from(hour) * 3600 + i64::from(minute) * 60;
+    let now = (now_unix + 8 * 3600).rem_euclid(86_400);
+    let delta = (target - now).rem_euclid(86_400);
+    // 正好在点上算到明天:调用方跑完这一轮才会再算下一次
+    if delta == 0 { 86_400 } else { delta as u64 }
 }
 
 fn rand_secs(max: u64) -> u64 {
@@ -966,6 +977,23 @@ fn b64url(data: &[u8]) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// 到下一时刻的秒数:任何时刻都要落在 (0, 86400]。此前签到时刻早于北京时间 08:00
+    /// 时,当天过了点会算出负数(转成 u64 后近乎无穷大),自动签到每个进程只跑一次。
+    #[test]
+    fn secs_until_wraps_for_early_morning_slots() {
+        // 北京时间 h:m 对应的 unix 当日秒数(与时刻无关的那部分取 0)
+        let at = |h: i64, m: i64| (h * 3600 + m * 60 - 8 * 3600).rem_euclid(86_400);
+        assert_eq!(secs_until(7, 0, at(6, 59)), 60);
+        // 07:03 看当天 07:00:下一次是 23 小时 57 分后
+        assert_eq!(secs_until(7, 0, at(7, 3)), 86_400 - 180);
+        assert_eq!(secs_until(7, 0, at(7, 0)), 86_400);
+        // 默认的 08:00 与 23:30 这些原本就对的情况不变
+        assert_eq!(secs_until(8, 0, at(7, 0)), 3_600);
+        assert_eq!(secs_until(8, 0, at(9, 0)), 86_400 - 3_600);
+        assert_eq!(secs_until(23, 30, at(23, 29)), 60);
+        assert_eq!(secs_until(23, 30, at(23, 31)), 86_400 - 60);
+    }
 
     /// 向量由官方算法在 Node 里算出(encodeURIComponent + 两段 md5 字面量,
     /// 见 public-gateway.ts / matrix-account-client.ts)。

@@ -53,10 +53,11 @@
 //! * **success 非 0/1 的 400 短码**:spec 示例 `invalid_success`,但生成
 //!   路由把枚举解码失败拦成 400 `malformed_parameter`,impl 永远见不到
 //!   非法值(e2e_user.rs 按实测锚定)。
-//! * **RequestLog.user_id/api_key_id/provider_id 在 spec 是 int64**,与
-//!   "ID 拍板为不透明 string"(api-mapping 备注 2)冲突:现网这三列是
-//!   UUID 字符串。impl 按可解析则出数值、否则显式 null 处理,待 spec 修
-//!   正为 string。
+//! * **RequestLog.user_id/api_key_id/provider_id 曾在 spec 里是 int64**(与
+//!   "ID 拍板为不透明 string"(api-mapping 备注 2)冲突:库内是 ULID / UUID,
+//!   解析不成数字,出参恒为 null)。2026-12-22 spec 修正为 string,impl 原样出;
+//!   关联的用户 / key / 渠道已删除时 store 层把引用字段置空(等价
+//!   ON DELETE SET NULL,见 `query_logs_filters_and_dangling`),出参仍是 null。
 //! * **/api 管理面 401/403 响应体**:由二进制 auth_middleware 产生,已
 //!   实现 problem+json(`auth/mod.rs::auth_error`,RFC 9457;main.rs
 //!   Admin tag 装配注释亦确认归一),与生成路由错误体一致,本文件无需
@@ -207,17 +208,25 @@ pub struct LogFilters {
     pub model: Option<String>,
     /// 0 / 1(生成路由已把 success 参数解码为枚举,非法值到不了 impl)
     pub success: Option<i32>,
-    /// 词法比较原文,不解析(api-mapping 备注 12)
+    /// 时间下界原文,由装配层按时间解析(RFC3339 / 常见日期写法;解析不了 = 不设下界)
     pub since: Option<String>,
     /// API key id。非管理员仍被 `user_id` 限制在自己的日志里。
     pub api_key_id: Option<String>,
+    /// 渠道 id。非管理员仍被 `user_id` 限制在自己的日志里。
+    pub provider_id: Option<String>,
+    /// 关键词搜索(空白拆词,词间 AND;匹配规则由存储层定义)。
+    pub q: Option<String>,
 }
 
 /// 日志行(LEFT JOIN 用户名/渠道名已带出;id 三列为库内字符串)。
 pub struct LogRecord {
     pub id: String,
+    /// 请求追踪号(没有的行 None)。
+    pub request_id: Option<String>,
     pub user_id: Option<String>,
     pub api_key_id: Option<String>,
+    /// API Key 名称(key 已删除时 None)。
+    pub api_key_name: Option<String>,
     pub provider_id: Option<String>,
     pub username: Option<String>,
     pub provider_name: Option<String>,
@@ -379,12 +388,6 @@ fn normalize_redeem_code(raw: &str) -> String {
     raw.split_whitespace().collect::<String>().to_uppercase()
 }
 
-/// 库内字符串 ID → spec 的 int64 出参:可解析则数值,否则显式 null
-/// (UUID 不丢字段名,待 spec 修正为 string;见文件头缺口说明)。
-fn opaque_id(s: &Option<String>) -> Option<Option<i64>> {
-    Some(s.as_deref().and_then(|v| v.parse::<i64>().ok()))
-}
-
 /// 可空时间列(RFC3339)→ 显式 null 或解析值;
 /// 解析失败的存量脏数据按 null 出(创建/更新路径已保证可解析)。
 fn opt_db_time(s: &Option<String>) -> Option<Option<chrono::DateTime<chrono::Utc>>> {
@@ -410,10 +413,11 @@ fn to_api_key(rec: &ApiKeyRecord) -> ApiKey {
 }
 
 /// 日志行 → spec RequestLog(cost 微元→元;token 列库内 NOT NULL,
-/// 出参恒有值;id 三列见 `opaque_id` 的 spec 缺口说明)。
+/// 出参恒有值;id 三列是不透明字符串,store 给了空就显式出 null)。
 fn to_api_log(rec: LogRecord) -> RequestLog {
     RequestLog {
-        api_key_id: opaque_id(&rec.api_key_id),
+        api_key_id: Some(rec.api_key_id),
+        api_key_name: Some(rec.api_key_name),
         cached_tokens: Some(rec.cached_tokens),
         completion_tokens: Some(rec.completion_tokens),
         cost: micro_to_yuan(rec.cost_micro),
@@ -423,13 +427,14 @@ fn to_api_log(rec: LogRecord) -> RequestLog {
         latency_ms: Some(rec.latency_ms),
         model: rec.model,
         prompt_tokens: Some(rec.prompt_tokens),
-        provider_id: opaque_id(&rec.provider_id),
+        provider_id: Some(rec.provider_id),
         provider_name: Some(rec.provider_name),
+        request_id: Some(rec.request_id),
         request_type: rec.request_type,
         status_code: Some(rec.status_code),
         success: rec.success,
         total_tokens: Some(rec.total_tokens),
-        user_id: opaque_id(&rec.user_id),
+        user_id: Some(rec.user_id),
         username: Some(rec.username),
     }
 }
@@ -512,6 +517,8 @@ impl<S: UserStore> UserService<S> {
         user_id: Option<String>,
         api_key_id: Option<String>,
         since: Option<String>,
+        provider_id: Option<String>,
+        q: Option<String>,
     ) -> LogFilters {
         LogFilters {
             user_id: if auth.is_admin() {
@@ -523,6 +530,8 @@ impl<S: UserStore> UserService<S> {
             success,
             since: since.filter(|s| !s.is_empty()),
             api_key_id: api_key_id.filter(|k| !k.is_empty()),
+            provider_id: provider_id.filter(|p| !p.is_empty()),
+            q: q.filter(|q| !q.trim().is_empty()),
         }
     }
 }
@@ -788,6 +797,8 @@ impl<S: UserStore> UserApi for UserService<S> {
         &self,
         limit: Option<i64>,
         offset: Option<i64>,
+        provider_id: Option<String>,
+        q: Option<String>,
         model: Option<String>,
         success: Option<ListLogsSuccess>,
         user_id: Option<String>,
@@ -808,6 +819,8 @@ impl<S: UserStore> UserApi for UserService<S> {
             user_id,
             api_key_id,
             since,
+            provider_id,
+            q,
         );
         match self.store.query_logs(&filters, limit, offset).await.ok() {
             Some((total, records)) => ListLogsResponse::Ok(LogPage {
@@ -827,6 +840,8 @@ impl<S: UserStore> UserApi for UserService<S> {
     /// `GET /api/logs/stats`
     async fn get_log_stats(
         &self,
+        provider_id: Option<String>,
+        q: Option<String>,
         model: Option<String>,
         success: Option<GetLogStatsSuccess>,
         user_id: Option<String>,
@@ -846,6 +861,8 @@ impl<S: UserStore> UserApi for UserService<S> {
             user_id,
             api_key_id,
             since,
+            provider_id,
+            q,
         );
         match self.store.query_log_stats(&filters).await.ok() {
             Some(raw) => GetLogStatsResponse::Ok(LogStats {
@@ -1097,14 +1114,6 @@ mod tests {
     #[test]
     fn masked_key_never_carries_plaintext() {
         assert_eq!(mask_api_key("wxyz"), "sk-****wxyz");
-    }
-
-    #[test]
-    fn opaque_ids_parse_or_null() {
-        assert_eq!(opaque_id(&Some("123".into())), Some(Some(123)));
-        // UUID 落显式 null(spec int64 缺口,见文件头)
-        assert_eq!(opaque_id(&Some("u-e2e-uuid".into())), Some(None));
-        assert_eq!(opaque_id(&None), Some(None));
     }
 
     #[test]

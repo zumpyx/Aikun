@@ -259,7 +259,7 @@ async fn refresh_one_account_info(
                 .await,
             aikun_openapi::openapi::server::errors::AdminZcodeAccountInfoResponse::Ok(_)
         ),
-        "minimax-code" => crate::refresh_minimax_account_info(state, &p.id, false)
+        "minimax-code" => crate::refresh_minimax_account_info(state, &p.id)
             .await
             .is_ok(),
         "workbuddy" => crate::channel::workbuddy::refresh_account_info(state, &p.id).await,

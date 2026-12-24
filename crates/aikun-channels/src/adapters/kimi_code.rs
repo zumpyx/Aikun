@@ -217,7 +217,7 @@ fn value_at_mut<'a>(mut node: &'a mut Value, path: &[&str]) -> Option<&'a mut Va
 ///   目标里的引用继续内联;`$ref` 的兄弟键(描述、约束)并入,同名键以兄弟为准;
 /// * 引用全部内联干净后删掉 `$defs` / `definitions`;
 /// * 解析不了的一律原样保留:外部 URI、指针找不到、循环引用、超出展开预算、嵌套
-///   超过 [`MAX_REF_DEPTH`]——此时定义表也留着,文档保持自洽。
+///   超过 `MAX_REF_DEPTH`——此时定义表也留着,文档保持自洽。
 ///
 /// 非对象的 schema(布尔 schema等)原样返回。
 pub fn normalize_tool_schema(schema: &Value) -> Value {

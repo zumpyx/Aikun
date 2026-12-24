@@ -3,8 +3,10 @@
 // 以前渠道表单里是一个逗号分隔的文本框,「获取模型列表」会用上游目录整表
 // 覆盖手工填写的清单。现在:
 // * 已选模型以标签展示,逐个 × 即删除;输入框可手动添加(逗号分隔多个);
-// * 「获取模型列表」拉到上游目录后弹出勾选窗,默认全选,取消勾选的就是
-//   这个渠道不对外提供的模型——给同一上游的不同账号只开部分模型靠这一步;
+// * 「获取模型列表」拉到上游目录后弹出勾选窗:渠道还没有模型时默认全选,取消
+//   勾选的就是这个渠道不对外提供的模型——给同一上游的不同账号只开部分模型靠这
+//   一步;渠道已经有清单时默认只勾现有的,目录里其余的不勾——用户删掉的模型
+//   不该因为打开勾选窗再点确定就回来(刷新账号信息同样不再改动清单);
 // * 手动添加但上游目录里没有的模型在勾选窗里标「手动」,不会被冲掉。
 // 库内保留各渠道自己的写法(大小写原样),对外统一小写由网关负责。
 import { useEffect, useMemo, useState } from 'react'
@@ -27,9 +29,13 @@ export function mergeModels(...lists: string[][]): string[] {
 }
 
 /**
- * 勾选弹窗:候选 = 手动项 + 上游目录。打开时默认全选(当前已选 ∪ 上游目录)
- * ——「一键获取」点完直接确定就是整表;取消勾选的即这个渠道不开放的模型。
+ * 打开勾选窗时默认勾上哪些:渠道还没有模型 → 全选(当前已选 ∪ 上游目录),
+ * 「一键获取」点完直接确定就是整表;已经有清单 → 只勾现有的,目录里其余的
+ * 不勾(那是用户没加或删掉的,要加回来得自己勾)。
  */
+const initialChecked = (selected: string[], fetched: string[]) =>
+  new Set(selected.length === 0 ? mergeModels(selected, fetched) : selected);
+
 export function ModelPickerDialog({ open, onOpenChange, fetched, selected, onConfirm, title = '选择模型' }: {
   open: boolean
   onOpenChange: (v: boolean) => void
@@ -40,16 +46,16 @@ export function ModelPickerDialog({ open, onOpenChange, fetched, selected, onCon
   onConfirm: (models: string[]) => void
   title?: string
 }) {
-  const [checked, setChecked] = useState<Set<string>>(() => new Set(mergeModels(selected, fetched)))
+  const [checked, setChecked] = useState<Set<string>>(() => initialChecked(selected, fetched))
   const [q, setQ] = useState('')
   const [add, setAdd] = useState('')
   // 本次会话里在弹窗内手动添加的模型
   const [tempManual, setTempManual] = useState<string[]>([])
-  // 每次打开按「当前已选 ∪ 上游目录」重置(关闭期间 selected 的变化只在下次
-  // 打开生效,避免边选边被父组件的更新覆盖)
+  // 每次打开按 initialChecked 重置(关闭期间 selected 的变化只在下次打开生效,
+  // 避免边选边被父组件的更新覆盖)
   useEffect(() => {
     if (!open) return
-    setChecked(new Set(mergeModels(selected, fetched)))
+    setChecked(initialChecked(selected, fetched))
     setTempManual([])
     setQ('')
     setAdd('')
@@ -182,7 +188,7 @@ export function ModelsEditor({ models, onChange, fetched, onFetch, fetching, can
       {models.length > 0 && (
         <div className="flex max-h-28 flex-wrap gap-1.5 overflow-y-auto rounded-md border border-border p-2">
           {models.map((m) => (
-            <span key={m} className="inline-flex items-center gap-1 rounded-full bg-primary/10 py-0.5 pl-2 pr-1 text-xs text-primary">
+            <span key={m} className="inline-flex items-center gap-1 rounded-full bg-primary/10 py-0.5 pl-2 pr-1 text-xs text-blue-700">
               <span className="break-all font-mono">{m}</span>
               <button type="button" aria-label={`移除 ${m}`} onClick={() => remove(m)} className="rounded-full px-1 hover:bg-primary/20">×</button>
             </span>
@@ -199,7 +205,7 @@ export function ModelsEditor({ models, onChange, fetched, onFetch, fetching, can
               addModels(add)
             }
           }}
-          placeholder="手动添加模型名(多个用逗号分隔),回车或点「添加」"
+          placeholder="手动添加模型,多个用逗号分隔"
         />
         <Button type="button" variant="outline" className="shrink-0" onClick={() => addModels(add)}>添加</Button>
       </div>

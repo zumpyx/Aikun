@@ -290,7 +290,7 @@ impl AdminProvidersService {
                             let svc = self.clone();
                             let row_id = row.id.clone();
                             tokio::spawn(async move {
-                                let _ = svc.admin_zcode_account_info(row_id.clone()).await;
+                                let _ = svc.admin_zcode_account_info_initial(row_id.clone()).await;
                                 let r = match svc.admin_zcode_claim_quota_sourced(row_id.clone(), "oauth").await {
                                     aikun_openapi::openapi::server::errors::AdminZcodeClaimQuotaResponse::Ok(r) => r,
                                     _ => {
@@ -379,9 +379,21 @@ impl AdminProvidersService {
     /// `POST /api/providers/{id}/zcode/account-info`——token 查上游
     /// (全部零消耗)聚合:balance(主数据源,失败即整体 502)+ 重置
     /// 次数 + 订阅/5h·周额度(需业务 token;子项失败降级 null,不阻断)。
-    /// 回填名称(仅自动生成名)与 note 摘要。
+    /// 只回填名称(仅自动生成名);**不动渠道的模型清单**——用户会手动删掉不想
+    /// 启用的模型,刷一下不该让它们回来(要同步上游目录走「获取模型」)。
     pub async fn admin_zcode_account_info(&self, id: String) -> AdminZcodeAccountInfoResponse {
-        self.fetch_zcode_account_info(id, true).await
+        self.fetch_zcode_account_info(id, AccountFetch::Refresh)
+            .await
+    }
+
+    /// 刚建好渠道后的第一次拉取(在线登录 / 批量添加 / 导入之后):回填名称,模型
+    /// 清单还空着就用上游目录填上(已经有内容的不动)。
+    pub async fn admin_zcode_account_info_initial(
+        &self,
+        id: String,
+    ) -> AdminZcodeAccountInfoResponse {
+        self.fetch_zcode_account_info(id, AccountFetch::Initial)
+            .await
     }
 
     /// 后台自动刷新:只更新账号信息/额度缓存,不改名称与渠道 `models`
@@ -390,13 +402,14 @@ impl AdminProvidersService {
         &self,
         id: String,
     ) -> AdminZcodeAccountInfoResponse {
-        self.fetch_zcode_account_info(id, false).await
+        self.fetch_zcode_account_info(id, AccountFetch::Silent)
+            .await
     }
 
     async fn fetch_zcode_account_info(
         &self,
         id: String,
-        sync_models: bool,
+        fetch: AccountFetch,
     ) -> AdminZcodeAccountInfoResponse {
         let row = match self.store.find_provider(&id).await {
             Ok(Some(r)) => r,
@@ -551,16 +564,15 @@ impl AdminProvidersService {
                 Vec::new()
             }
         };
-        // 目录拉取失败/为空时不要用 "[]" 覆盖渠道现有 models(会清空可用模型)。
-        let models_json = (!models.is_empty())
-            .then(|| serde_json::to_string(&models).unwrap_or_else(|_| "[]".into()));
         // 回填(2026-11-20 改版):**只回填名称**——列表名称即备注
         // (自由修改),自动生成名 zcode- 前缀才替换为账号标识;note 不再
         // 写摘要(仅保留 [国内] 归组标记,账号信息的持久化改走
-        // zcode_account 缓存侧表)。后台自动刷新(sync_models=false)只
-        // 刷新账号信息缓存,不改名称与渠道模型清单。
+        // zcode_account 缓存侧表)。后台自动刷新(Silent)渠道本身什么都不改。
+        // 模型清单只有刚建好渠道、清单还空着的第一次(Initial)才用上游目录填
+        // (目录拉取失败/为空时不写,免得清空可用模型):之后用户自己增删,
+        // 刷新账号信息不再动它——上游目录只进缓存,由界面提醒。
         let mut name_updated = false;
-        if sync_models {
+        if fetch.backfills_name() {
             let patch = super::ProviderPatch {
                 name: if row.name.trim().starts_with("zcode-") {
                     let picked = display.clone().or_else(|| account_id.clone());
@@ -571,7 +583,7 @@ impl AdminProvidersService {
                 } else {
                     None
                 },
-                models_json,
+                models_json: fetch.models_json(&row.models, &models),
                 ..Default::default()
             };
             let _ = self.store.update_provider(&id, &patch).await;
@@ -924,4 +936,84 @@ fn random_hex6() -> String {
         out.push(std::char::from_digit((x & 0xf) as u32, 16).unwrap_or('0'));
     }
     out
+}
+
+/// 拉取账号信息时对渠道本身的改动。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AccountFetch {
+    /// 刚建好渠道后的第一次:回填自动生成的名称;模型清单还空着就用上游目录填上
+    Initial,
+    /// 手动刷新、重新登录补凭证:只回填自动生成的名称
+    Refresh,
+    /// 后台自动刷新:渠道本身什么都不改
+    Silent,
+}
+
+impl AccountFetch {
+    /// 要不要回填自动生成的名称(zcode- 前缀)。
+    fn backfills_name(self) -> bool {
+        !matches!(self, Self::Silent)
+    }
+
+    /// 要写回渠道的模型清单(JSON 数组文本;None = 不写)。只在「第一次拉取且清单
+    /// 还空着」时写:用户会手动删掉不想启用的模型,刷新账号信息不该让它们回来;
+    /// 清单已有内容(建渠道时手填的也算)、上游目录为空都不写。
+    fn models_json(self, current: &str, upstream: &[String]) -> Option<String> {
+        let empty = serde_json::from_str::<Vec<String>>(current)
+            .map(|m| m.is_empty())
+            .unwrap_or(true);
+        (self == Self::Initial && empty && !upstream.is_empty())
+            .then(|| serde_json::to_string(upstream).unwrap_or_else(|_| "[]".into()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AccountFetch;
+
+    /// 模型清单只在刚建好渠道、清单还空着的那一次写回;刷新(手动/后台)都不动,
+    /// 建渠道时手填的清单也不动,目录为空不写。
+    #[test]
+    fn account_fetch_fills_models_only_for_an_empty_list_on_first_fetch() {
+        let catalog = ["glm-5.4".to_string(), "glm-5.4-air".to_string()];
+        assert_eq!(
+            AccountFetch::Initial.models_json("[]", &catalog).as_deref(),
+            Some(r#"["glm-5.4","glm-5.4-air"]"#),
+            "第一次拉取:空清单用上游目录填"
+        );
+        assert_eq!(
+            AccountFetch::Initial.models_json(r#"["mine"]"#, &catalog),
+            None,
+            "第一次拉取:建渠道时手填的清单不动"
+        );
+        assert_eq!(
+            AccountFetch::Initial.models_json("[]", &[]),
+            None,
+            "目录为空不写"
+        );
+        assert_eq!(
+            AccountFetch::Refresh.models_json("[]", &catalog),
+            None,
+            "手动刷新:空清单也不填"
+        );
+        assert_eq!(
+            AccountFetch::Refresh.models_json(r#"["glm-5.4"]"#, &catalog),
+            None,
+            "手动刷新:用户删过的清单不动"
+        );
+        assert_eq!(
+            AccountFetch::Silent.models_json("[]", &catalog),
+            None,
+            "后台刷新不填"
+        );
+        assert!(
+            AccountFetch::Initial
+                .models_json("not json", &catalog)
+                .is_some(),
+            "清单读不出来按空处理"
+        );
+        assert!(AccountFetch::Initial.backfills_name());
+        assert!(AccountFetch::Refresh.backfills_name());
+        assert!(!AccountFetch::Silent.backfills_name());
+    }
 }

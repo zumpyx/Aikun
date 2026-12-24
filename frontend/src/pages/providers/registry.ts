@@ -13,7 +13,6 @@ export interface BuiltinDef {
   kind: string
   /** 区块标题 */
   label: string
-  desc: string
   /** 建渠道时的名称(批量时服务端追加 -01、-02…) */
   name: string
   website_url: string
@@ -50,7 +49,6 @@ export const ZCODE_CN: BuiltinDef = {
   id: 'zcode-cn',
   kind: 'zcode',
   label: 'ZCode（国内）',
-  desc: 'GLM Coding Plan·国内(智谱 BigModel)订阅:在线登录或粘贴客户端 JWT;支持闲时额度领取',
   name: 'ZCode 订阅·国内',
   website_url: 'https://bigmodel.cn',
   docs_url: 'https://bigmodel.cn/glm-coding',
@@ -59,7 +57,7 @@ export const ZCODE_CN: BuiltinDef = {
   openai_base_url: 'https://zcode.z.ai',
   anthropic_base_url: 'https://zcode.z.ai',
   keyPlaceholder: 'ZCode 客户端 JWT(智谱 BigModel 国内账号),每行一个',
-  hint: '国内版客户端(「连接 BigModel」登录)复制 JWT;推荐改用「在线登录」一键授权。API 同样走 zcode.z.ai(实测国内域 API 不可用),凭证与国际 z.ai 互不通用。',
+  hint: '国内版客户端(「连接 BigModel」登录)的 JWT;推荐用「在线登录」。凭证与国际站 z.ai 互不通用。',
   note: '[国内] 手动添加',
   batchKeys: true,
   onlineLogin: 'zcode',
@@ -71,7 +69,6 @@ export const MINIMAX_CN: BuiltinDef = {
   id: 'minimax-code-cn',
   kind: 'minimax-code',
   label: 'MiniMax Code（国内）',
-  desc: 'MiniMax Code·国内订阅:在线登录或粘贴 OAuth refresh token,凭据自动续期',
   name: 'CN-MiniMax-Code',
   website_url: 'https://agent.minimax.cn',
   docs_url: 'https://github.com/MiniMax-AI/minimax-code',
@@ -80,7 +77,7 @@ export const MINIMAX_CN: BuiltinDef = {
   openai_base_url: 'https://agent.minimax.cn/mavis/api/v1/llm/v1',
   anthropic_base_url: 'https://agent.minimax.cn/mavis/api/v1/llm/v1',
   keyPlaceholder: 'MiniMax Code 的 OAuth refresh token,每行一个',
-  hint: '国内官方端点 agent.minimax.cn。网关用 refresh token 自动换取并续期 access token(只填 access token 会过期);协议选 Anthropic。',
+  hint: '会自动续期,不要填 access token。',
   note: '[国内] 手动添加',
   defaultModels: ['MiniMax-M3', 'MiniMax-M3.1-Flash', 'MiniMax-M2.7', 'MiniMax-M2.7-highspeed'],
   batchKeys: true,
@@ -92,7 +89,6 @@ export const KIMI_CN: BuiltinDef = {
   id: 'kimi-code-cn',
   kind: 'kimi-code',
   label: 'Kimi Code（国内）',
-  desc: 'Kimi Code·国内订阅:在线登录或粘贴 OAuth refresh token;一律直连',
   name: 'Kimi Code 订阅·国内',
   website_url: 'https://www.kimi.com/code',
   docs_url: 'https://www.kimi.com/code/docs/en/index.html',
@@ -101,7 +97,7 @@ export const KIMI_CN: BuiltinDef = {
   openai_base_url: 'https://api.kimi.com/coding/v1',
   anthropic_base_url: 'https://api.kimi.com/coding/v1',
   keyPlaceholder: 'Kimi Code 的 OAuth refresh token,每行一个',
-  hint: '国内站 api.kimi.com,一律直连(不读环境变量代理,选了代理也会被忽略)。API Key 填 OAuth refresh token,access token 由网关自动换发;协议默认 Anthropic(也支持 OpenAI)。凭证不要与官方 Kimi Code CLI 共用——refresh token 单次轮换,共用会互踢。',
+  hint: '凭证不要与官方 Kimi Code CLI 共用,会互相踢下线。',
   // [国内] 前缀是网关判定国内账号的依据之一(与 isCnKimi 同口径),不能丢。
   note: '[国内] 手动添加',
   defaultModels: ['kimi-for-coding', 'k3', 'k3-256k', 'k3.1-pro', 'kimi-for-coding-highspeed', 'k3.1-pro-highspeed'],
@@ -109,14 +105,13 @@ export const KIMI_CN: BuiltinDef = {
   onlineLogin: 'kimi',
   proxyIgnored: true,
   credentialLabel: 'OAuth refresh token',
-  loginNote: '在打开的 kimi.com 页面用国内账号授权;登录与之后的上游请求一律直连。凭证不要与官方 Kimi Code CLI 共用(refresh token 轮换会互踢)。',
+  loginNote: '在打开的 kimi.com 页面用国内账号授权。凭证不要与官方 Kimi Code CLI 共用。',
 }
 
 export const GROK_BUILD: BuiltinDef = {
   id: 'grok-build',
   kind: 'grok-build',
   label: 'Grok Build',
-  desc: 'xAI Grok Build·订阅渠道:在线登录或粘贴 OAuth refresh token;默认经 7897 代理出网',
   name: 'Grok Build 订阅',
   website_url: 'https://grok.com',
   docs_url: 'https://github.com/xai-org/grok-build',
@@ -125,7 +120,7 @@ export const GROK_BUILD: BuiltinDef = {
   openai_base_url: 'https://cli-chat-proxy.grok.com/v1',
   anthropic_base_url: 'https://cli-chat-proxy.grok.com/v1',
   keyPlaceholder: 'Grok Build 的 OAuth refresh token,每行一个',
-  hint: '需 SuperGrok 或 X Premium+ 订阅。上游 cli-chat-proxy.grok.com,OpenAI / Anthropic / Responses 三种协议都支持;API Key 填 OAuth refresh token,access token 由网关自动换发。登录与上游请求默认走出网代理。凭证不要与官方 Grok CLI 共用——refresh token 每次刷新都轮换,共用会互踢。',
+  hint: '需 SuperGrok 或 X Premium+ 订阅。凭证不要与官方 Grok CLI 共用,会互相踢下线。',
   // 模型留空时的兜底:与适配器 GrokBuildAdapter 的 DEFAULT_MODELS 保持一致(后端拉不到
   // 目录时用的也是这份);建好后在「详情」里点「获取模型」会被上游真实目录覆盖。
   defaultModels: ['grok-4.6', 'grok-4.5', 'grok-4', 'grok-4.3', 'grok-3', 'grok-composer-2.5-fast'],
@@ -133,14 +128,13 @@ export const GROK_BUILD: BuiltinDef = {
   onlineLogin: 'grok',
   defaultProxy: 'http://127.0.0.1:7897',
   credentialLabel: 'OAuth refresh token',
-  loginNote: '需 SuperGrok 或 X Premium+ 订阅;在打开的 x.ai 页面授权。凭证不要与官方 Grok CLI 共用(refresh token 轮换会互踢)。',
+  loginNote: '需 SuperGrok 或 X Premium+ 订阅。在打开的 x.ai 页面授权;凭证不要与官方 Grok CLI 共用。',
 }
 
 export const WORKBUDDY_CN: BuiltinDef = {
   id: 'workbuddy',
   kind: 'workbuddy',
   label: 'WorkBuddy（国内）',
-  desc: '腾讯 WorkBuddy / CodeBuddy：在线登录；个人号签到、连登、猫猫旅行',
   name: 'WorkBuddy 订阅·国内',
   website_url: 'https://www.workbuddy.cn',
   docs_url: 'https://www.workbuddy.cn',
@@ -149,20 +143,19 @@ export const WORKBUDDY_CN: BuiltinDef = {
   openai_base_url: 'https://www.workbuddy.cn',
   anthropic_base_url: '',
   keyPlaceholder: 'WorkBuddy refresh token，每行一个',
-  hint: '只接国内站 www.workbuddy.cn。推荐在线登录。手填时 API Key 填 refresh token，不要填 access token。企业号和静态 Key 可以对话，但没有个人活动。',
+  hint: '推荐在线登录。手填时填 refresh token,不要填 access token。',
   note: '[国内] 手动添加',
   defaultModels: ['deepseek-v4.1-flash', 'glm-5.3', 'glm-5.2', 'kimi-k3', 'hy4-preview', 'minimax-m3'],
   batchKeys: true,
   onlineLogin: 'workbuddy',
   credentialLabel: 'refresh token',
-  loginNote: '在打开的腾讯页面用国内账号授权。授权成功后渠道保存 refresh token，access token 由网关续期。',
+  loginNote: '在打开的腾讯页面用国内账号授权。',
 }
 
 export const QODER_CN: BuiltinDef = {
   id: 'qoder',
   kind: 'qoder',
   label: 'Qoder（国内）',
-  desc: 'Qoder 国内订阅：在线登录或粘贴 drt- / pt-；只领取已可领的活动',
   name: 'Qoder 订阅·国内',
   website_url: 'https://qoder.com.cn',
   docs_url: 'https://qoder.com.cn',
@@ -171,20 +164,19 @@ export const QODER_CN: BuiltinDef = {
   openai_base_url: 'https://gateway.qoder.com.cn',
   anthropic_base_url: '',
   keyPlaceholder: 'drt- 开头的 refresh token，或 pt- 个人令牌，每行一个',
-  hint: '只接国内站 qoder.com.cn。推荐在线登录。手填 drt- refresh token 或 pt- 个人令牌。网关不代做桌面任务，只领取已经可领的积分、兑换码和 Pro 包。',
+  hint: '推荐在线登录。手填时用 drt- 开头的 refresh token 或 pt- 个人令牌。',
   note: '[国内] 手动添加',
   defaultModels: ['Qwen3.8-Max', 'Qwen3.7-Max', 'DeepSeek-V4-Pro', 'GLM-5.3', 'Kimi-K3', 'Auto'],
   batchKeys: true,
   onlineLogin: 'qoder',
   credentialLabel: 'refresh token 或 PAT',
-  loginNote: '在打开的 qoder.com.cn 页面授权。国际站 qoder.com 不能用这个入口。',
+  loginNote: '在打开的 qoder.com.cn 页面授权(国际站账号不适用)。',
 }
 
 export const DEEPSEEK: BuiltinDef = {
   id: 'deepseek',
   kind: 'deepseek',
   label: 'DeepSeek',
-  desc: 'DeepSeek 官方:填 API Key,模型列表与余额自动从官方获取',
   name: 'DeepSeek',
   website_url: 'https://platform.deepseek.com',
   docs_url: 'https://api-docs.deepseek.com/zh-cn/',
@@ -193,7 +185,7 @@ export const DEEPSEEK: BuiltinDef = {
   openai_base_url: 'https://api.deepseek.com',
   anthropic_base_url: '',
   keyPlaceholder: 'DeepSeek API Key',
-  hint: '对话与模型列表都走 https://api.deepseek.com(不带 /v1),协议和地址由适配器决定。',
+  hint: '模型列表与余额自动从官方获取。',
   balance_url: 'https://api.deepseek.com/user/balance',
 }
 
@@ -209,7 +201,7 @@ export const OAUTH_MANAGED_KINDS: readonly string[] = ['grok-build', 'kimi-code'
 export const isOAuthManaged = (kind?: string | null) => OAUTH_MANAGED_KINDS.includes((kind ?? '').trim())
 
 /** 待接入的内置应用。国内 WorkBuddy / Qoder 已开放，这里先留空。 */
-export const COMING_SOON: readonly { id: string; label: string; hint: string }[] = []
+export const COMING_SOON: readonly { id: string; label: string }[] = []
 
 /** 通用表单的常用地址:点一下填好协议 / Base URL / 名称,字段仍可改。 */
 export interface QuickFill {

@@ -4,6 +4,7 @@ import { useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { api, errMsg, type Page } from '@/lib/api'
 import { fmtCost, fmtPrice, fmtTime, roundTo } from '@/lib/utils'
+import { onPageMuted } from '@/lib/ui'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
@@ -63,9 +64,9 @@ function PriceModal({ open, onOpenChange, editing }: { open: boolean; onOpenChan
       <DialogContent title={editing ? '编辑价格' : '添加价格'}>
         <form className="space-y-3.5" onSubmit={(e) => { e.preventDefault(); void save() }}>
           <div className="space-y-1.5"><Label>模型</Label><Input value={model} onChange={(e) => setModel(e.target.value)} placeholder="gpt-4 或 gpt-*" /></div>
-          <div className="space-y-1.5"><Label>输入价(元/1M tokens,最多 1 位小数)</Label><Input type="number" min={0} step="0.1" value={prompt} onChange={(e) => setPrompt(e.target.value)} /></div>
-          <div className="space-y-1.5"><Label>输出价(元/1M tokens,最多 1 位小数)</Label><Input type="number" min={0} step="0.1" value={completion} onChange={(e) => setCompletion(e.target.value)} /></div>
-          <div className="space-y-1.5"><Label>缓存价(元/1M tokens,留空按输入价)</Label><Input type="number" min={0} step="0.1" value={cached} onChange={(e) => setCached(e.target.value)} /></div>
+          <div className="space-y-1.5"><Label title="最多 1 位小数">输入价(元/1M tokens)</Label><Input type="number" min={0} step="0.1" value={prompt} onChange={(e) => setPrompt(e.target.value)} /></div>
+          <div className="space-y-1.5"><Label title="最多 1 位小数">输出价(元/1M tokens)</Label><Input type="number" min={0} step="0.1" value={completion} onChange={(e) => setCompletion(e.target.value)} /></div>
+          <div className="space-y-1.5"><Label title="留空按输入价">缓存价(元/1M tokens)</Label><Input type="number" min={0} step="0.1" value={cached} onChange={(e) => setCached(e.target.value)} /></div>
           <div className="flex justify-end gap-2 pt-2">
             <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>取消</Button>
             <Button type="submit" disabled={busy}>{editing ? '保存' : '创建'}</Button>
@@ -104,12 +105,9 @@ export default function Billing() {
   return (
     <div className="space-y-4">
       <div className="flex items-center justify-between">
-        <div>
-          <h2 className="text-xl font-bold">计费</h2>
-          <p className="text-sm text-muted-foreground">模型价格与调账记录,价格单位为每 1M tokens(元)</p>
-        </div>
+        <h2 className="text-xl font-bold">计费</h2>
         <div className="flex items-center gap-3.5">
-          <label className="flex cursor-pointer select-none items-center gap-1.5 text-xs text-muted-foreground">
+          <label className={`flex cursor-pointer select-none items-center gap-1.5 text-xs leading-relaxed ${onPageMuted}`}>
             <input type="checkbox" checked={showAll} onChange={(e) => setShowAll(e.target.checked)} /> 显示全部价格
           </label>
           <Button onClick={() => setModal({ open: true, editing: null })}>+ 添加价格</Button>
@@ -171,7 +169,7 @@ export default function Billing() {
                   <TR key={t.id}>
                     <TD className="text-xs text-muted-foreground">{fmtTime(t.created_at)}</TD>
                     <TD><strong>{t.username || t.user_id}</strong></TD>
-                    <TD className={t.amount >= 0 ? 'text-emerald-600' : 'text-destructive'}>{t.amount >= 0 ? '+' : ''}{fmtCost(t.amount)}</TD>
+                    <TD className={t.amount >= 0 ? 'text-emerald-700' : 'text-destructive'}>{t.amount >= 0 ? '+' : ''}{fmtCost(t.amount)}</TD>
                     <TD>{fmtCost(t.balance_after)}</TD>
                     <TD><Badge tone={t.kind === 'recharge' ? 'success' : 'muted'}>{t.kind === 'recharge' ? '充值' : '调整'}</Badge></TD>
                     <TD className="text-xs">{t.note || <span className="text-muted-foreground">-</span>}</TD>

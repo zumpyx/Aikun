@@ -1743,9 +1743,9 @@ async fn g5_device_login_creates_channel_and_honors_init_proxy() {
 }
 
 /// G6:账号信息返回三节(identity / subscription 出自同一个 /user、billing、models),
-/// 模型写回渠道;某一节失败只影响自己那一节。
+/// 上游目录只进缓存、**不写回渠道的模型清单**;某一节失败只影响自己那一节。
 #[tokio::test]
-async fn g6_account_info_returns_three_sections_and_writes_models_back() {
+async fn g6_account_info_returns_three_sections_and_keeps_channel_models() {
     let mock = Mock::start().await;
     let app = spawn_app(&mock, None).await;
     let base = format!("{}/v1", mock.base);
@@ -1794,9 +1794,14 @@ async fn g6_account_info_returns_three_sections_and_writes_models_back() {
     }
     assert_refresh_token_stays_on_token_endpoint(&mock.requests(), &["refresh-0", "refresh-1"]);
 
-    // 模型写回渠道
+    // 上游目录只进账号信息缓存,不写回渠道:模型清单由用户自己管(删掉的不该
+    // 刷一下就回来),要同步走「获取模型」勾选
     let p = app.provider(&pid).await;
-    assert_eq!(p["models"], json!(GROK_MODELS), "{p}");
+    assert_eq!(
+        p["models"],
+        json!(["grok-stale"]),
+        "手动刷新不改渠道模型清单:{p}"
+    );
 
     // 某一节失败只影响自己那一节
     mock.on(
@@ -2196,7 +2201,7 @@ async fn k1_kimi_exchange_sends_honest_identity_headers() {
 }
 
 /// K2:`/usages` 新旧两种上游形态 → `account-info.usage` 的四个窗口;新版附带的钱包
-/// 摘要一并解析,旧版没有钱包不算失败;模型写回渠道。
+/// 摘要一并解析,旧版没有钱包不算失败;上游模型目录只进缓存,不写回渠道。
 #[tokio::test]
 async fn k2_usages_new_and_legacy_shapes_map_to_usage() {
     let mock = Mock::start().await;
@@ -2272,9 +2277,13 @@ async fn k2_usages_new_and_legacy_shapes_map_to_usage() {
     }
     assert_refresh_token_stays_on_token_endpoint(&mock.requests(), &["refresh-0", "refresh-1"]);
 
-    // 模型写回渠道
+    // 模型不写回渠道:清单是用户自己管的,刷新账号信息只更新缓存里的目录
     let p = app.provider(&pid).await;
-    assert_eq!(p["models"], json!(KIMI_MODELS), "{p}");
+    assert_eq!(
+        p["models"],
+        json!(["kimi-for-coding"]),
+        "手动刷新不改渠道模型清单:{p}"
+    );
 }
 
 /// K3:国内站在线登录 → 渠道备注带 `[国内]`、地址是官方的 `api.kimi.com/coding/v1`、
@@ -2624,6 +2633,22 @@ async fn m1_minimax_login_stores_refresh_token_and_chat_sends_access_token() {
             ),
         ],
     );
+    // 登录成功后的首拉目录:描述 → 目录 JSON(AIKUN_LOGIN_INITIAL_FETCH_BASE 把
+    // 这一步指到了模拟服务)
+    mock.on(
+        "/mavis/api/v1/models-dev/catalog",
+        vec![Step::once(
+            200,
+            json!({"catalog_url": format!("{}/catalog.json", mock.base)}),
+        )],
+    );
+    mock.on(
+        "/catalog.json",
+        vec![Step::once(
+            200,
+            json!({"minimax": {"models": {"MiniMax-M9": {}, "MiniMax-M9.1": {}}}}),
+        )],
+    );
 
     // init:设备码请求的表单与官方 minimax-code 一致
     let init = admin_post(
@@ -2694,9 +2719,14 @@ async fn m1_minimax_login_stores_refresh_token_and_chat_sends_access_token() {
     assert_eq!(row["channel_kind"], "minimax-code", "{row}");
     assert_eq!(row["default_protocol"], "anthropic");
     assert!(row.get("api_key").is_none(), "api_key 永不出参:{row}");
+    assert_eq!(
+        row["models"],
+        json!(["MiniMax-M9", "MiniMax-M9.1"]),
+        "登录成功后用设备码流程给的 access token 首拉一次上游目录,填进模型清单:{row}"
+    );
 
-    // 地址指到模拟服务(登录建出的渠道地址是官方常量),补上模型清单(登录建出的
-    // 渠道清单为空,真实流程由「获取账号信息」从官方目录回填)
+    // 地址指到模拟服务(登录建出的渠道地址是官方常量),换成下面对话要用的模型。
+    // 刷新账号信息不再改动模型清单:之后要同步上游目录走「获取模型」。
     point_channel_at(&app, &jwt, &pid, &mock.base).await;
     let patched = app
         .client()
@@ -3475,11 +3505,24 @@ async fn w7_admin_surface_benefits_models_and_activity_switch() {
         mock.since(mark)
     );
 
-    // 自动活动开关:默认开,可关可开
+    // 自动活动排程:默认开、北京时间 9:00、抖动 300 秒;可关可开,时刻与抖动可改,
+    // 越界的值收进合法范围。保存是整份覆盖(只传开关时时刻与抖动回到默认)。
+    let default = json!({"enabled": true, "hour": 9, "minute": 0, "jitter_secs": 300});
+    let got = app.admin_get("/api/settings/workbuddy-activities").await;
+    assert_eq!(got["enabled"], true, "默认开:{got}");
     assert_eq!(
-        app.admin_get("/api/settings/workbuddy-activities").await["enabled"],
-        true,
-        "默认开"
+        (
+            got["hour"].as_u64(),
+            got["minute"].as_u64(),
+            got["jitter_secs"].as_u64()
+        ),
+        (Some(9), Some(0), Some(300)),
+        "默认 9:00、抖动 300 秒:{got}"
+    );
+    assert_eq!(
+        got["last_runs"]["benefits"],
+        Value::Null,
+        "进程刚起,还没自动跑过:{got}"
     );
     let saved = admin_post(
         &app,
@@ -3488,24 +3531,39 @@ async fn w7_admin_surface_benefits_models_and_activity_switch() {
         json!({"enabled": false}),
     )
     .await;
-    assert_eq!(saved, json!({"enabled": false}));
+    assert_eq!(
+        saved,
+        json!({"enabled": false, "hour": 9, "minute": 0, "jitter_secs": 300}),
+        "{saved}"
+    );
     assert_eq!(
         app.admin_get("/api/settings/workbuddy-activities").await["enabled"],
         false
     );
-    admin_post(
+    let saved = admin_post(
         &app,
         &jwt,
         "/api/settings/workbuddy-activities",
-        json!({"enabled": true}),
+        json!({"enabled": true, "hour": 25, "minute": 70, "jitter_secs": 99_999}),
     )
     .await;
     assert_eq!(
-        app.admin_get("/api/settings/workbuddy-activities").await["enabled"],
-        true
+        saved,
+        json!({"enabled": true, "hour": 23, "minute": 59, "jitter_secs": 3600}),
+        "越界的时刻与抖动收进范围:{saved}"
     );
+    let got = app.admin_get("/api/settings/workbuddy-activities").await;
+    assert_eq!(
+        (
+            got["enabled"].as_bool(),
+            got["hour"].as_u64(),
+            got["jitter_secs"].as_u64()
+        ),
+        (Some(true), Some(23), Some(3600)),
+        "{got}"
+    );
+    admin_post(&app, &jwt, "/api/settings/workbuddy-activities", default).await;
 }
-
 // ---------- Qoder(国内) ----------
 
 /// Q1:国内站在线登录(PKCE)。init 返回的授权链接带 S256 challenge;poll 用与它配对

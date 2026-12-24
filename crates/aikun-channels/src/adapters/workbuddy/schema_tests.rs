@@ -186,10 +186,16 @@ fn type_keyword_is_repaired() {
 
 #[test]
 fn pattern_with_surrogate_escape_is_dropped() {
+    // 高代理(D800–DBFF)与低代理(DC00–DFFF)都算
     for pattern in [
         "^[^\\uD800-\\uDFFF]*$",
         "^[^\\ud800-\\udfff]*$",
         "^[^\\uDaBf-\\uDFFF]*$",
+        "^[^\\uDC00]*$",
+        "^[^\\udC1e-\\udFfF]*$",
+        "^[^\\uDEAD]*$",
+        "^[^\\uDFff]*$",
+        "prefix\\uDBFFsuffix",
     ] {
         assert_eq!(
             normalized(json!({"pattern": pattern, "minLength": 1})),
@@ -199,7 +205,9 @@ fn pattern_with_surrogate_escape_is_dropped() {
     }
     for pattern in [
         "^[^\\uD7FF]*$",
+        "^[^\\uD80]*$", // 只有三位:不是 \uXXXX
         "^[^\\uE000]*$",
+        "^[^\\u8FFF]*$",
         "\\d+",
         "\\u0000",
         "\\x00",

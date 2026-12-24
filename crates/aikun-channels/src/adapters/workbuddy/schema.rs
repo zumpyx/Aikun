@@ -348,15 +348,17 @@ fn drop_surrogate_pattern(schema: &mut Map<String, Value>) {
     }
 }
 
-/// `\u` + 四位十六进制,头两位落在 D800–DFFF(十六进制大小写都算)。
+/// `\u` + 四位十六进制,头两位落在 D800–DFFF(高低代理都算;十六进制大小写都算)。
 fn has_surrogate_escape(pattern: &str) -> bool {
     let b = pattern.as_bytes();
     (0..b.len().saturating_sub(5))
         .filter(|&i| b[i] == b'\\' && (b[i + 1] | 0x20) == b'u')
         .any(|i| {
             let hex = &b[i + 2..i + 6];
+            // 第二位的 8–F(D80x–DFxx);A–F 大小写都认。
             matches!(hex[0] | 0x20, b'd')
-                && matches!(hex[1] | 0x20, b'8' | b'9' | b'a' | b'b')
+                && hex[1].is_ascii_hexdigit()
+                && (hex[1] | 0x20) >= b'8'
                 && hex[2..4].iter().all(u8::is_ascii_hexdigit)
         })
 }

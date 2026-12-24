@@ -1190,7 +1190,7 @@ impl AdminProvidersService {
                             let svc = self.clone();
                             let id = row.id.clone();
                             tokio::spawn(async move {
-                                let _ = svc.admin_zcode_account_info(id).await;
+                                let _ = svc.admin_zcode_account_info_initial(id).await;
                             });
                         }
                         created.push(row);
@@ -1782,7 +1782,7 @@ impl AdminProvidersService {
                             let svc = self.clone();
                             let id = row.id.clone();
                             tokio::spawn(async move {
-                                let _ = svc.admin_zcode_account_info(id).await;
+                                let _ = svc.admin_zcode_account_info_initial(id).await;
                             });
                         }
                         imported += 1;

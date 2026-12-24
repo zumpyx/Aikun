@@ -422,6 +422,8 @@ pub trait UserApi: Send + Sync + 'static {
         &self,
         limit: ::std::option::Option<i64>,
         offset: ::std::option::Option<i64>,
+        provider_id: ::std::option::Option<String>,
+        q: ::std::option::Option<String>,
         model: ::std::option::Option<String>,
         success: ::std::option::Option<ListLogsSuccess>,
         user_id: ::std::option::Option<String>,
@@ -433,6 +435,8 @@ pub trait UserApi: Send + Sync + 'static {
     /// `GET /api/logs/stats`
     async fn get_log_stats(
         &self,
+        provider_id: ::std::option::Option<String>,
+        q: ::std::option::Option<String>,
         model: ::std::option::Option<String>,
         success: ::std::option::Option<GetLogStatsSuccess>,
         user_id: ::std::option::Option<String>,

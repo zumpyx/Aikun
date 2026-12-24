@@ -77,8 +77,8 @@ function KeyModal({ open, onOpenChange, editing, onCreated }: { open: boolean; o
       <DialogContent title={editing ? '编辑密钥' : '创建密钥'}>
         <form className="space-y-3.5" onSubmit={(e) => { e.preventDefault(); void save() }}>
           <div className="space-y-1.5"><Label>名称</Label><Input value={name} onChange={(e) => setName(e.target.value)} placeholder="例如: 我的应用" /></div>
-          <div className="space-y-1.5"><Label>过期时间（留空永不过期）</Label><Input type="datetime-local" value={expires} onChange={(e) => setExpires(e.target.value)} /></div>
-          <div className="space-y-1.5"><Label>模型限制（逗号分隔，留空不限制）</Label><Input value={models} onChange={(e) => setModels(e.target.value)} placeholder="gpt-4, claude-*" /></div>
+          <div className="space-y-1.5"><Label title="留空永不过期">过期时间</Label><Input type="datetime-local" value={expires} onChange={(e) => setExpires(e.target.value)} /></div>
+          <div className="space-y-1.5"><Label title="逗号分隔,留空不限制">模型限制</Label><Input value={models} onChange={(e) => setModels(e.target.value)} placeholder="gpt-4, claude-*" /></div>
           <div className="grid grid-cols-3 gap-3">
             <div className="space-y-1.5"><Label>每分钟请求上限</Label><Input type="number" min={0} step={1} value={rpm} onChange={(e) => setRpm(e.target.value)} /></div>
             <div className="space-y-1.5"><Label>每日 Token 额度</Label><Input type="number" min={0} step={1} value={quota} onChange={(e) => setQuota(e.target.value)} /></div>
@@ -122,10 +122,7 @@ export default function Keys() {
   return (
     <div className="space-y-4">
       <div className="flex items-center justify-between">
-        <div>
-          <h2 className="text-xl font-bold">API 密钥</h2>
-          <p className="text-sm text-muted-foreground">创建和管理访问密钥，密钥可直接用于 /v1/* 接口调用</p>
-        </div>
+        <h2 className="text-xl font-bold">API 密钥</h2>
         <Button onClick={() => setModal({ open: true, editing: null })}>+ 创建密钥</Button>
       </div>
       {modal.open && <KeyModal open={modal.open} onOpenChange={(v) => setModal({ open: v, editing: null })} editing={modal.editing} onCreated={setCreatedKey} />}
@@ -133,7 +130,7 @@ export default function Keys() {
       <Card>
         <CardContent className="p-0">
           {data.length === 0 ? (
-            <div className="py-10 text-center text-sm text-muted-foreground">暂无密钥，点击上方创建</div>
+            <div className="py-10 text-center text-sm text-muted-foreground">暂无密钥,点「创建密钥」添加</div>
           ) : (
             <Table>
               <THead><TR><TH>名称</TH><TH>密钥</TH><TH>状态</TH><TH>模型限制</TH><TH>限额</TH><TH>过期时间</TH><TH>最后使用</TH><TH>操作</TH></TR></THead>
@@ -148,7 +145,7 @@ export default function Keys() {
                     <TR key={k.id}>
                       <TD><strong>{k.name || '-'}</strong></TD>
                       <TD>
-                        <button className="font-mono text-xs text-muted-foreground hover:text-foreground" onClick={() => copyText(k.key, (m) => sonnerToast.success(m))} title="点击复制">
+                        <button className="whitespace-nowrap font-mono text-xs text-muted-foreground hover:text-foreground" onClick={() => copyText(k.key, (m) => sonnerToast.success(m))} title="点击复制">
                           {k.key}
                         </button>
                       </TD>
@@ -184,7 +181,7 @@ function CreatedKeyModal({ apiKey, onClose }: { apiKey: string; onClose: () => v
       <DialogContent title="密钥已创建">
         <div className="space-y-3.5">
           <p className="rounded-md border border-amber-200 bg-amber-50 p-2.5 text-xs text-amber-800">
-            ⚠ 完整密钥仅显示这一次,关闭后列表只显示掩码(sk-**** 后 4 位)——请立即复制保存。
+            完整密钥仅显示这一次,请立即复制保存。
           </p>
           <KeyCopyBox apiKey={apiKey} />
           <div className="flex justify-end gap-2">
@@ -215,7 +212,7 @@ function KeyCopyBox({ apiKey }: { apiKey: string }) {
         className="w-full resize-none rounded-md border bg-muted p-3 text-center font-mono text-sm break-all"
       />
       <div className="flex items-center justify-between">
-        <span className="text-[11px] text-muted-foreground">已全选——直接按 Ctrl/Cmd+C 复制,或点右侧按钮</span>
+        <span className="text-xs text-muted-foreground">已全选,按 Ctrl/Cmd+C 复制</span>
         <Button size="sm" onClick={() => copyText(apiKey, (m) => sonnerToast.success(m))}>复制密钥</Button>
       </div>
     </div>

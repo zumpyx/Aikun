@@ -27,6 +27,8 @@
 //!   由同一查询条件求和拆出;
 //! * 30 天日序列缺日补零(图表完整序列);top_models 按请求数排序
 //!   LIMIT 8;
+//! * `overview`(面板运营总览)是明细口径的补充聚合:今日 / 昨日同一时刻之前 /
+//!   近 24 小时三个窗口,查询失败时字段缺省而不是整个接口失败;
 //! * 全局计数是全系统总量(api_keys / users / providers)+ 今日请求数。
 
 use std::sync::Arc;
@@ -78,6 +80,11 @@ pub trait StatsStore: Send + Sync + 'static {
     /// top 模型;日期口径 `substr(created_at, 1, 10)`,UTC)。
     /// `Err(())` 与 AuthStore/UserStore 同口径:存储不可用,细节只进日志。
     async fn usage_snapshot(&self) -> Result<UsageSnapshot, ()>;
+
+    /// 面板运营总览(`UsageStats.overview`):今日 / 昨日同一时刻之前 / 近 24 小时三个
+    /// 窗口的合计,今日分时与每分钟峰值,近 24 小时各渠道 / 模型 / 失败分布。数值
+    /// 换算(成功率百分数、延迟取整、micro 元 → 元)在装配层做。
+    async fn usage_overview(&self) -> Result<UsageStatsOverview, ()>;
 
     /// 全局计数快照:`(SELECT COUNT(*) FROM api_keys) / users / providers
     /// + request_logs 中今日行数(substr 前缀 = date('now'))`。
@@ -151,7 +158,17 @@ impl AdminStatsService {
             })
             .collect();
 
+        // 运营总览:这组聚合出错不影响上面的基础用量——字段缺省,只留痕。
+        let overview = match self.store.usage_overview().await {
+            Ok(o) => Some(o),
+            Err(()) => {
+                tracing::error!("admin_get_usage_stats: overview store unavailable");
+                None
+            }
+        };
+
         AdminGetUsageStatsResponse::Ok(UsageStats {
+            overview,
             daily,
             month: UsageStatsMonth {
                 requests: Some(snap.month.0),

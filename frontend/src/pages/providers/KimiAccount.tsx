@@ -1,13 +1,15 @@
-// Kimi Code 账号面板:昵称 / 区域 / 档位、5 小时与周与月额度(used_ratio)+ 重置时间、
-// 钱包摘要、模型。数据来自 POST /api/providers/{id}/kimi/account-info(契约:
+// Kimi Code 账号面板:账号(昵称 / 区域 / 档位)、额度(5 小时 / 周 / 月窗口的已用比例与重置
+// 时间)、钱包摘要。数据来自 POST /api/providers/{id}/kimi/account-info(契约:
 // identity / usage / wallet / models 四节;某一节的上游请求失败时该节缺省,对应
 // *_error 是一句可读中文)。额度口径对照官方 MoonshotAI/kimi-code 的
 // packages/oauth/src/managed-usage.ts、managed-userinfo.ts。
 import { Badge } from '@/components/ui/badge'
+import { Button } from '@/components/ui/button'
 import {
-  PanelHeader, RELOGIN_HINT, RevokedNotice, SectionErrors, UsedBar,
-  errorLines, isRecord, isRevoked, num, str, usedPercent, type AccountPanelError,
+  ErrorCallout, Missing, PanelCard, PanelEmpty, PanelSkeleton, RevokedNotice, SectionHeader, Stat, Tag, UsedBar,
+  RELOGIN_HINT, isRecord, isRevoked, num, str, usedPercent, type AccountPanelError,
 } from './AccountPanelShared'
+import { fmtClock } from './types'
 
 const ERROR_LABELS = {
   identity_error: '账号身份',
@@ -42,8 +44,10 @@ function fmtMoney(v: unknown, currency?: string): string {
   return `${n.toLocaleString('zh-CN', { maximumFractionDigits: 4 })}${currency ? ` ${currency}` : ''}`
 }
 
-export function KimiAccountPanel({ info, error, busy, onRefresh }: {
+export function KimiAccountPanel({ info, loading, error, busy, onRefresh }: {
   info: Record<string, unknown> | null
+  /** 第一次读取还没回来 */
+  loading: boolean
   error: AccountPanelError | null
   busy: boolean
   onRefresh: () => void
@@ -71,65 +75,91 @@ export function KimiAccountPanel({ info, error, busy, onRefresh }: {
   const monthlyLimit = num(wallet?.monthly_limit)
   const monthlyPct = monthlyUsed != null && monthlyLimit != null && monthlyLimit > 0 ? (monthlyUsed / monthlyLimit) * 100 : undefined
 
-  const models = info && Array.isArray(info.models) ? info.models : []
   const revoked = isRevoked(info, error)
-  // 一节都没渲染出来(既无数据也无分节错误)时把原文摆出来,不留一片空白
-  const bare = !!info && !identity && windows.length === 0 && !wallet && models.length === 0
-    && errorLines(info, ERROR_LABELS).length === 0
+  // 凭证作废时四节写的是同一句提示,已有失效提示,不再逐节重复
+  const sectionError = (key: keyof typeof ERROR_LABELS) => {
+    const message = info ? str(info[key]) : ''
+    return message && !(revoked && message.includes(RELOGIN_HINT)) ? message : ''
+  }
+  const identityError = sectionError('identity_error')
+  const usageError = sectionError('usage_error')
+  // 模型目录没有自己的卡片:没取到时只在提示里写一句
+  const callout = [
+    ...(sectionError('models_error') ? [`${ERROR_LABELS.models_error}没取到:${sectionError('models_error')}`] : []),
+    ...(error && !revoked ? [`获取失败:${error.message}`] : []),
+  ]
+  const bare = !!info && !identity && windows.length === 0 && !wallet && callout.length === 0 && !revoked
 
   return (
-    <section className="space-y-2">
-      <PanelHeader title="账号 / 额度 / 钱包" busy={busy} loaded={!!info} onRefresh={onRefresh} />
+    <section className="space-y-3">
+      <SectionHeader
+        title="账号与额度"
+        meta={info && <span title="后台自动刷新">更新于 {fmtClock(str(info.fetched_at)) || '—'}</span>}
+        actions={info && (
+          <Button size="sm" variant="outline" disabled={busy} onClick={onRefresh}>
+            {busy ? '获取中…' : '刷新'}
+          </Button>
+        )}
+      />
 
-      {!info && !error ? (
-        <p className="text-xs text-muted-foreground">
-          账号信息由后台自动刷新,打开详情即可看到最新结果;也可点「获取账号信息」立即拉取(手动拉取时模型目录会同步到渠道)。
-          凭证是 OAuth refresh token,access token 由网关自动换发;不要与官方 Kimi Code CLI 共用。
-        </p>
-      ) : bare ? (
-        <pre className="max-h-48 overflow-auto rounded-md border bg-muted/40 p-2 text-[11px]">{JSON.stringify(info, null, 2)}</pre>
+      {loading ? (
+        <PanelSkeleton blocks="cards" />
+      ) : !info && !error ? (
+        <PanelEmpty
+          title="还没有账号信息"
+          text="后台会自动拉取,也可以现在拉取。"
+          action={<Button size="sm" disabled={busy} onClick={onRefresh}>{busy ? '获取中…' : '获取账号信息'}</Button>}
+        />
       ) : (
-        <div className="space-y-2 text-xs">
+        <div className="space-y-3">
           {revoked && <RevokedNotice section="Kimi Code（国内）" />}
-          <SectionErrors info={info} labels={ERROR_LABELS} suppress={revoked ? RELOGIN_HINT : undefined} />
-          {error && !revoked && <div className="text-amber-600">获取失败:{error.message}</div>}
-
-          {identity && (
-            <div className="text-xs text-muted-foreground">
-              <div className="flex flex-wrap items-center gap-1.5">
-                <span>账号:</span>
-                <span className="text-foreground">{nickname || email || userId || '-'}</span>
-                {level && <Badge tone="success">{level}</Badge>}
-                {region && <Badge tone="muted">{region}</Badge>}
-              </div>
-              {(email || phone) && <div className="mt-0.5 text-[11px]">{[email, phone].filter(Boolean).join(' · ')}</div>}
-              {userId && <div className="mt-0.5 break-all font-mono text-[11px]">{userId}</div>}
+          <ErrorCallout lines={callout} />
+          {bare && (
+            <p className="rounded-lg border border-dashed p-4 text-xs leading-relaxed text-muted-foreground">账号信息里没有可展示的内容。</p>
+          )}
+          {(identity || windows.length > 0 || identityError || usageError) && !revoked && (
+            <div className="grid gap-3 sm:grid-cols-2">
+              {identity ? (
+                <PanelCard title="身份">
+                  <div className="mt-2 flex flex-wrap items-center gap-2">
+                    <span className="break-all text-base font-medium">{nickname || email || userId || '-'}</span>
+                    {level && <Badge tone="success">{level}</Badge>}
+                    {region && <Tag>{region}</Tag>}
+                  </div>
+                  {(email || phone) && (
+                    <div className="mt-2 break-all text-xs text-muted-foreground">{[email, phone].filter(Boolean).join(' · ')}</div>
+                  )}
+                  {userId && <div className="mt-1 break-all font-mono text-xs text-muted-foreground">{userId}</div>}
+                </PanelCard>
+              ) : (
+                <Missing title="身份" reason={identityError} />
+              )}
+              {windows.length > 0 ? (
+                <PanelCard title="用量">
+                  <div className="mt-3 space-y-3.5">
+                    {windows.map((w) => <UsedBar key={w.key} label={w.label} percent={w.percent} reset={w.reset} />)}
+                  </div>
+                </PanelCard>
+              ) : (
+                <Missing title="额度" reason={usageError} />
+              )}
             </div>
           )}
-
-          {windows.length > 0 && (
-            <div className="space-y-2 rounded-md border p-2">
-              {windows.map((w) => <UsedBar key={w.key} label={w.label} percent={w.percent} reset={w.reset} />)}
-            </div>
-          )}
-
           {wallet && (
-            <div className="space-y-1.5 rounded-md border p-2">
-              <div className="text-muted-foreground">钱包(Extra Usage)</div>
-              <div className="grid grid-cols-[5rem_1fr] items-baseline gap-x-2 gap-y-0.5">
-                <span className="text-muted-foreground">余额</span>
-                <span className="font-mono">{fmtMoney(balance, currency)}</span>
-                <span className="text-muted-foreground">本月已用</span>
-                <span className="font-mono">
-                  {monthlyLimit != null && monthlyLimit > 0 ? `${fmtMoney(monthlyUsed, currency)} / ${fmtMoney(monthlyLimit, currency)}` : fmtMoney(monthlyUsed, currency)}
-                </span>
+            <PanelCard title="钱包(Extra Usage)">
+              <div className="mt-3 grid gap-x-8 gap-y-4 sm:grid-cols-[auto_1fr] sm:items-center">
+                <div className="flex shrink-0 gap-8">
+                  <Stat label="余额" value={fmtMoney(balance, currency)} />
+                  <Stat
+                    label="本月已用"
+                    value={monthlyLimit != null && monthlyLimit > 0
+                      ? `${fmtMoney(monthlyUsed, currency)} / ${fmtMoney(monthlyLimit, currency)}`
+                      : fmtMoney(monthlyUsed, currency)}
+                  />
+                </div>
+                {monthlyPct != null && <UsedBar label="本月支出上限" percent={monthlyPct} />}
               </div>
-              {monthlyPct != null && <UsedBar label="本月支出上限" percent={monthlyPct} />}
-            </div>
-          )}
-
-          {models.length > 0 && (
-            <div className="text-[11px] text-muted-foreground">上游模型目录 {models.length} 个,已同步到渠道的可用模型(逐个测试见下方「可用模型」)。</div>
+            </PanelCard>
           )}
         </div>
       )}

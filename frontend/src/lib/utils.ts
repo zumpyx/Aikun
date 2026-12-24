@@ -45,18 +45,6 @@ export function healthLabel(s?: string | null): string {
     default: return s || '未知'
   }
 }
-// 字节截断(昵称 8 字节)
-export const truncBytes = (s: unknown, max: number) => {
-  let bytes = 0
-  let out = ''
-  for (const ch of String(s ?? '')) {
-    const b = new TextEncoder().encode(ch).length
-    if (bytes + b > max) break
-    bytes += b
-    out += ch
-  }
-  return out || '?'
-}
 export async function copyText(text: string, toast?: (m: string, t?: 'success' | 'error') => void) {
   // 剪贴板 API 需文档聚焦;IAB/失焦场景静默失败(写入空或不生效),
   // 故先试标准 API 再回退 execCommand——两者都校验"写入是否真的是

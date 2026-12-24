@@ -60,10 +60,7 @@ export function ProxyField({ initial = '', onChange, hint }: {
       {sel === CUSTOM && (
         <Input value={text} onChange={(e) => setText(e.target.value)} placeholder="socks5://127.0.0.1:1080 或 http://127.0.0.1:8080" />
       )}
-      <p className="text-xs text-muted-foreground">
-        {hint}
-        {hint ? ' · ' : ''}socks5/http 代理在「代理」页统一管理
-      </p>
+      {hint && <p className="text-xs text-muted-foreground">{hint}</p>}
     </div>
   )
 }

@@ -312,6 +312,8 @@ fn __decode_list_api_keys_query(
 pub struct ListLogsQuery {
     pub limit: ::std::option::Option<i64>,
     pub offset: ::std::option::Option<i64>,
+    pub provider_id: ::std::option::Option<String>,
+    pub q: ::std::option::Option<String>,
     pub model: ::std::option::Option<String>,
     pub success: ::std::option::Option<ListLogsSuccess>,
     pub user_id: ::std::option::Option<String>,
@@ -331,6 +333,12 @@ fn __decode_list_logs_query(
     let offset = __query_one(&__pairs, "offset")?
         .map(|raw| __decode_query_scalar(&raw, "offset"))
         .transpose()?;
+    let provider_id = __query_one(&__pairs, "provider_id")?
+        .map(|raw| __decode_query_scalar(&raw, "provider_id"))
+        .transpose()?;
+    let q = __query_one(&__pairs, "q")?
+        .map(|raw| __decode_query_scalar(&raw, "q"))
+        .transpose()?;
     let model = __query_one(&__pairs, "model")?
         .map(|raw| __decode_query_scalar(&raw, "model"))
         .transpose()?;
@@ -349,6 +357,8 @@ fn __decode_list_logs_query(
     Ok(ListLogsQuery {
         limit,
         offset,
+        provider_id,
+        q,
         model,
         success,
         user_id,
@@ -359,6 +369,8 @@ fn __decode_list_logs_query(
 /// Query parameters for `GET /api/logs/stats` (operationId `getLogStats`).
 #[derive(Debug, Default)]
 pub struct GetLogStatsQuery {
+    pub provider_id: ::std::option::Option<String>,
+    pub q: ::std::option::Option<String>,
     pub model: ::std::option::Option<String>,
     pub success: ::std::option::Option<GetLogStatsSuccess>,
     pub user_id: ::std::option::Option<String>,
@@ -372,6 +384,12 @@ fn __decode_get_log_stats_query(
         __validate_urlencoded(raw)?;
     }
     let __pairs = __query_pairs(raw);
+    let provider_id = __query_one(&__pairs, "provider_id")?
+        .map(|raw| __decode_query_scalar(&raw, "provider_id"))
+        .transpose()?;
+    let q = __query_one(&__pairs, "q")?
+        .map(|raw| __decode_query_scalar(&raw, "q"))
+        .transpose()?;
     let model = __query_one(&__pairs, "model")?
         .map(|raw| __decode_query_scalar(&raw, "model"))
         .transpose()?;
@@ -388,6 +406,8 @@ fn __decode_get_log_stats_query(
         .map(|raw| __decode_query_scalar(&raw, "since"))
         .transpose()?;
     Ok(GetLogStatsQuery {
+        provider_id,
+        q,
         model,
         success,
         user_id,
@@ -618,7 +638,7 @@ where
     };
     if let Some(value) = &__q.limit {
         if let Err(rejection) = super::validation::validate_parameter(
-            super::validation::VALIDATION_TARGET_33_QUERY_0,
+            super::validation::VALIDATION_TARGET_37_QUERY_0,
             "/query/limit",
             value,
         ) {
@@ -627,7 +647,7 @@ where
     }
     if let Some(value) = &__q.offset {
         if let Err(rejection) = super::validation::validate_parameter(
-            super::validation::VALIDATION_TARGET_34_QUERY_1,
+            super::validation::VALIDATION_TARGET_38_QUERY_1,
             "/query/offset",
             value,
         ) {
@@ -645,7 +665,7 @@ where
 {
     let body: CreateUserRequest = match super::validation::decode_json_body::<CreateUserRequest>(
         __request,
-        super::validation::VALIDATION_TARGET_35_BODY,
+        super::validation::VALIDATION_TARGET_39_BODY,
         "application/json",
         true,
         2097152usize,
@@ -672,7 +692,7 @@ where
     let body: BatchCreateUsersRequest =
         match super::validation::decode_json_body::<BatchCreateUsersRequest>(
             __request,
-            super::validation::VALIDATION_TARGET_36_BODY,
+            super::validation::VALIDATION_TARGET_40_BODY,
             "application/json",
             true,
             2097152usize,
@@ -711,7 +731,7 @@ where
         Some(raw) => {
             match super::validation::decode_parameter(
                 &raw,
-                super::validation::VALIDATION_TARGET_37_PATH_0,
+                super::validation::VALIDATION_TARGET_41_PATH_0,
                 "/path/id",
                 true,
             ) {
@@ -752,7 +772,7 @@ where
         Some(raw) => {
             match super::validation::decode_parameter(
                 &raw,
-                super::validation::VALIDATION_TARGET_39_PATH_0,
+                super::validation::VALIDATION_TARGET_43_PATH_0,
                 "/path/id",
                 true,
             ) {
@@ -770,7 +790,7 @@ where
     };
     let body: UpdateUserRequest = match super::validation::decode_json_body::<UpdateUserRequest>(
         __request,
-        super::validation::VALIDATION_TARGET_38_BODY,
+        super::validation::VALIDATION_TARGET_42_BODY,
         "application/json",
         true,
         2097152usize,
@@ -809,7 +829,7 @@ where
         Some(raw) => {
             match super::validation::decode_parameter(
                 &raw,
-                super::validation::VALIDATION_TARGET_40_PATH_0,
+                super::validation::VALIDATION_TARGET_44_PATH_0,
                 "/path/id",
                 true,
             ) {
@@ -844,7 +864,7 @@ where
     let __raw_query_pairs = __query_pairs(__raw_query.as_deref());
     if let Ok(Some(raw)) = __query_one(&__raw_query_pairs, "user_id") {
         if let Err(rejection) = super::validation::validate_string_parameter(
-            super::validation::VALIDATION_TARGET_43_QUERY_2,
+            super::validation::VALIDATION_TARGET_47_QUERY_2,
             "/query/user_id",
             &raw,
         ) {
@@ -862,7 +882,7 @@ where
         };
     if let Some(value) = &__q.limit {
         if let Err(rejection) = super::validation::validate_parameter(
-            super::validation::VALIDATION_TARGET_41_QUERY_0,
+            super::validation::VALIDATION_TARGET_45_QUERY_0,
             "/query/limit",
             value,
         ) {
@@ -871,7 +891,7 @@ where
     }
     if let Some(value) = &__q.offset {
         if let Err(rejection) = super::validation::validate_parameter(
-            super::validation::VALIDATION_TARGET_42_QUERY_1,
+            super::validation::VALIDATION_TARGET_46_QUERY_1,
             "/query/offset",
             value,
         ) {
@@ -880,7 +900,7 @@ where
     }
     if let Some(value) = &__q.user_id {
         if let Err(rejection) = super::validation::validate_parameter(
-            super::validation::VALIDATION_TARGET_43_QUERY_2,
+            super::validation::VALIDATION_TARGET_47_QUERY_2,
             "/query/user_id",
             value,
         ) {
@@ -915,7 +935,7 @@ where
         Some(raw) => {
             match super::validation::decode_parameter(
                 &raw,
-                super::validation::VALIDATION_TARGET_45_PATH_0,
+                super::validation::VALIDATION_TARGET_49_PATH_0,
                 "/path/id",
                 true,
             ) {
@@ -934,7 +954,7 @@ where
     let body: AdjustBalanceRequest =
         match super::validation::decode_json_body::<AdjustBalanceRequest>(
             __request,
-            super::validation::VALIDATION_TARGET_44_BODY,
+            super::validation::VALIDATION_TARGET_48_BODY,
             "application/json",
             true,
             2097152usize,
@@ -968,7 +988,7 @@ where
     let __raw_query_pairs = __query_pairs(__raw_query.as_deref());
     if let Ok(Some(raw)) = __query_one(&__raw_query_pairs, "category") {
         if let Err(rejection) = super::validation::validate_string_parameter(
-            super::validation::VALIDATION_TARGET_48_QUERY_2,
+            super::validation::VALIDATION_TARGET_52_QUERY_2,
             "/query/category",
             &raw,
         ) {
@@ -977,7 +997,7 @@ where
     }
     if let Ok(Some(raw)) = __query_one(&__raw_query_pairs, "kind") {
         if let Err(rejection) = super::validation::validate_string_parameter(
-            super::validation::VALIDATION_TARGET_49_QUERY_3,
+            super::validation::VALIDATION_TARGET_53_QUERY_3,
             "/query/kind",
             &raw,
         ) {
@@ -995,7 +1015,7 @@ where
         };
     if let Some(value) = &__q.limit {
         if let Err(rejection) = super::validation::validate_parameter(
-            super::validation::VALIDATION_TARGET_46_QUERY_0,
+            super::validation::VALIDATION_TARGET_50_QUERY_0,
             "/query/limit",
             value,
         ) {
@@ -1004,7 +1024,7 @@ where
     }
     if let Some(value) = &__q.offset {
         if let Err(rejection) = super::validation::validate_parameter(
-            super::validation::VALIDATION_TARGET_47_QUERY_1,
+            super::validation::VALIDATION_TARGET_51_QUERY_1,
             "/query/offset",
             value,
         ) {
@@ -1013,7 +1033,7 @@ where
     }
     if let Some(value) = &__q.category {
         if let Err(rejection) = super::validation::validate_parameter(
-            super::validation::VALIDATION_TARGET_48_QUERY_2,
+            super::validation::VALIDATION_TARGET_52_QUERY_2,
             "/query/category",
             value,
         ) {
@@ -1022,7 +1042,7 @@ where
     }
     if let Some(value) = &__q.kind {
         if let Err(rejection) = super::validation::validate_parameter(
-            super::validation::VALIDATION_TARGET_49_QUERY_3,
+            super::validation::VALIDATION_TARGET_53_QUERY_3,
             "/query/kind",
             value,
         ) {
@@ -1044,7 +1064,7 @@ where
     let body: CreateProviderRequest =
         match super::validation::decode_json_body::<CreateProviderRequest>(
             __request,
-            super::validation::VALIDATION_TARGET_50_BODY,
+            super::validation::VALIDATION_TARGET_54_BODY,
             "application/json",
             true,
             2097152usize,
@@ -1071,7 +1091,7 @@ where
     let body: CreateProvidersBatchRequest =
         match super::validation::decode_json_body::<CreateProvidersBatchRequest>(
             __request,
-            super::validation::VALIDATION_TARGET_51_BODY,
+            super::validation::VALIDATION_TARGET_55_BODY,
             "application/json",
             true,
             2097152usize,
@@ -1098,7 +1118,7 @@ where
     let body: ProvidersBulkRequest =
         match super::validation::decode_json_body::<ProvidersBulkRequest>(
             __request,
-            super::validation::VALIDATION_TARGET_52_BODY,
+            super::validation::VALIDATION_TARGET_56_BODY,
             "application/json",
             true,
             2097152usize,
@@ -1132,7 +1152,7 @@ where
     let __raw_query_pairs = __query_pairs(__raw_query.as_deref());
     if let Ok(Some(raw)) = __query_one(&__raw_query_pairs, "category") {
         if let Err(rejection) = super::validation::validate_string_parameter(
-            super::validation::VALIDATION_TARGET_53_QUERY_0,
+            super::validation::VALIDATION_TARGET_57_QUERY_0,
             "/query/category",
             &raw,
         ) {
@@ -1141,7 +1161,7 @@ where
     }
     if let Ok(Some(raw)) = __query_one(&__raw_query_pairs, "kind") {
         if let Err(rejection) = super::validation::validate_string_parameter(
-            super::validation::VALIDATION_TARGET_54_QUERY_1,
+            super::validation::VALIDATION_TARGET_58_QUERY_1,
             "/query/kind",
             &raw,
         ) {
@@ -1159,7 +1179,7 @@ where
         };
     if let Some(value) = &__q.category {
         if let Err(rejection) = super::validation::validate_parameter(
-            super::validation::VALIDATION_TARGET_53_QUERY_0,
+            super::validation::VALIDATION_TARGET_57_QUERY_0,
             "/query/category",
             value,
         ) {
@@ -1168,7 +1188,7 @@ where
     }
     if let Some(value) = &__q.kind {
         if let Err(rejection) = super::validation::validate_parameter(
-            super::validation::VALIDATION_TARGET_54_QUERY_1,
+            super::validation::VALIDATION_TARGET_58_QUERY_1,
             "/query/kind",
             value,
         ) {
@@ -1189,7 +1209,7 @@ where
     let body: AdminImportProvidersRequest =
         match super::validation::decode_json_body::<AdminImportProvidersRequest>(
             __request,
-            super::validation::VALIDATION_TARGET_55_BODY,
+            super::validation::VALIDATION_TARGET_59_BODY,
             "application/json",
             true,
             2097152usize,
@@ -1216,7 +1236,7 @@ where
     let body: ::std::option::Option<ZcodeLoginInitRequest> =
         match super::validation::decode_json_body::<ZcodeLoginInitRequest>(
             __request,
-            super::validation::VALIDATION_TARGET_56_BODY,
+            super::validation::VALIDATION_TARGET_60_BODY,
             "application/json",
             false,
             2097152usize,
@@ -1238,7 +1258,7 @@ where
     let body: ZcodeLoginPollRequest =
         match super::validation::decode_json_body::<ZcodeLoginPollRequest>(
             __request,
-            super::validation::VALIDATION_TARGET_57_BODY,
+            super::validation::VALIDATION_TARGET_61_BODY,
             "application/json",
             true,
             2097152usize,
@@ -1272,7 +1292,7 @@ where
 {
     let body: CreateProxyRequest = match super::validation::decode_json_body::<CreateProxyRequest>(
         __request,
-        super::validation::VALIDATION_TARGET_58_BODY,
+        super::validation::VALIDATION_TARGET_62_BODY,
         "application/json",
         true,
         2097152usize,
@@ -1312,7 +1332,7 @@ where
         Some(raw) => {
             match super::validation::decode_parameter(
                 &raw,
-                super::validation::VALIDATION_TARGET_60_PATH_0,
+                super::validation::VALIDATION_TARGET_64_PATH_0,
                 "/path/id",
                 true,
             ) {
@@ -1330,7 +1350,7 @@ where
     };
     let body: UpdateProxyRequest = match super::validation::decode_json_body::<UpdateProxyRequest>(
         __request,
-        super::validation::VALIDATION_TARGET_59_BODY,
+        super::validation::VALIDATION_TARGET_63_BODY,
         "application/json",
         true,
         2097152usize,
@@ -1369,7 +1389,7 @@ where
         Some(raw) => {
             match super::validation::decode_parameter(
                 &raw,
-                super::validation::VALIDATION_TARGET_61_PATH_0,
+                super::validation::VALIDATION_TARGET_65_PATH_0,
                 "/path/id",
                 true,
             ) {
@@ -1409,7 +1429,7 @@ where
         Some(raw) => {
             match super::validation::decode_parameter(
                 &raw,
-                super::validation::VALIDATION_TARGET_62_PATH_0,
+                super::validation::VALIDATION_TARGET_66_PATH_0,
                 "/path/id",
                 true,
             ) {
@@ -1449,7 +1469,7 @@ where
         Some(raw) => {
             match super::validation::decode_parameter(
                 &raw,
-                super::validation::VALIDATION_TARGET_63_PATH_0,
+                super::validation::VALIDATION_TARGET_67_PATH_0,
                 "/path/id",
                 true,
             ) {
@@ -1489,7 +1509,7 @@ where
         Some(raw) => {
             match super::validation::decode_parameter(
                 &raw,
-                super::validation::VALIDATION_TARGET_64_PATH_0,
+                super::validation::VALIDATION_TARGET_68_PATH_0,
                 "/path/id",
                 true,
             ) {
@@ -1530,7 +1550,7 @@ where
         Some(raw) => {
             match super::validation::decode_parameter(
                 &raw,
-                super::validation::VALIDATION_TARGET_66_PATH_0,
+                super::validation::VALIDATION_TARGET_70_PATH_0,
                 "/path/id",
                 true,
             ) {
@@ -1548,7 +1568,7 @@ where
     };
     let body: ZcodeResetRequest = match super::validation::decode_json_body::<ZcodeResetRequest>(
         __request,
-        super::validation::VALIDATION_TARGET_65_BODY,
+        super::validation::VALIDATION_TARGET_69_BODY,
         "application/json",
         true,
         2097152usize,
@@ -1595,7 +1615,7 @@ where
         Some(raw) => {
             match super::validation::decode_parameter(
                 &raw,
-                super::validation::VALIDATION_TARGET_67_PATH_0,
+                super::validation::VALIDATION_TARGET_71_PATH_0,
                 "/path/id",
                 true,
             ) {
@@ -1622,7 +1642,7 @@ where
 {
     let body: FetchModelsRequest = match super::validation::decode_json_body::<FetchModelsRequest>(
         __request,
-        super::validation::VALIDATION_TARGET_68_BODY,
+        super::validation::VALIDATION_TARGET_72_BODY,
         "application/json",
         true,
         2097152usize,
@@ -1661,7 +1681,7 @@ where
         Some(raw) => {
             match super::validation::decode_parameter(
                 &raw,
-                super::validation::VALIDATION_TARGET_69_PATH_0,
+                super::validation::VALIDATION_TARGET_73_PATH_0,
                 "/path/id",
                 true,
             ) {
@@ -1702,7 +1722,7 @@ where
         Some(raw) => {
             match super::validation::decode_parameter(
                 &raw,
-                super::validation::VALIDATION_TARGET_71_PATH_0,
+                super::validation::VALIDATION_TARGET_75_PATH_0,
                 "/path/id",
                 true,
             ) {
@@ -1721,7 +1741,7 @@ where
     let body: UpdateProviderRequest =
         match super::validation::decode_json_body::<UpdateProviderRequest>(
             __request,
-            super::validation::VALIDATION_TARGET_70_BODY,
+            super::validation::VALIDATION_TARGET_74_BODY,
             "application/json",
             true,
             2097152usize,
@@ -1760,7 +1780,7 @@ where
         Some(raw) => {
             match super::validation::decode_parameter(
                 &raw,
-                super::validation::VALIDATION_TARGET_72_PATH_0,
+                super::validation::VALIDATION_TARGET_76_PATH_0,
                 "/path/id",
                 true,
             ) {
@@ -1800,7 +1820,7 @@ where
         Some(raw) => {
             match super::validation::decode_parameter(
                 &raw,
-                super::validation::VALIDATION_TARGET_73_PATH_0,
+                super::validation::VALIDATION_TARGET_77_PATH_0,
                 "/path/id",
                 true,
             ) {
@@ -1841,7 +1861,7 @@ where
         Some(raw) => {
             match super::validation::decode_parameter(
                 &raw,
-                super::validation::VALIDATION_TARGET_75_PATH_0,
+                super::validation::VALIDATION_TARGET_79_PATH_0,
                 "/path/id",
                 true,
             ) {
@@ -1859,7 +1879,7 @@ where
     };
     let body: ModelTestRequest = match super::validation::decode_json_body::<ModelTestRequest>(
         __request,
-        super::validation::VALIDATION_TARGET_74_BODY,
+        super::validation::VALIDATION_TARGET_78_BODY,
         "application/json",
         true,
         2097152usize,
@@ -1898,7 +1918,7 @@ where
         Some(raw) => {
             match super::validation::decode_parameter(
                 &raw,
-                super::validation::VALIDATION_TARGET_76_PATH_0,
+                super::validation::VALIDATION_TARGET_80_PATH_0,
                 "/path/id",
                 true,
             ) {
@@ -1933,7 +1953,7 @@ where
     let __raw_query_pairs = __query_pairs(__raw_query.as_deref());
     if let Ok(Some(raw)) = __query_one(&__raw_query_pairs, "provider_id") {
         if let Err(rejection) = super::validation::validate_string_parameter(
-            super::validation::VALIDATION_TARGET_79_QUERY_2,
+            super::validation::VALIDATION_TARGET_83_QUERY_2,
             "/query/provider_id",
             &raw,
         ) {
@@ -1951,7 +1971,7 @@ where
         };
     if let Some(value) = &__q.limit {
         if let Err(rejection) = super::validation::validate_parameter(
-            super::validation::VALIDATION_TARGET_77_QUERY_0,
+            super::validation::VALIDATION_TARGET_81_QUERY_0,
             "/query/limit",
             value,
         ) {
@@ -1960,7 +1980,7 @@ where
     }
     if let Some(value) = &__q.offset {
         if let Err(rejection) = super::validation::validate_parameter(
-            super::validation::VALIDATION_TARGET_78_QUERY_1,
+            super::validation::VALIDATION_TARGET_82_QUERY_1,
             "/query/offset",
             value,
         ) {
@@ -1969,7 +1989,7 @@ where
     }
     if let Some(value) = &__q.provider_id {
         if let Err(rejection) = super::validation::validate_parameter(
-            super::validation::VALIDATION_TARGET_79_QUERY_2,
+            super::validation::VALIDATION_TARGET_83_QUERY_2,
             "/query/provider_id",
             value,
         ) {
@@ -2006,7 +2026,7 @@ where
     let __raw_query_pairs = __query_pairs(__raw_query.as_deref());
     if let Ok(Some(raw)) = __query_one(&__raw_query_pairs, "in_use") {
         if let Err(rejection) = super::validation::validate_string_parameter(
-            super::validation::VALIDATION_TARGET_82_QUERY_2,
+            super::validation::VALIDATION_TARGET_86_QUERY_2,
             "/query/in_use",
             &raw,
         ) {
@@ -2023,7 +2043,7 @@ where
     };
     if let Some(value) = &__q.limit {
         if let Err(rejection) = super::validation::validate_parameter(
-            super::validation::VALIDATION_TARGET_80_QUERY_0,
+            super::validation::VALIDATION_TARGET_84_QUERY_0,
             "/query/limit",
             value,
         ) {
@@ -2032,7 +2052,7 @@ where
     }
     if let Some(value) = &__q.offset {
         if let Err(rejection) = super::validation::validate_parameter(
-            super::validation::VALIDATION_TARGET_81_QUERY_1,
+            super::validation::VALIDATION_TARGET_85_QUERY_1,
             "/query/offset",
             value,
         ) {
@@ -2041,7 +2061,7 @@ where
     }
     if let Some(value) = &__q.in_use {
         if let Err(rejection) = super::validation::validate_parameter(
-            super::validation::VALIDATION_TARGET_82_QUERY_2,
+            super::validation::VALIDATION_TARGET_86_QUERY_2,
             "/query/in_use",
             value,
         ) {
@@ -2062,7 +2082,7 @@ where
 {
     let body: UpsertPriceRequest = match super::validation::decode_json_body::<UpsertPriceRequest>(
         __request,
-        super::validation::VALIDATION_TARGET_83_BODY,
+        super::validation::VALIDATION_TARGET_87_BODY,
         "application/json",
         true,
         2097152usize,
@@ -2102,7 +2122,7 @@ where
         Some(raw) => {
             match super::validation::decode_parameter(
                 &raw,
-                super::validation::VALIDATION_TARGET_85_PATH_0,
+                super::validation::VALIDATION_TARGET_89_PATH_0,
                 "/path/id",
                 true,
             ) {
@@ -2120,7 +2140,7 @@ where
     };
     let body: UpsertPriceRequest = match super::validation::decode_json_body::<UpsertPriceRequest>(
         __request,
-        super::validation::VALIDATION_TARGET_84_BODY,
+        super::validation::VALIDATION_TARGET_88_BODY,
         "application/json",
         true,
         2097152usize,
@@ -2159,7 +2179,7 @@ where
         Some(raw) => {
             match super::validation::decode_parameter(
                 &raw,
-                super::validation::VALIDATION_TARGET_86_PATH_0,
+                super::validation::VALIDATION_TARGET_90_PATH_0,
                 "/path/id",
                 true,
             ) {
@@ -2194,7 +2214,7 @@ where
     let __raw_query_pairs = __query_pairs(__raw_query.as_deref());
     if let Ok(Some(raw)) = __query_one(&__raw_query_pairs, "batch") {
         if let Err(rejection) = super::validation::validate_string_parameter(
-            super::validation::VALIDATION_TARGET_89_QUERY_2,
+            super::validation::VALIDATION_TARGET_93_QUERY_2,
             "/query/batch",
             &raw,
         ) {
@@ -2203,7 +2223,7 @@ where
     }
     if let Ok(Some(raw)) = __query_one(&__raw_query_pairs, "status") {
         if let Err(rejection) = super::validation::validate_string_parameter(
-            super::validation::VALIDATION_TARGET_90_QUERY_3,
+            super::validation::VALIDATION_TARGET_94_QUERY_3,
             "/query/status",
             &raw,
         ) {
@@ -2221,7 +2241,7 @@ where
         };
     if let Some(value) = &__q.limit {
         if let Err(rejection) = super::validation::validate_parameter(
-            super::validation::VALIDATION_TARGET_87_QUERY_0,
+            super::validation::VALIDATION_TARGET_91_QUERY_0,
             "/query/limit",
             value,
         ) {
@@ -2230,7 +2250,7 @@ where
     }
     if let Some(value) = &__q.offset {
         if let Err(rejection) = super::validation::validate_parameter(
-            super::validation::VALIDATION_TARGET_88_QUERY_1,
+            super::validation::VALIDATION_TARGET_92_QUERY_1,
             "/query/offset",
             value,
         ) {
@@ -2239,7 +2259,7 @@ where
     }
     if let Some(value) = &__q.batch {
         if let Err(rejection) = super::validation::validate_parameter(
-            super::validation::VALIDATION_TARGET_89_QUERY_2,
+            super::validation::VALIDATION_TARGET_93_QUERY_2,
             "/query/batch",
             value,
         ) {
@@ -2248,7 +2268,7 @@ where
     }
     if let Some(value) = &__q.status {
         if let Err(rejection) = super::validation::validate_parameter(
-            super::validation::VALIDATION_TARGET_90_QUERY_3,
+            super::validation::VALIDATION_TARGET_94_QUERY_3,
             "/query/status",
             value,
         ) {
@@ -2270,7 +2290,7 @@ where
     let body: CreateRedemptionCodesRequest =
         match super::validation::decode_json_body::<CreateRedemptionCodesRequest>(
             __request,
-            super::validation::VALIDATION_TARGET_91_BODY,
+            super::validation::VALIDATION_TARGET_95_BODY,
             "application/json",
             true,
             2097152usize,
@@ -2309,7 +2329,7 @@ where
         Some(raw) => {
             match super::validation::decode_parameter(
                 &raw,
-                super::validation::VALIDATION_TARGET_92_PATH_0,
+                super::validation::VALIDATION_TARGET_96_PATH_0,
                 "/path/id",
                 true,
             ) {
@@ -3005,9 +3025,27 @@ where
         }
     }
     let __raw_query_pairs = __query_pairs(__raw_query.as_deref());
-    if let Ok(Some(raw)) = __query_one(&__raw_query_pairs, "model") {
+    if let Ok(Some(raw)) = __query_one(&__raw_query_pairs, "provider_id") {
         if let Err(rejection) = super::validation::validate_string_parameter(
             super::validation::VALIDATION_TARGET_20_QUERY_2,
+            "/query/provider_id",
+            &raw,
+        ) {
+            return ::axum::response::IntoResponse::into_response(rejection);
+        }
+    }
+    if let Ok(Some(raw)) = __query_one(&__raw_query_pairs, "q") {
+        if let Err(rejection) = super::validation::validate_string_parameter(
+            super::validation::VALIDATION_TARGET_21_QUERY_3,
+            "/query/q",
+            &raw,
+        ) {
+            return ::axum::response::IntoResponse::into_response(rejection);
+        }
+    }
+    if let Ok(Some(raw)) = __query_one(&__raw_query_pairs, "model") {
+        if let Err(rejection) = super::validation::validate_string_parameter(
+            super::validation::VALIDATION_TARGET_22_QUERY_4,
             "/query/model",
             &raw,
         ) {
@@ -3016,7 +3054,7 @@ where
     }
     if let Ok(Some(raw)) = __query_one(&__raw_query_pairs, "success") {
         if let Err(rejection) = super::validation::validate_string_parameter(
-            super::validation::VALIDATION_TARGET_21_QUERY_3,
+            super::validation::VALIDATION_TARGET_23_QUERY_5,
             "/query/success",
             &raw,
         ) {
@@ -3025,7 +3063,7 @@ where
     }
     if let Ok(Some(raw)) = __query_one(&__raw_query_pairs, "user_id") {
         if let Err(rejection) = super::validation::validate_string_parameter(
-            super::validation::VALIDATION_TARGET_22_QUERY_4,
+            super::validation::VALIDATION_TARGET_24_QUERY_6,
             "/query/user_id",
             &raw,
         ) {
@@ -3034,7 +3072,7 @@ where
     }
     if let Ok(Some(raw)) = __query_one(&__raw_query_pairs, "api_key_id") {
         if let Err(rejection) = super::validation::validate_string_parameter(
-            super::validation::VALIDATION_TARGET_23_QUERY_5,
+            super::validation::VALIDATION_TARGET_25_QUERY_7,
             "/query/api_key_id",
             &raw,
         ) {
@@ -3043,7 +3081,7 @@ where
     }
     if let Ok(Some(raw)) = __query_one(&__raw_query_pairs, "since") {
         if let Err(rejection) = super::validation::validate_string_parameter(
-            super::validation::VALIDATION_TARGET_24_QUERY_6,
+            super::validation::VALIDATION_TARGET_26_QUERY_8,
             "/query/since",
             &raw,
         ) {
@@ -3076,9 +3114,27 @@ where
             return ::axum::response::IntoResponse::into_response(rejection);
         }
     }
-    if let Some(value) = &__q.model {
+    if let Some(value) = &__q.provider_id {
         if let Err(rejection) = super::validation::validate_parameter(
             super::validation::VALIDATION_TARGET_20_QUERY_2,
+            "/query/provider_id",
+            value,
+        ) {
+            return ::axum::response::IntoResponse::into_response(rejection);
+        }
+    }
+    if let Some(value) = &__q.q {
+        if let Err(rejection) = super::validation::validate_parameter(
+            super::validation::VALIDATION_TARGET_21_QUERY_3,
+            "/query/q",
+            value,
+        ) {
+            return ::axum::response::IntoResponse::into_response(rejection);
+        }
+    }
+    if let Some(value) = &__q.model {
+        if let Err(rejection) = super::validation::validate_parameter(
+            super::validation::VALIDATION_TARGET_22_QUERY_4,
             "/query/model",
             value,
         ) {
@@ -3087,7 +3143,7 @@ where
     }
     if let Some(value) = &__q.success {
         if let Err(rejection) = super::validation::validate_parameter(
-            super::validation::VALIDATION_TARGET_21_QUERY_3,
+            super::validation::VALIDATION_TARGET_23_QUERY_5,
             "/query/success",
             value,
         ) {
@@ -3096,7 +3152,7 @@ where
     }
     if let Some(value) = &__q.user_id {
         if let Err(rejection) = super::validation::validate_parameter(
-            super::validation::VALIDATION_TARGET_22_QUERY_4,
+            super::validation::VALIDATION_TARGET_24_QUERY_6,
             "/query/user_id",
             value,
         ) {
@@ -3105,7 +3161,7 @@ where
     }
     if let Some(value) = &__q.api_key_id {
         if let Err(rejection) = super::validation::validate_parameter(
-            super::validation::VALIDATION_TARGET_23_QUERY_5,
+            super::validation::VALIDATION_TARGET_25_QUERY_7,
             "/query/api_key_id",
             value,
         ) {
@@ -3114,7 +3170,7 @@ where
     }
     if let Some(value) = &__q.since {
         if let Err(rejection) = super::validation::validate_parameter(
-            super::validation::VALIDATION_TARGET_24_QUERY_6,
+            super::validation::VALIDATION_TARGET_26_QUERY_8,
             "/query/since",
             value,
         ) {
@@ -3125,6 +3181,8 @@ where
         api.list_logs(
             __q.limit,
             __q.offset,
+            __q.provider_id,
+            __q.q,
             __q.model,
             __q.success,
             __q.user_id,
@@ -3149,9 +3207,27 @@ where
         }
     }
     let __raw_query_pairs = __query_pairs(__raw_query.as_deref());
+    if let Ok(Some(raw)) = __query_one(&__raw_query_pairs, "provider_id") {
+        if let Err(rejection) = super::validation::validate_string_parameter(
+            super::validation::VALIDATION_TARGET_27_QUERY_0,
+            "/query/provider_id",
+            &raw,
+        ) {
+            return ::axum::response::IntoResponse::into_response(rejection);
+        }
+    }
+    if let Ok(Some(raw)) = __query_one(&__raw_query_pairs, "q") {
+        if let Err(rejection) = super::validation::validate_string_parameter(
+            super::validation::VALIDATION_TARGET_28_QUERY_1,
+            "/query/q",
+            &raw,
+        ) {
+            return ::axum::response::IntoResponse::into_response(rejection);
+        }
+    }
     if let Ok(Some(raw)) = __query_one(&__raw_query_pairs, "model") {
         if let Err(rejection) = super::validation::validate_string_parameter(
-            super::validation::VALIDATION_TARGET_25_QUERY_0,
+            super::validation::VALIDATION_TARGET_29_QUERY_2,
             "/query/model",
             &raw,
         ) {
@@ -3160,7 +3236,7 @@ where
     }
     if let Ok(Some(raw)) = __query_one(&__raw_query_pairs, "success") {
         if let Err(rejection) = super::validation::validate_string_parameter(
-            super::validation::VALIDATION_TARGET_26_QUERY_1,
+            super::validation::VALIDATION_TARGET_30_QUERY_3,
             "/query/success",
             &raw,
         ) {
@@ -3169,7 +3245,7 @@ where
     }
     if let Ok(Some(raw)) = __query_one(&__raw_query_pairs, "user_id") {
         if let Err(rejection) = super::validation::validate_string_parameter(
-            super::validation::VALIDATION_TARGET_27_QUERY_2,
+            super::validation::VALIDATION_TARGET_31_QUERY_4,
             "/query/user_id",
             &raw,
         ) {
@@ -3178,7 +3254,7 @@ where
     }
     if let Ok(Some(raw)) = __query_one(&__raw_query_pairs, "api_key_id") {
         if let Err(rejection) = super::validation::validate_string_parameter(
-            super::validation::VALIDATION_TARGET_28_QUERY_3,
+            super::validation::VALIDATION_TARGET_32_QUERY_5,
             "/query/api_key_id",
             &raw,
         ) {
@@ -3187,7 +3263,7 @@ where
     }
     if let Ok(Some(raw)) = __query_one(&__raw_query_pairs, "since") {
         if let Err(rejection) = super::validation::validate_string_parameter(
-            super::validation::VALIDATION_TARGET_29_QUERY_4,
+            super::validation::VALIDATION_TARGET_33_QUERY_6,
             "/query/since",
             &raw,
         ) {
@@ -3202,9 +3278,27 @@ where
             );
         }
     };
+    if let Some(value) = &__q.provider_id {
+        if let Err(rejection) = super::validation::validate_parameter(
+            super::validation::VALIDATION_TARGET_27_QUERY_0,
+            "/query/provider_id",
+            value,
+        ) {
+            return ::axum::response::IntoResponse::into_response(rejection);
+        }
+    }
+    if let Some(value) = &__q.q {
+        if let Err(rejection) = super::validation::validate_parameter(
+            super::validation::VALIDATION_TARGET_28_QUERY_1,
+            "/query/q",
+            value,
+        ) {
+            return ::axum::response::IntoResponse::into_response(rejection);
+        }
+    }
     if let Some(value) = &__q.model {
         if let Err(rejection) = super::validation::validate_parameter(
-            super::validation::VALIDATION_TARGET_25_QUERY_0,
+            super::validation::VALIDATION_TARGET_29_QUERY_2,
             "/query/model",
             value,
         ) {
@@ -3213,7 +3307,7 @@ where
     }
     if let Some(value) = &__q.success {
         if let Err(rejection) = super::validation::validate_parameter(
-            super::validation::VALIDATION_TARGET_26_QUERY_1,
+            super::validation::VALIDATION_TARGET_30_QUERY_3,
             "/query/success",
             value,
         ) {
@@ -3222,7 +3316,7 @@ where
     }
     if let Some(value) = &__q.user_id {
         if let Err(rejection) = super::validation::validate_parameter(
-            super::validation::VALIDATION_TARGET_27_QUERY_2,
+            super::validation::VALIDATION_TARGET_31_QUERY_4,
             "/query/user_id",
             value,
         ) {
@@ -3231,7 +3325,7 @@ where
     }
     if let Some(value) = &__q.api_key_id {
         if let Err(rejection) = super::validation::validate_parameter(
-            super::validation::VALIDATION_TARGET_28_QUERY_3,
+            super::validation::VALIDATION_TARGET_32_QUERY_5,
             "/query/api_key_id",
             value,
         ) {
@@ -3240,7 +3334,7 @@ where
     }
     if let Some(value) = &__q.since {
         if let Err(rejection) = super::validation::validate_parameter(
-            super::validation::VALIDATION_TARGET_29_QUERY_4,
+            super::validation::VALIDATION_TARGET_33_QUERY_6,
             "/query/since",
             value,
         ) {
@@ -3249,6 +3343,8 @@ where
     }
     ::axum::response::IntoResponse::into_response(
         api.get_log_stats(
+            __q.provider_id,
+            __q.q,
             __q.model,
             __q.success,
             __q.user_id,
@@ -3275,7 +3371,7 @@ where
 {
     let body: RedeemRequest = match super::validation::decode_json_body::<RedeemRequest>(
         __request,
-        super::validation::VALIDATION_TARGET_30_BODY,
+        super::validation::VALIDATION_TARGET_34_BODY,
         "application/json",
         true,
         2097152usize,
@@ -3310,7 +3406,7 @@ where
     };
     if let Some(value) = &__q.limit {
         if let Err(rejection) = super::validation::validate_parameter(
-            super::validation::VALIDATION_TARGET_31_QUERY_0,
+            super::validation::VALIDATION_TARGET_35_QUERY_0,
             "/query/limit",
             value,
         ) {
@@ -3319,7 +3415,7 @@ where
     }
     if let Some(value) = &__q.offset {
         if let Err(rejection) = super::validation::validate_parameter(
-            super::validation::VALIDATION_TARGET_32_QUERY_1,
+            super::validation::VALIDATION_TARGET_36_QUERY_1,
             "/query/offset",
             value,
         ) {

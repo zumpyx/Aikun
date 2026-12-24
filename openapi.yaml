@@ -1145,9 +1145,12 @@ paths:
         行内 username / provider_name 由 LEFT JOIN 带出,对应用户或渠道
         已删除时为 null(前端显示"已删除")。
         cost 出参为元。语义变化:响应由裸数组改为 {items, total}。
+        provider_id / q 与其余筛选条件是 AND 关系。
       parameters:
         - $ref: '#/components/parameters/limit'
         - $ref: '#/components/parameters/offset'
+        - $ref: '#/components/parameters/LogProviderId'
+        - $ref: '#/components/parameters/LogSearch'
         - name: model
           in: query
           description: 精确等值过滤
@@ -1174,11 +1177,10 @@ paths:
         - name: since
           in: query
           description: |
-            created_at >= 该值:与库内 RFC3339 字符串做**词法比较**,不做时间解析
-            (src/api/logs.rs:74-79)。发与库同构的 UTC RFC3339(+00:00、带亚秒)
-            才精确;发 `Z` 后缀会漏掉同秒的全部行('Z' > '.'),发非 UTC 偏移
-            (如 +08:00)会静默漏数小时。刻意不加 format: date-time,避免生成
-            客户端"规范化"成 Z 后缀反而踩坑。
+            created_at >= 该值。按时间解析后与库内 timestamptz 比较:RFC3339 都行
+            (`Z` 后缀或带偏移如 +08:00);也接受 `YYYY-MM-DD`、`YYYY-MM-DDTHH:MM`、
+            `YYYY-MM-DD HH:MM`、`YYYY-MM-DD HH:MM:SS`(这几种不带时区的按 UTC 算)。
+            解析不了的值被忽略(等于不设下界)。
           schema:
             type: string
       responses:
@@ -1211,9 +1213,11 @@ paths:
       operationId: getLogStats
       summary: 日志统计(与列表共用筛选条件)
       description: |
-        过滤参数与 GET /api/logs 完全一致(build_log_filters 复用),
+        过滤参数与 GET /api/logs 完全一致(列表与统计共用同一套筛选条件),
         保证统计数与列表口径一致。success_rate 为两位小数的百分数(如 98.75)。
       parameters:
+        - $ref: '#/components/parameters/LogProviderId'
+        - $ref: '#/components/parameters/LogSearch'
         - name: model
           in: query
           schema:
@@ -1236,8 +1240,7 @@ paths:
         - name: since
           in: query
           description: |
-            同 GET /api/logs 的 since:与库内 RFC3339 字符串词法比较,
-            非 UTC +00:00 形态会静默漏数(详见该端点说明)。
+            同 GET /api/logs 的 since(按时间解析后比较;解析不了的值被忽略)。
           schema:
             type: string
       responses:
@@ -2813,6 +2816,8 @@ paths:
       description: |
         今日/近7天/近30天、30 天日序列(补零)、Top 模型(按请求数,最多 8 个)。
         日期口径 substr(created_at,1,10) UTC。旧路径 GET /api/admin/usage-stats。
+        另带 overview(运营总览):今日与昨日同时段的合计、近 24 小时的合计与
+        各渠道 / 各模型 / 失败分布、今日分时与每分钟峰值,供面板页一眼看关键信息。
       responses:
         '200':
           description: 用量聚合
@@ -2903,6 +2908,27 @@ components:
         type: integer
         minimum: 0
         default: 0
+    LogProviderId:
+      name: provider_id
+      in: query
+      description: |
+        按渠道 id 精确过滤(渠道的 id 见 GET /api/providers)。渠道删除后,它的记录
+        仍按原 id 归在一起、用这个参数仍查得到,但列表里这些行的渠道名与
+        provider_id 都是 null。
+      schema:
+        type: string
+    LogSearch:
+      name: q
+      in: query
+      description: |
+        关键词搜索。按空白拆成若干个词,大小写不敏感,每个词都要命中至少一列
+        (词之间是 AND):模型名、错误信息、渠道名、用户名、API Key 名称或 key
+        后缀、请求追踪号(request_id)。纯数字的词另按 HTTP 状态码**精确**匹配
+        (搜 `401` = 所有 401 的请求,外加上述各列里含 401 的记录)。
+        `%` `_` `\` 按字面匹配。空串等于不过滤;服务端只取前 200 个字符。
+        匹配是逐行扫描(没有索引),记录很多时配合时间范围用。
+      schema:
+        type: string
     ResourceId:
       name: id
       in: path
@@ -3521,21 +3547,36 @@ components:
       properties:
         id:
           type: string
+        request_id:
+          type:
+            - string
+            - 'null'
+          description: |
+            请求追踪号;网关运行日志里同一请求的全部日志行都带
+            `request_id=<这个值>`,拿它能在服务端日志里查到这次请求的完整过程。
+            可能为 null。
         user_id:
           type:
-            - integer
+            - string
             - 'null'
-          format: int64
+          description: |
+            属主用户的 id(不透明字符串,见 ResourceId)。用户已删除时为 null
+            (username 同为 null)。
         api_key_id:
           type:
-            - integer
+            - string
             - 'null'
-          format: int64
+          description: API Key 的 id;key 已删除时为 null(api_key_name 同为 null)
         provider_id:
           type:
-            - integer
+            - string
             - 'null'
-          format: int64
+          description: |
+            承接这次请求的渠道 id,可直接用作 GET /api/logs 的 provider_id 过滤值。
+            响应缓存命中的请求没有触达上游,为 null;渠道已删除时也为 null
+            (provider_name 同为 null——关联记录删掉后,引用字段一并置空)。
+            2026-12-22 前这三个 id 字段在 spec 里是 int64,库内 ID 解析不成数字,
+            实际恒为 null。
         username:
           type:
             - string
@@ -3546,6 +3587,11 @@ components:
             - string
             - 'null'
           description: LEFT JOIN providers;渠道已删除时 null
+        api_key_name:
+          type:
+            - string
+            - 'null'
+          description: LEFT JOIN api_keys 的名称;key 已删除时 null,没起过名字时为空串
         model:
           type: string
         request_type:
@@ -3757,7 +3803,105 @@ components:
               tokens:
                 type: integer
                 format: int64
+        overview:
+          description: |
+            运营总览(请求日志明细口径)。today = 今日(UTC 日)00:00 至今,yesterday =
+            昨日 00:00 至同一时刻(同时段对比用),day = 近 24 小时;hourly / peak_rpm
+            是今日的分时,channels / models / errors / top_errors 是近 24 小时的分布。
+            失败 = success 为假的请求记录(按尝试计:故障转移的一次请求可能有多条)。
+            这组聚合出错时整个字段缺省,不影响上面的基础用量。
+          type: object
+          properties:
+            today: { $ref: '#/components/schemas/UsageTotals' }
+            yesterday: { $ref: '#/components/schemas/UsageTotals' }
+            day: { $ref: '#/components/schemas/UsageTotals' }
+            hourly:
+              type: array
+              maxItems: 24
+              description: 今日分时(只列有请求的小时,小时按 UTC)
+              items:
+                type: object
+                properties:
+                  hour: { type: integer }
+                  requests: { type: integer, format: int64 }
+                  tokens: { type: integer, format: int64 }
+                  failures: { type: integer, format: int64 }
+                required: [hour, requests, tokens, failures]
+            peak_rpm:
+              type: integer
+              format: int64
+              description: 今日每分钟请求数的峰值
+            channels:
+              type: array
+              maxItems: 20
+              description: 近 24 小时各渠道,按请求数降序(缓存命中的请求没有渠道,不计入)
+              items:
+                type: object
+                properties:
+                  provider_id: { type: string }
+                  requests: { type: integer, format: int64 }
+                  tokens: { type: integer, format: int64 }
+                  failures: { type: integer, format: int64 }
+                  cost: { type: number, description: 用户侧消费(元) }
+                  avg_latency_ms: { type: integer, format: int64, description: 成功请求的平均延迟;没有成功请求时为 0 }
+                required: [provider_id, requests, tokens, failures, cost, avg_latency_ms]
+            models:
+              type: array
+              maxItems: 8
+              description: 近 24 小时按 tokens 降序
+              items:
+                type: object
+                properties:
+                  model: { type: string }
+                  requests: { type: integer, format: int64 }
+                  tokens: { type: integer, format: int64 }
+                  cost: { type: number }
+                  cached_tokens: { type: integer, format: int64 }
+                required: [model, requests, tokens, cost, cached_tokens]
+            errors:
+              type: array
+              description: 近 24 小时失败按 HTTP 状态码,按次数降序(没有状态码的记 0)
+              items:
+                type: object
+                properties:
+                  status_code: { type: integer }
+                  count: { type: integer, format: int64 }
+                required: [status_code, count]
+            top_errors:
+              type: array
+              maxItems: 5
+              description: 近 24 小时失败原因(错误信息前 120 字),按次数降序
+              items:
+                type: object
+                properties:
+                  message: { type: string }
+                  count: { type: integer, format: int64 }
+                required: [message, count]
+          required: [today, yesterday, day, hourly, peak_rpm, channels, models, errors, top_errors]
       required: [today, week, month, daily, top_models]
+
+    UsageTotals:
+      type: object
+      description: 一个时间窗口内的用量合计(请求日志明细口径)
+      properties:
+        requests: { type: integer, format: int64 }
+        tokens: { type: integer, format: int64 }
+        failures: { type: integer, format: int64 }
+        success_rate:
+          type: number
+          description: 百分数(两位小数);没有请求时为 0
+        avg_latency_ms:
+          type: integer
+          format: int64
+          description: 成功请求的平均延迟;没有成功请求时为 0
+        cost: { type: number, description: 用户侧消费(元) }
+        prompt_tokens: { type: integer, format: int64 }
+        cached_tokens: { type: integer, format: int64 }
+        active_users:
+          type: integer
+          format: int64
+          description: 有请求的用户数
+      required: [requests, tokens, failures, success_rate, avg_latency_ms, cost, prompt_tokens, cached_tokens, active_users]
 
     GlobalStats:
       type: object
@@ -4725,8 +4869,9 @@ components:
           type: array
           items: {type: string}
           description: |
-            上游 coding-plan 模型目录(用于管理端「上游有未加入渠道的模型」提示;
-            后台自动刷新不会自动写回渠道 models,手动刷新才会同步)
+            上游 coding-plan 模型目录(用于管理端「上游有未加入渠道的模型」提示)。
+            只进这份缓存:刷新账号信息(手动、后台)都不写回渠道 models——渠道的
+            模型清单只在刚建好渠道且还空着时用它填一次,之后要同步走「获取模型」勾选
         warnings:
           type: array
           items: {type: string}

@@ -1,10 +1,24 @@
 # 构建上下文只保留源码;产物、数据、密钥一律排除。
+# 构建阶段是 `COPY . .`:这里没排除的本地文件都会进构建层的缓存,与 .gitignore 同口径。
 target/
 **/*.db
 **/*.db-shm
 **/*.db-wal
 .env
+.secret
 .git/
 .github/
 Dockerfile
 docker-compose.yml
+
+# 本地工作环境:会话数据与运行数据,构建用不到
+.zcode/
+data/
+**/*.log
+REVIEW.md
+
+# 前端依赖与产物在镜像里由 build.rs 现装(npm ci)现编:宿主机上的是另一套平台的
+# 二进制和增量缓存,带进去既拖慢上下文上传,也可能干扰容器内的 tsc -b。
+frontend/node_modules/
+frontend/dist/
+**/*.tsbuildinfo

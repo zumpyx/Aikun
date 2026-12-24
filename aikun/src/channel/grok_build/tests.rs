@@ -943,11 +943,11 @@ fn device_poll_transient_outcomes_keep_login_flow() {
     });
 }
 
-/// 账号信息:三节齐全且模型写回渠道;凭证作废 → 200 + revoked(不是 401);
-/// 换发暂时失败 → revoked=false 且各节 *_error 写明;非 Grok 渠道 → 400;
-/// 渠道不存在 → 404。
+/// 账号信息:三节齐全、模型目录进缓存但不写回渠道;凭证作废 → 200 + revoked
+/// (不是 401);换发暂时失败 → revoked=false 且各节 *_error 写明;非 Grok 渠道 →
+/// 400;渠道不存在 → 404。
 #[test]
-fn account_info_handler_sections_revoked_and_models_writeback() {
+fn account_info_handler_sections_revoked_and_models_untouched() {
     let _issuer = crate::channel::test_support::lock_issuer();
     run_big_stack(async {
         let issuer = MockServer::start().await;
@@ -997,7 +997,10 @@ fn account_info_handler_sections_revoked_and_models_writeback() {
         assert_eq!(info["billing"]["usage_percent"], 40.0);
         assert_eq!(info["models"], json!(["grok-4.6"]));
         let row = store.channels.get_provider(&p.id).await.unwrap().unwrap();
-        assert_eq!(row.models, r#"["grok-4.6"]"#, "拿到模型时写回渠道");
+        assert_eq!(
+            row.models, r#"["grok-test"]"#,
+            "手动刷新不改渠道模型清单:上游目录只进账号信息缓存"
+        );
         // 三节请求都带 access token 与版本门禁头
         for path in ["/v1/user", "/v1/billing", "/v1/models"] {
             let reqs = issuer.requests_to(path);
@@ -1066,8 +1069,8 @@ fn account_info_handler_sections_revoked_and_models_writeback() {
     });
 }
 
-/// 后台自动刷新(sync_models=false)只更新账号信息缓存,不覆盖渠道模型清单;
-/// 手动刷新(POST)仍把上游模型目录写回渠道。
+/// 后台自动刷新与手动刷新都只更新账号信息缓存里的上游目录,**不改**渠道的模型
+/// 清单:用户删掉的模型(这里是 grok-4.7)不该因为刷一下就回来。
 #[test]
 fn silent_refresh_keeps_channel_models_but_updates_cached_catalog() {
     let _issuer = crate::channel::test_support::lock_issuer();
@@ -1077,7 +1080,9 @@ fn silent_refresh_keeps_channel_models_but_updates_cached_catalog() {
         let _restore = RestoreIssuer;
         let store = test_store().await;
         let state = crate::channel::test_support::app_state(&store);
-        let token = jwt(json!({"sub": "u-1", "email": "me@x.ai", "tier": 1}));
+        // subject 用别的测试没用过的值:TokenManager 是进程级单例,note_rejected 按
+        // token 字符串失效缓存,与并行的用例撞了会被带偏
+        let token = jwt(json!({"sub": "u-silent-catalog", "email": "me@x.ai", "tier": 1}));
         issuer.on(
             "/oauth2/token",
             vec![
@@ -1107,9 +1112,7 @@ fn silent_refresh_keeps_channel_models_but_updates_cached_catalog() {
             vec![Reply::ok(models.clone()), Reply::ok(models)],
         );
 
-        let Json(info) = fetch_and_save_account_info(&state, &p.id, false)
-            .await
-            .unwrap();
+        let Json(info) = fetch_and_save_account_info(&state, &p.id).await.unwrap();
         assert_eq!(info["models"], json!(["grok-4.6", "grok-4.7"]));
         let row = store.channels.get_provider(&p.id).await.unwrap().unwrap();
         assert_eq!(row.models, r#"["grok-test"]"#, "自动刷新不应改渠道模型清单");
@@ -1118,17 +1121,34 @@ fn silent_refresh_keeps_channel_models_but_updates_cached_catalog() {
             .expect("账号信息已落库");
         assert_eq!(saved["models"], json!(["grok-4.6", "grok-4.7"]));
 
-        let Json(_) = account_info_handler(
+        // 用户把清单改成只用 grok-4.6(相当于删掉了 grok-4.7),再手动刷新
+        store
+            .channels
+            .update_provider(
+                &p.id,
+                ProviderPatch {
+                    models_json: Some(r#"["grok-4.6"]"#.into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let Json(info) = account_info_handler(
             State(state.clone()),
             Path(p.id.clone()),
             axum::http::Method::POST,
         )
         .await
         .unwrap();
+        assert_eq!(
+            info["models"],
+            json!(["grok-4.6", "grok-4.7"]),
+            "响应里仍带完整上游目录(界面据此提醒)"
+        );
         let row = store.channels.get_provider(&p.id).await.unwrap().unwrap();
         assert_eq!(
-            row.models, r#"["grok-4.6","grok-4.7"]"#,
-            "手动刷新仍写回上游目录"
+            row.models, r#"["grok-4.6"]"#,
+            "手动刷新不改渠道模型清单:删掉的 grok-4.7 没有回来"
         );
     });
 }

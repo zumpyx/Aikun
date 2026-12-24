@@ -30,7 +30,6 @@ use serde_json::Value;
 
 const TICKET_PATH: &str = "/api/v1/off-peak/ticket";
 const STATUS_PATH: &str = "/api/v1/off-peak/ticket/status";
-const SETTLE_PATH_FMT: &str = "/api/v1/off-peak/ticket/{tid}/settle";
 const MESSAGES_PATH: &str = "/api/v1/off-peak/anthropic/v1/messages";
 
 /// 每渠道票上下文(task_id 决定上游幂等;expired/settled 后换新)。
@@ -396,21 +395,4 @@ pub async fn chat(
         TICKETS.lock().unwrap().remove(&cache_key);
     }
     Ok((resp, waited))
-}
-
-/// 显式结算(目前仅诊断用;网关正常路径不 settle——保持窗口可复用)。
-#[allow(dead_code)]
-pub async fn settle(base: &str, jwt: &str, ticket_id: &str) -> Result<(), String> {
-    let path = SETTLE_PATH_FMT.replace("{tid}", ticket_id);
-    request_json(
-        reqwest::Method::POST,
-        base,
-        &path,
-        jwt,
-        Some(&Value::Null),
-        None,
-        None,
-    )
-    .await?;
-    Ok(())
 }

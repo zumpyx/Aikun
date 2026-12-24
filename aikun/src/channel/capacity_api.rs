@@ -1,9 +1,9 @@
 //! 手写管理面路由:响应缓存状态 / 运行时设置,以及渠道容量快照。
 //! 走与其它手写管理路由相同的 require_admin + auth_middleware 装配。
 
+use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
-use axum::{Json, response::IntoResponse};
 use serde_json::{Value, json};
 
 use crate::AppState;
@@ -112,12 +112,4 @@ pub async fn capacity_refresh(
             )
         })?;
     capacity_list(State(state)).await
-}
-
-/// 手写路由统一错误体在 handler 的 `Result` 里需要能转成 Response;
-/// axum 对 `(StatusCode, Json)` 已实现 IntoResponse。
-#[allow(dead_code)]
-fn _assert_into_response() {
-    fn take<T: IntoResponse>(_: T) {}
-    let _ = take::<(StatusCode, Json<Value>)>;
 }

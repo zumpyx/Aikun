@@ -74,6 +74,26 @@ fn fingerprints_match_case_insensitively() {
     assert_eq!(rewrite_scanned(&out), None);
 }
 
+/// 每一句指纹单独出现(不和别的命中同处一篇文本)也要被改掉:客户端会把系统提示拆成
+/// 多个文本块,逐块改写时不能指望「同一篇里碰巧还有别的命中」来通过探针。
+#[test]
+fn every_fingerprint_is_rewritten_on_its_own() {
+    for f in FINGERPRINTS {
+        let text = format!("{f}\ntrailing");
+        let out = rewrite_scanned(&text).unwrap_or_else(|| panic!("单独出现的指纹没被改写:{f}"));
+        leaves_no_fingerprint(&out);
+        assert!(out.ends_with("\ntrailing"), "{f} -> {out}");
+        assert_eq!(rewrite_scanned(&out), None, "幂等:{out}");
+    }
+    // 改词表之外的规则式改写单独出现同样生效
+    let out = rewrite_scanned("Main branch (you will usually use this for PRs): main").unwrap();
+    assert_eq!(
+        out,
+        "Default branch (you will usually use this for PRs): main"
+    );
+    assert_eq!(rewrite_scanned("普通对话,没有探针。"), None);
+}
+
 #[test]
 fn user_and_tool_messages_are_untouched() {
     let mut body = json!({

@@ -32,15 +32,7 @@ export function AccountBatchDialog({ def, onOpenChange, onOnlineLogin }: {
   // 最近一次从上游拉到的目录(勾选窗用;未拉过为 null)
   const [fetched, setFetched] = useState<string[] | null>(null)
   const [fetching, setFetching] = useState(false)
-  const [modelsStatus, setModelsStatus] = useState(
-    def.kind === 'zcode'
-      ? '可留空。建号后会自动获取账号信息并写入模型'
-      : oauthManaged
-        ? `可留空,默认 ${def.defaultModels?.join(' / ') ?? '-'};建好后在「详情」里点「获取模型」同步上游目录`
-        : def.defaultModels
-          ? `可留空,默认 ${def.defaultModels.join(' / ')}`
-          : '可留空',
-  )
+  const [modelsStatus, setModelsStatus] = useState('')
   const [priority, setPriority] = useState('0')
   const [weight, setWeight] = useState('1.0')
   const [busy, setBusy] = useState(false)
@@ -49,7 +41,7 @@ export function AccountBatchDialog({ def, onOpenChange, onOnlineLogin }: {
   const pullModels = async (): Promise<string[] | null> => {
     if (oauthManaged) {
       // 拿粘贴的 refresh token 去 /models 换发一次就会把它轮换掉,新值又没处落库
-      setModelsStatus('订阅渠道请先创建,再到「详情」里点「获取模型」')
+      setModelsStatus('请先创建账号,再到「详情」里获取模型')
       return null
     }
     const key = keyList(keys)[0]
@@ -69,10 +61,10 @@ export function AccountBatchDialog({ def, onOpenChange, onOnlineLogin }: {
       })
       if (r.ok && (r.data.models ?? []).length > 0) {
         setFetched(r.data.models!)
-        setModelsStatus(`已获取 ${r.data.models!.length} 个模型,勾选要开放的`)
+        setModelsStatus(`已获取 ${r.data.models!.length} 个模型`)
         return r.data.models!
       }
-      setModelsStatus(errMsg(r) || '未能获取，可手动添加')
+      setModelsStatus(errMsg(r) || '未能获取')
       return null
     } finally {
       setFetching(false)
@@ -119,12 +111,12 @@ export function AccountBatchDialog({ def, onOpenChange, onOnlineLogin }: {
     <Dialog open onOpenChange={onOpenChange}>
       <DialogContent title={`添加${def.label}账号`}>
         <form className="space-y-3.5" onSubmit={(e) => { e.preventDefault(); void submit() }}>
-          <p className="text-xs text-muted-foreground">
+          <p className="text-xs leading-relaxed text-muted-foreground">
             {def.hint}
             {def.docs_url && <> · <a className="text-primary hover:underline" href={def.docs_url} target="_blank" rel="noopener">文档</a></>}
           </p>
           {def.onlineLogin && (
-            <Button type="button" variant="outline" className="w-full" onClick={onOnlineLogin}>用「在线登录」一键授权(推荐)</Button>
+            <Button type="button" variant="outline" className="w-full" onClick={onOnlineLogin}>在线登录</Button>
           )}
           <div className="space-y-1.5">
             <Label>{def.keyPlaceholder}</Label>
@@ -133,7 +125,7 @@ export function AccountBatchDialog({ def, onOpenChange, onOnlineLogin }: {
           <ProxyField
             initial={def.defaultProxy ?? ''}
             onChange={(v) => setProxyUrl(v ?? '')}
-            hint={def.proxyIgnored ? '该类型一律直连,选了代理也会被网关忽略' : undefined}
+            hint={def.proxyIgnored ? '该类型一律直连' : undefined}
           />
           {/* OAuth 托管类型不在建号前拉模型(见 pullModels);建好后在「详情」里拉 */}
           <ModelsEditor
@@ -143,7 +135,7 @@ export function AccountBatchDialog({ def, onOpenChange, onOnlineLogin }: {
             onFetch={pullModels}
             fetching={fetching}
             canFetch={!oauthManaged}
-            hint={`${modelsStatus}${oauthManaged ? `;留空则使用默认模型(${def.defaultModels?.join(' / ') ?? '-'})` : ';留空则建号后自动获取'}`}
+            hint={modelsStatus || (oauthManaged ? '留空使用默认模型' : '留空则建号后自动获取')}
           />
           <div className="grid grid-cols-2 gap-2">
             <div className="space-y-1.5">

@@ -1126,11 +1126,11 @@ fn device_poll_terminal_outcomes() {
     });
 }
 
-/// 账号信息 handler:三节齐全且模型写回渠道(渠道行里填了不可达代理也不理);凭证
+/// 账号信息 handler:三节齐全、模型目录进缓存但不写回渠道(渠道行里填了不可达代理也不理);凭证
 /// 作废 → 200 + revoked(不是 401);换发暂时失败 → revoked=false 且各节 *_error
 /// 写明;非 Kimi 渠道 → 400;渠道不存在 → 404。
 #[test]
-fn account_info_handler_sections_revoked_and_models_writeback() {
+fn account_info_handler_sections_revoked_and_models_untouched() {
     let _host = lock_kimi_host();
     run_big_stack(async {
         let upstream = MockServer::start().await;
@@ -1184,7 +1184,10 @@ fn account_info_handler_sections_revoked_and_models_writeback() {
         assert_eq!(info["wallet"]["balance"], 0.09);
         assert_eq!(info["models"], json!(["k3"]));
         let row = store.channels.get_provider(&p.id).await.unwrap().unwrap();
-        assert_eq!(row.models, r#"["k3"]"#, "拿到模型时写回渠道");
+        assert_eq!(
+            row.models, r#"["k3"]"#,
+            "手动刷新不改渠道模型清单:上游目录只进账号信息缓存"
+        );
         // 三节请求都带 access token 与设备头;换发用的是国内站 token 端点
         for path in ["/coding/v1/me", "/coding/v1/usages", "/coding/v1/models"] {
             let reqs = upstream.requests_to(path);
@@ -1257,8 +1260,8 @@ fn account_info_handler_sections_revoked_and_models_writeback() {
     });
 }
 
-/// 后台自动刷新(sync_models=false)只更新账号信息缓存,不覆盖渠道模型清单;
-/// 手动刷新(POST)仍按原行为把上游模型目录写回渠道。
+/// 后台自动刷新与手动刷新都只更新账号信息缓存里的上游目录,**不改**渠道的模型
+/// 清单:用户删掉的模型(这里是 k4)不该因为刷一下就回来。
 #[test]
 fn silent_refresh_keeps_channel_models_but_updates_cached_catalog() {
     let _host = lock_kimi_host();
@@ -1271,8 +1274,10 @@ fn silent_refresh_keeps_channel_models_but_updates_cached_catalog() {
         upstream.on(
             TOKEN,
             vec![
-                Reply::ok(json!({"access_token": "access-1", "refresh_token": "refresh-1", "expires_in": 3600})),
-                Reply::ok(json!({"access_token": "access-2", "refresh_token": "refresh-2", "expires_in": 3600})),
+                // 假 access token 用别的测试没用过的字符串:TokenManager 是进程级单例,
+                // note_rejected 按 token 字符串失效缓存,与并行的用例撞了会被带偏
+                Reply::ok(json!({"access_token": "access-silent-catalog-1", "refresh_token": "refresh-1", "expires_in": 3600})),
+                Reply::ok(json!({"access_token": "access-silent-catalog-2", "refresh_token": "refresh-2", "expires_in": 3600})),
             ],
         );
         let base = format!("{}/coding/v1", upstream.base);
@@ -1298,9 +1303,7 @@ fn silent_refresh_keeps_channel_models_but_updates_cached_catalog() {
             vec![Reply::ok(models.clone()), Reply::ok(models)],
         );
 
-        let Json(info) = fetch_and_save_account_info(&state, &p.id, false)
-            .await
-            .unwrap();
+        let Json(info) = fetch_and_save_account_info(&state, &p.id).await.unwrap();
         assert_eq!(info["models"], json!(["k3", "k4"]), "账号信息里带上游目录");
         let row = store.channels.get_provider(&p.id).await.unwrap().unwrap();
         assert_eq!(row.models, r#"["k3"]"#, "自动刷新不应改渠道模型清单");
@@ -1309,8 +1312,8 @@ fn silent_refresh_keeps_channel_models_but_updates_cached_catalog() {
             .expect("账号信息已落库");
         assert_eq!(saved["models"], json!(["k3", "k4"]));
 
-        // 手动刷新仍同步模型目录
-        let Json(_) = account_info_handler(
+        // 手动刷新也不动模型清单:响应里仍带完整上游目录(界面据此提醒)
+        let Json(info) = account_info_handler(
             State(state.clone()),
             Path(p.id.clone()),
             axum::http::Method::POST,
@@ -1318,7 +1321,11 @@ fn silent_refresh_keeps_channel_models_but_updates_cached_catalog() {
         .await
         .unwrap();
         let row = store.channels.get_provider(&p.id).await.unwrap().unwrap();
-        assert_eq!(row.models, r#"["k3","k4"]"#, "手动刷新仍写回上游目录");
+        assert_eq!(info["models"], json!(["k3", "k4"]));
+        assert_eq!(
+            row.models, r#"["k3"]"#,
+            "手动刷新不改渠道模型清单:删掉的 k4 没有回来"
+        );
     });
 }
 

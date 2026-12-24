@@ -36,7 +36,7 @@ pub use url::build_api_url;
 /// 渠道适配器接口。所有方法都有与现网行为一致的默认实现,
 /// 适配器只覆写和标准协议不同的部分。
 ///
-/// 方法均为同步:网络 I/O 统一在 [`transport::send_request`] 里完成,
+/// 方法均为同步:网络 I/O 统一在二进制侧的 `transport::send_request` 里完成,
 /// 适配器只做请求 / 响应的"形状修补",便于单测、也不引入 async-trait 依赖。
 pub trait ChannelAdapter: Send + Sync + 'static {
     /// 渠道类型标识,写入 providers.channel_kind(小写、稳定、不可改名)。
@@ -55,10 +55,10 @@ pub trait ChannelAdapter: Send + Sync + 'static {
         false
     }
 
-    /// 是否为「反代应用」渠道。管理面按它把渠道分成两页:反代应用
-    /// (zcode / minimax-code / …)归反代页,其余(通用、DeepSeek 等)归标准
-    /// 渠道页。默认 false;分类表由 [`ChannelRegistry::proxy_kinds`] 从这里
-    /// 推导,新增渠道类型不需要再改分类 SQL。
+    /// 是否为「反代应用」渠道(ZCode / MiniMax Code / Grok Build / Kimi Code /
+    /// WorkBuddy / Qoder 这类自带账号体系的反代应用)。管理面据此给渠道分类别
+    /// (`category` = proxy / standard,渠道列表按它筛选);默认 false。类别表由
+    /// `ChannelRegistry::proxy_kinds` 从这里推导,新增渠道类型不需要再改分类 SQL。
     fn is_proxy_app(&self) -> bool {
         false
     }

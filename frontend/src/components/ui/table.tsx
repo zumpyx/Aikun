@@ -4,7 +4,9 @@ import { cn } from '@/lib/utils'
 export function Table({ className, ...props }: React.TableHTMLAttributes<HTMLTableElement>) {
   return (
     <div className="w-full overflow-auto">
-      <table className={cn('w-full caption-bottom text-sm', className)} {...props} />
+      {/* 单元格行高用后代选择器给:写进 TH / TD 的基础类会被 twMerge 在遇到 text-xs 时去掉,
+          而窄屏下表头和日期这类格子一定会折行,1.33 的行高挤在一起。 */}
+      <table className={cn('w-full caption-bottom text-sm [&_td]:leading-relaxed [&_th]:leading-relaxed', className)} {...props} />
     </div>
   )
 }

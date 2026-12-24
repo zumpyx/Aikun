@@ -22,6 +22,8 @@
 //!
 //! 这里只做同义改写与等价归一:命不中的字节原样出站,每一步都幂等。
 
+use std::sync::LazyLock;
+
 use serde_json::{Map, Value, json};
 
 use super::schema;
@@ -157,7 +159,10 @@ const HEADS: &[&str] = &["agent", "assistant", "model", "ai", "llm"];
 /// 上游把 `CLI tool` 的拼法也补进了词条,整句中性化。
 const CODEX_INTRO: &str = "you are a coding agent running in the codex cli";
 
-/// 需要进改写链的探针(小写)。一条都没有的文本逐字节不变。
+/// 先过一遍的探针(小写):规则式改写(自述句、计费头)各自的关键片段,外加改词表里
+/// 最常见的几段。一条都不命中的文本逐字节不变。按句改写不以这里为准——改词表的
+/// 每一行本身就是探针([`PHRASE_KEYS`]),否则某一句单独出现(不和别的命中同处
+/// 一篇文本)时会被挡在外面、原样放行。
 const PROBES: &[&str] = &[
     "you are",
     "deepseek harness",
@@ -170,6 +175,14 @@ const PROBES: &[&str] = &[
     "identify yourself as",
     "model_identity",
 ];
+
+/// 改词表每一行的小写原文。
+static PHRASE_KEYS: LazyLock<Vec<String>> = LazyLock::new(|| {
+    PHRASES
+        .iter()
+        .map(|(from, _)| from.to_ascii_lowercase())
+        .collect()
+});
 
 /// Claude Code 2.1.37+ 会把计费归因头作为 system 的第一个文本块发出来;上游把键名当
 /// 保留字,出现即拦。
@@ -430,7 +443,9 @@ fn rewrite_carrier(text: &str, assistant: bool) -> Option<String> {
 /// 同义改写一段会被上游扫描的文本。没命中返回 None。
 fn rewrite_scanned(text: &str) -> Option<String> {
     let lower = text.to_ascii_lowercase();
-    if !PROBES.iter().any(|p| lower.contains(p)) {
+    if !PROBES.iter().any(|p| lower.contains(p))
+        && !PHRASE_KEYS.iter().any(|from| lower.contains(from.as_str()))
+    {
         return None;
     }
     let mut cur = text.to_string();

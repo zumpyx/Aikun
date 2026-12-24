@@ -7,7 +7,7 @@
 //! * **国内账号(BigModel)**:优先 `POST {base}/api/v1/ultra/anthropic/v1/messages`
 //!   (官方 Coding Plan gateway 转发 ultra 路径);有业务 token 时用 PAT 鉴权打同一 ultra 路径;
 //! * **国际账号**:`POST {base}/api/v1/ultra-zai/anthropic/v1/messages`;
-//! * 旧 `zcode-plan` 路径仅作兼容保底;
+//! * 旧 `zcode-plan` 对话路径不再使用(只剩 billing 余额查询还挂在它下面);
 //! * 鉴权:**JWT(ZCode 客户端登录态,渠道的 api_key 字段)同时放
 //!   `x-api-key` 与 `Authorization: Bearer`**——与 generic 的 Anthropic
 //!   默认鉴权头一致,无需覆写;
@@ -50,9 +50,6 @@ use crate::ChannelAdapter;
 pub struct ZcodeAdapter;
 
 pub const KIND: &str = "zcode";
-
-/// 旧 plan 路径(兼容保底;官方订阅档已迁移到 ultra)。
-pub const PLAN_MESSAGES_PATH: &str = "/api/v1/zcode-plan/anthropic/v1/messages";
 
 /// 国内 BigModel 账号官方 Coding Plan gateway 转发路径(ultra)。
 pub const ULTRA_MESSAGES_PATH: &str = "/api/v1/ultra/anthropic/v1/messages";

@@ -113,13 +113,8 @@ async fn recent_logs(
             .billing
             .query_logs(
                 &LogFilters {
-                    user_id: None,
-                    api_key_id: None,
                     provider_id: Some(provider_id.to_string()),
-                    model: None,
-                    success: None,
-                    since: None,
-                    until: None,
+                    ..Default::default()
                 },
                 10,
                 0,

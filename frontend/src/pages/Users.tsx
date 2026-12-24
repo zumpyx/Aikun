@@ -126,13 +126,12 @@ function BatchModal({ open, onOpenChange }: { open: boolean; onOpenChange: (v: b
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent title="批量创建用户" className="w-[min(94vw,640px)]">
-        <p className="mb-2.5 text-xs text-muted-foreground">
-          每行一个用户，格式：<code>用户名,密码,显示名</code>。密码可留空（自动生成并只显示一次），显示名可省略。<br />
-          示例：<code>alice,,爱丽丝</code> 或 <code>bob,pass123</code>
+        <p className="mb-2.5 text-xs leading-relaxed text-muted-foreground">
+          每行一个:<code>用户名,密码,显示名</code>;密码可留空(自动生成),显示名可省略。
         </p>
         <Textarea rows={8} className="font-mono text-xs" value={text} onChange={(e) => setText(e.target.value)} placeholder={'alice,,爱丽丝\nbob,pass123\ncarol'} />
         <div className="mt-3 space-y-1.5">
-          <Label>角色（应用于全部）</Label>
+          <Label>角色</Label>
           <select className="h-9 w-full rounded-md border border-border bg-card px-3 text-sm" value={role} onChange={(e) => setRole(e.target.value)}>
             <option value="user">User</option>
             <option value="admin">Admin</option>
@@ -191,7 +190,7 @@ function AdjustModal({ user, onOpenChange }: { user: UserRow; onOpenChange: (v: 
     <Dialog open onOpenChange={onOpenChange}>
       <DialogContent title={`调账 — ${user.username}(当前 ¥${fmtCost(user.balance ?? 0)})`}>
         <form className="space-y-3.5" onSubmit={(e) => { e.preventDefault(); void submit() }}>
-          <div className="space-y-1.5"><Label>金额(元,正=充值 recharge,负=扣减 adjust)</Label><Input type="number" step="0.0001" value={amount} onChange={(e) => setAmount(e.target.value)} placeholder="10 或 -5" /></div>
+          <div className="space-y-1.5"><Label>金额(元,正数充值,负数扣减)</Label><Input type="number" step="0.0001" value={amount} onChange={(e) => setAmount(e.target.value)} placeholder="10 或 -5" /></div>
           <div className="space-y-1.5"><Label>备注(可选)</Label><Input value={note} onChange={(e) => setNote(e.target.value)} placeholder="调账原因" /></div>
           <div className="flex justify-end gap-2 pt-2">
             <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>取消</Button>
@@ -280,10 +279,7 @@ export default function Users() {
   return (
     <div className="space-y-4">
       <div className="flex items-center justify-between">
-        <div>
-          <h2 className="text-xl font-bold">用户管理</h2>
-          <p className="text-sm text-muted-foreground">管理系统用户与权限</p>
-        </div>
+        <h2 className="text-xl font-bold">用户管理</h2>
         <div className="flex gap-2">
           <Button variant="outline" onClick={() => setBatchOpen(true)}>批量创建</Button>
           <Button onClick={() => setUserModal({ open: true, editing: null })}>+ 添加用户</Button>

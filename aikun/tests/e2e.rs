@@ -2051,6 +2051,57 @@ async fn dashboard_stats_aggregations_new_paths() {
         .unwrap();
     assert_eq!(gpt4["requests"], 4);
 
+    // overview(运营总览):同一批明细按今日 / 近 24 小时两个窗口各合计一遍,成功率、
+    // 活跃用户、各渠道 / 模型 / 失败分布齐全
+    let o = &u["overview"];
+    assert_eq!(o["today"]["requests"], 5, "{o}");
+    assert_eq!(o["today"]["failures"], 3);
+    assert_eq!(o["today"]["success_rate"], 40.0);
+    assert_eq!(o["today"]["active_users"], 1);
+    assert!(o["today"]["cost"].as_f64().is_some_and(|c| c >= 0.0));
+    assert_eq!(o["day"]["requests"], 5, "这批请求都在近 24 小时内");
+    let channels = o["channels"].as_array().unwrap();
+    assert_eq!(channels.len(), 1, "只经过一个渠道:{o}");
+    assert_eq!(channels[0]["requests"], 5);
+    assert_eq!(channels[0]["failures"], 3);
+    assert!(
+        channels[0]["provider_id"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "{o}"
+    );
+    let models = o["models"].as_array().unwrap();
+    assert_eq!(models[0]["model"], "gpt-4", "按 tokens 降序:{o}");
+    assert_eq!(models[0]["requests"], 4);
+    assert_eq!(
+        models[0]["tokens"], 100,
+        "失败行 tokens=0,只有成功那条的 100:{o}"
+    );
+    assert_eq!(
+        (
+            models[1]["model"].as_str(),
+            models[1]["requests"].as_i64(),
+            models[1]["tokens"].as_i64()
+        ),
+        (Some("gpt-4o"), Some(1), Some(50))
+    );
+    let failed: i64 = o["errors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["count"].as_i64().unwrap())
+        .sum();
+    assert_eq!(failed, 3, "失败按状态码分组的次数之和:{o}");
+    let hourly: i64 = o["hourly"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h["requests"].as_i64().unwrap())
+        .sum();
+    assert_eq!(hourly, 5, "今日分时加起来等于今日请求数:{o}");
+    assert!(o["peak_rpm"].as_i64().unwrap() >= 1, "{o}");
+    assert_eq!(o["yesterday"]["requests"], 0, "昨天没有请求:{o}");
+
     // system-stats:api_keys=1、users=3(默认 admin + e2e + plain)、
     // providers=1、requests_today=5
     let s = app.admin_get("/api/system/stats").await;
@@ -3629,6 +3680,97 @@ async fn zcode_account_info_fetch_and_backfill() {
         .unwrap();
     let info: Value = r.json().await.unwrap();
     assert_eq!(info["name_updated"], false, "手动命名不覆盖");
+}
+
+/// 刷新账号信息**不改渠道的模型清单**:用户删掉的模型不该因为刷一下就回来。
+/// 上游目录只进账号信息缓存(响应里的 models 仍是完整目录,界面据此提醒),要
+/// 同步走「获取模型」勾选。连刷两次都一样。
+#[tokio::test]
+async fn zcode_account_info_refresh_keeps_curated_models() {
+    let mock = MockUpstream::start().await;
+    let app = TestApp::spawn_with_env(&[("AIKUN_HEALTH_CHECK_INTERVAL", "3600")]).await;
+    let admin = app.admin_token().await;
+
+    // zcode 渠道,清单里只留上游目录两个模型里的一个(相当于用户删过)
+    let pid = app
+        .seed_provider(&ProviderSeed {
+            name: "我的 ZCode",
+            protocol: "anthropic",
+            base_url: &mock.base,
+            models: &["glm-5.4"],
+            api_key: "jwt-info",
+            ..ProviderSeed::default()
+        })
+        .await;
+    let r = app
+        .client()
+        .patch(format!("{}/api/providers/{pid}", app.base))
+        .bearer_auth(&admin)
+        .json(&json!({"channel_kind": "zcode"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200, "PATCH channel_kind=zcode");
+
+    // 上游脚本(按请求先后):billing/balance → reset/status → client/configs →
+    // 内置配置 JSON(Coding Plan 的 builtinModelIds 比渠道清单多一个)
+    let builtin = format!("{}/builtin.json", mock.base.trim_end_matches('/'));
+    let script_round = || {
+        mock.push_json(
+            200,
+            json!({"code": 0, "data": {"account_id": "acc-123", "email": "user@z.ai",
+                   "plans": [{"plan_id": "p1", "name": "Pro"}], "balances": []}}),
+        );
+        mock.push_json(
+            200,
+            json!({"code": 0, "data": {"available_five_hour_resets": [],
+                   "available_week_resets": []}}),
+        );
+        mock.push_json(
+            200,
+            json!({"code": 0, "data": {"configs": {"builtin_provider_config_json": builtin}}}),
+        );
+        mock.push_json(
+            200,
+            json!({"config": {"providerConfigRules": {"templateRules": [
+                {"templateId": "zai-api", "config": {"builtinModelIds": ["glm-5.4", "glm-5.4-air"]}}
+            ]}}}),
+        );
+    };
+    for _ in 0..2 {
+        script_round();
+        let r = app
+            .client()
+            .post(format!(
+                "{}/api/providers/{pid}/zcode/account-info",
+                app.base
+            ))
+            .bearer_auth(&admin)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200, "account-info 200");
+        let info: Value = r.json().await.unwrap();
+        assert_eq!(
+            info["models"],
+            json!(["glm-5.4", "glm-5.4-air"]),
+            "响应里仍是完整的上游目录(界面据此提醒)"
+        );
+        let row = app.provider(&pid).await;
+        assert_eq!(
+            row["models"],
+            json!(["glm-5.4"]),
+            "刷新账号信息不改模型清单:删掉的 glm-5.4-air 没有回来"
+        );
+    }
+    let cached = app
+        .admin_get(&format!("/api/providers/{pid}/zcode/account-info"))
+        .await;
+    assert_eq!(
+        cached["info"]["models"],
+        json!(["glm-5.4", "glm-5.4-air"]),
+        "缓存里留着完整目录"
+    );
 }
 
 /// ZCode 订阅/额度/重置三件套(Lite 等付费 Coding Plan):

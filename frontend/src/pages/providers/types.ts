@@ -107,9 +107,30 @@ export function fmtDuration(secs: number): string {
   return `${Math.floor(h / 24)} 天 ${h % 24} 小时`
 }
 
+/** 时间(RFC3339 或 'YYYY-MM-DD HH:MM:SS')→ 今天只写时刻,否则带月日;空值或认不出返回空串。 */
+export function fmtClock(v?: string | null): string {
+  if (!v) return ''
+  const d = new Date(v.includes('T') ? v : v.replace(' ', 'T'))
+  if (Number.isNaN(d.getTime())) return ''
+  const sameDay = d.toDateString() === new Date().toDateString()
+  return sameDay
+    ? d.toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit' })
+    : `${d.toLocaleDateString('zh-CN', { month: '2-digit', day: '2-digit' })} ${d.toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit' })}`
+}
+
 /** 冷却类型的中文标签。 */
 export function cooldownLabel(kind?: string | null): string {
   return kind === 'quota' ? '额度不足' : kind === 'rate_limit' ? '限流' : '冷却'
+}
+
+/** token 数 / 额度的紧凑量纲:1.2M / 34.5K,小的数保留原值。 */
+export function fmtAmount(v?: number | null): string {
+  if (v == null || !Number.isFinite(v)) return '-'
+  const abs = Math.abs(v)
+  if (abs >= 1_000_000_000) return `${(v / 1_000_000_000).toFixed(2)}B`
+  if (abs >= 1_000_000) return `${(v / 1_000_000).toFixed(2)}M`
+  if (abs >= 1_000) return `${(v / 1_000).toFixed(1)}K`
+  return Number.isInteger(v) ? String(v) : v.toFixed(2)
 }
 
 /** 渠道状态筛选:把一条渠道归入用户看得懂的状态集合(可同时命中多个)。 */

@@ -92,8 +92,8 @@ function initialForm(def: BuiltinDef | null, editing: ProviderDetail | null): Fo
     monthlyBudget: String(editing?.monthly_token_budget ?? 0),
     modelsStatus: def && !editing
       ? oauthDefaults.length > 0
-        ? `默认 ${oauthDefaults.join(' / ')};创建后在「详情」里点「获取模型」同步上游目录`
-        : '填入 API Key 后会自动从官方拉取最新模型'
+        ? '留空使用默认模型'
+        : '填入 API Key 后自动获取模型'
       : '',
     balanceStatus: '',
   }
@@ -307,13 +307,13 @@ function ChannelFormFields({ form, setForm, batch, def, editing, noteLocked }: {
       setForm((f) => ({
         ...f,
         modelsStatus: editing?.id
-          ? '已填入新的 refresh token:请先保存,再到「详情」里点「获取模型」'
-          : '订阅渠道请先创建,再到「详情」里点「获取模型」',
+          ? '已填入新的 refresh token,保存后可在「详情」里获取模型'
+          : '请先创建渠道,再到「详情」里获取模型',
       }))
       return null
     }
     if (apiKey.length < 8 && !editing?.id) {
-      setForm((f) => ({ ...f, modelsStatus: def ? '填入 API Key 后会自动从官方拉取最新模型' : '' }))
+      setForm((f) => ({ ...f, modelsStatus: def ? '填入 API Key 后自动获取模型' : '' }))
       return null
     }
     if (!apiKey && !editing?.id) return null
@@ -335,7 +335,7 @@ function ChannelFormFields({ form, setForm, batch, def, editing, noteLocked }: {
         setForm((f) => ({
           ...f,
           fetched: list,
-          modelsStatus: `已获取 ${list.length} 个模型（官方当前列表），可勾选只保留要开放的`,
+          modelsStatus: `已获取 ${list.length} 个模型`,
           // 自动拉取且人没改过模型框:一键填入全部
           ...(!explicit && !(f.models.trim() && f.models.trim() !== f.modelsAuto)
             ? { models: mergeModels(splitModelInput(f.models), list).join(', '), modelsAuto: text }
@@ -343,7 +343,7 @@ function ChannelFormFields({ form, setForm, batch, def, editing, noteLocked }: {
         }))
         return list
       }
-      setForm((f) => ({ ...f, modelsStatus: errMsg(r) || '未能获取模型列表，可点「获取模型列表」重试' }))
+      setForm((f) => ({ ...f, modelsStatus: errMsg(r) || '未能获取模型列表' }))
       return null
     } finally {
       setForm((f) => ({ ...f, fetching: false }))
@@ -390,21 +390,21 @@ function ChannelFormFields({ form, setForm, batch, def, editing, noteLocked }: {
   return (
     <div className="space-y-3.5">
       {def && (
-        <p className="text-xs text-muted-foreground">
+        <p className="text-xs leading-relaxed text-muted-foreground">
           {def.hint}
           {def.docs_url && <> · <a className="text-primary hover:underline" href={def.docs_url} target="_blank" rel="noopener">文档</a></>}
         </p>
       )}
       {!def && !editing && (
         <div className="space-y-1.5">
-          <Label>常用地址(点一下自动填写,仍可修改)</Label>
+          <Label>常用地址</Label>
           <div className="flex flex-wrap gap-1.5">
             {QUICK_FILLS.map((q) => (
               <button
                 key={q.id}
                 type="button"
                 onClick={() => applyQuickFill(q)}
-                className={`rounded-full border px-3 py-1 text-xs font-medium transition-colors ${activeFill?.id === q.id ? 'border-primary bg-primary/10 text-primary' : 'border-border text-muted-foreground hover:bg-muted'}`}
+                className={`rounded-full border px-3 py-1 text-xs font-medium transition-colors ${activeFill?.id === q.id ? 'border-primary bg-primary/10 text-blue-700' : 'border-border text-muted-foreground hover:bg-muted'}`}
               >
                 {q.name}
               </button>
@@ -413,12 +413,9 @@ function ChannelFormFields({ form, setForm, batch, def, editing, noteLocked }: {
         </div>
       )}
       <div className="grid grid-cols-2 gap-3">
-        <div className="space-y-1.5"><Label>名称{noteLocked ? '(即备注)' : ''}</Label><Input value={form.name} onChange={(e) => setForm((f) => ({ ...f, name: e.target.value }))} placeholder={batch ? '基础名称(自动编号 -01..)' : '例如: OpenAI'} /></div>
+        <div className="space-y-1.5"><Label>名称</Label><Input value={form.name} onChange={(e) => setForm((f) => ({ ...f, name: e.target.value }))} placeholder={batch ? '自动编号 -01、-02…' : '例如: OpenAI'} /></div>
         {!noteLocked && <div className="space-y-1.5"><Label>备注</Label><Input value={form.note} onChange={(e) => setForm((f) => ({ ...f, note: e.target.value }))} /></div>}
       </div>
-      {noteLocked && (
-        <p className="text-xs text-muted-foreground">列表里显示的就是这个名称;自动生成的 zcode- 前缀名会在获取账号信息时回填为账号标识,手动改过后不再覆盖。</p>
-      )}
       <div className="space-y-1.5"><Label>官网地址</Label><Input value={form.website} onChange={(e) => setForm((f) => ({ ...f, website: e.target.value }))} placeholder="https://..." /></div>
       {!def && (
         <>
@@ -462,14 +459,14 @@ function ChannelFormFields({ form, setForm, batch, def, editing, noteLocked }: {
             <Input
               value={form.balanceUrl}
               onChange={(e) => setForm((f) => ({ ...f, balanceUrl: e.target.value }))}
-              placeholder="不填则不支持查余额，例如 https://api.example.com/user/balance"
+              placeholder="https://api.example.com/user/balance"
             />
           </div>
         </>
       )}
       {batch ? (
         <div className="space-y-1.5">
-          <Label>API Keys(每行一个,每个 key 建一个渠道)</Label>
+          <Label>API Keys(每行一个)</Label>
           <Textarea rows={4} className="font-mono text-xs" value={form.key} onChange={(e) => setForm((f) => ({ ...f, key: e.target.value }))} placeholder={'sk-aaa\nsk-bbb\nsk-ccc'} />
         </div>
       ) : (
@@ -479,7 +476,7 @@ function ChannelFormFields({ form, setForm, batch, def, editing, noteLocked }: {
             type="password"
             value={form.key}
             onChange={(e) => setForm((f) => ({ ...f, key: e.target.value }))}
-            placeholder={oauthManaged && editing ? '留空不修改;更换凭证请粘贴新的 refresh token' : def?.keyPlaceholder ?? 'sk-...'}
+            placeholder={oauthManaged && editing ? '留空不修改' : def?.keyPlaceholder ?? 'sk-...'}
           />
         </div>
       )}
@@ -524,7 +521,7 @@ function ChannelFormFields({ form, setForm, batch, def, editing, noteLocked }: {
           <Input type="number" min={0} max={86400} value={form.quotaCooldown} onChange={(e) => setForm((f) => ({ ...f, quotaCooldown: e.target.value }))} />
         </div>
       </div>
-      <p className="text-xs text-muted-foreground">上游限流(429)或额度不足(402 / 余额不足)时渠道临时退出选路,到期自动恢复;0 = 用全局默认(限流 5 分钟、额度不足 10 分钟),上游给了 Retry-After 或错误体写了重置时间则以它为准。</p>
+      <p className="text-xs text-muted-foreground">0 = 用全局默认(限流 5 分钟、额度不足 10 分钟)</p>
       <div className="grid grid-cols-2 gap-3">
         <div className="space-y-1.5">
           <Label>每日 Token 预算</Label>
@@ -535,13 +532,13 @@ function ChannelFormFields({ form, setForm, batch, def, editing, noteLocked }: {
           <Input type="number" min={0} value={form.monthlyBudget} onChange={(e) => setForm((f) => ({ ...f, monthlyBudget: e.target.value }))} />
         </div>
       </div>
-      <p className="text-xs text-muted-foreground">预算用于没有上游额度接口的渠道估算剩余量(0 = 不限制,按 UTC 零点/月初重置);用量从请求日志聚合。剩余偏低时该渠道会自动降权,其它渠道优先。</p>
+      <p className="text-xs text-muted-foreground">0 = 不限制</p>
       <ProxyField
         initial={editing ? PROXY_KEEP : (def?.defaultProxy ?? '')}
         onChange={(v) => setForm((f) => ({ ...f, proxy: v ?? PROXY_KEEP }))}
         hint={[
           editing?.proxy_url ? `当前 ${editing.proxy_url}` : '',
-          def?.proxyIgnored ? '该类型一律直连,选了代理也会被网关忽略' : '',
+          def?.proxyIgnored ? '该类型一律直连' : '',
         ].filter(Boolean).join(' · ') || undefined}
       />
     </div>

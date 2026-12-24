@@ -46,8 +46,8 @@
 | `POST /api/api-keys` | `POST /api/api-keys` | createApiKey | 不变;201 + 明文 key 仅一次 |
 | `PATCH /api/api-keys/{id}` | `PATCH /api/api-keys/{id}` | updateApiKey | 成功响应 `{message:'updated'}` → 返回资源;空 body 400 no_fields_to_update 保留;越权 404 保留 |
 | `DELETE /api/api-keys/{id}` | `DELETE /api/api-keys/{id}` | deleteApiKey | 200 `{message}` → **204** |
-| `GET /api/logs` | `GET /api/logs` | listLogs | 裸数组 → `{items,total}`;过滤参数(limit/offset/model/success/user_id/since)全部保留同语义 |
-| `GET /api/logs/stats` | `GET /api/logs/stats` | getLogStats | 路径不变;与列表共用过滤参数保留 |
+| `GET /api/logs` | `GET /api/logs` | listLogs | 裸数组 → `{items,total}`;过滤参数(limit/offset/model/success/user_id/since)全部保留同语义;2026-12-22 起新增 `provider_id`、`q`(关键词搜索,见备注 14),行内多出 `request_id`、`api_key_name`,`user_id` / `api_key_id` / `provider_id` 由 int64 改为不透明字符串(关联记录已删除时仍为 null) |
+| `GET /api/logs/stats` | `GET /api/logs/stats` | getLogStats | 路径不变;与列表共用过滤参数保留(含 `provider_id`、`q`) |
 | `GET /api/wallet` | `GET /api/users/me/wallet` | getWalletStats | 资源化挂到当前用户;响应形状不变 |
 | `POST /api/wallet/redeem` | `POST /api/users/me/redemptions` | redeemCode | 动作端点 → "我的兑换记录"子资源;200 → **201**;400 invalid_code / 429 rate_limited / 同事务核销+加余额+流水保留 |
 | `GET /api/prices` | `GET /api/models/prices` | listPublicPrices | 与管理端价格 CRUD(`/api/prices`)分流为两个资源;裸数组 → `{items,total}` + 分页;通配展开、未定价三 null、不按 key 白名单过滤均保留 |
@@ -179,13 +179,13 @@ openapi.yaml 用 loose 的 `ProxyError` 描述,短码
     version 字段作**无鉴权探测**的建议仍未落地(handler 在 `main.rs`,
     impl 侧待办)——health 本身不入 spec,不违反"health 不进 spec"的
     约束,spec 只在此记录建议。
-12. **logs 的 `since` 是词法比较,不是时间解析**(`src/api/logs.rs:74-79`):
-    库内 created_at 是 `to_rfc3339()` 输出(+00:00 带亚秒)。发 `Z` 后缀值
-    会漏掉同秒的全部行('Z' > '.'),发非 UTC 偏移(如 +08:00)会静默漏数
-    小时。spec 对 `since` **刻意不加** `format: date-time`(避免生成客户端
-    把值"规范化"成 Z 后缀反而踩坑),并在参数描述中写明应发与库同构的
-    UTC +00:00 形态。根治(服务端解析成 DateTime 再比较)是可选的 impl
-    改进项,迁移期先按现行为如实描述。
+12. **logs 的 `since` 按时间解析后比较**(2026-12-22 更正:PostgreSQL 迁移后
+    `created_at` 是 `timestamptz`,`since` 经 `auth::parse_expiry` 解析成
+    DateTime 再比较——RFC3339 的 `Z` 后缀、带偏移、`YYYY-MM-DD`、
+    `YYYY-MM-DDTHH:MM` 都行,解析不了的值被忽略。更早的 SurrealDB 版本是
+    与库内 RFC3339 字符串做词法比较,发 `Z` 后缀会漏掉同秒的全部行;那段
+    说明已从 spec 里去掉)。spec 对 `since` 仍不加 `format: date-time`:
+    它接受的不只是 RFC3339。
 13. **5xx→4xx 过渡映射(spec 缺口,待裁决;复审 2026-11-17 单列)**:
     spec 的 Problem 词表里有 500 短码(`internal_error` / `query_failed` /
     `create_failed` / `update_failed` / `delete_failed`),但除
@@ -207,3 +207,13 @@ openapi.yaml 用 loose 的 `ProxyError` 描述,短码
     aikun-admin 服务级串行锁对并发 PATCH 互斥恢复;不走该服务的写者
     (后台健康检查/自动禁用)仍可能在读与写之间穿插,同锁事务语义待
     阶段 3 store 收编时由原子端口方法回归。
+14. **logs 新增 `provider_id` 与 `q`**(2026-12-22):两个端点(列表 / 统计)
+    同时加,口径一致。`q` 的匹配规则(空白拆词、词间 AND、纯数字按状态码
+    精确匹配、`%` `_` `\` 字面量)写在参数描述里,实现在
+    `aikun-store` 的 `log_where`。同批给响应补了 `request_id` 与
+    `api_key_name`。另外把 `RequestLog` 的 `user_id` / `api_key_id` /
+    `provider_id` 从 int64 改成 string:这是备注 2 那次拍板漏掉的一处,库内
+    ID 是 ULID,按 int64 出时这三个字段恒为 null。现在原样出;关联的用户 / key /
+    渠道已删除时仍是 null(store 对悬空引用置空的既有约定,等价
+    `ON DELETE SET NULL`,单测 `query_logs_filters_and_dangling` 锁定)。渠道还在
+    的行可以把 `provider_id` 直接回代到同名筛选参数。

@@ -78,10 +78,10 @@ function GenerateModal({ open, onOpenChange }: { open: boolean; onOpenChange: (v
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent title="批量生成兑换码">
         <form className="space-y-3.5" onSubmit={(e) => { e.preventDefault(); void generate() }}>
-          <div className="space-y-1.5"><Label>数量(1-500)</Label><Input type="number" min={1} max={500} step={1} value={count} onChange={(e) => setCount(e.target.value)} /></div>
-          <div className="space-y-1.5"><Label>单张面值(元,最多 4 位小数)</Label><Input type="number" min={0} step="0.0001" value={amount} onChange={(e) => setAmount(e.target.value)} placeholder="如 10" /></div>
+          <div className="space-y-1.5"><Label title="1–500">数量</Label><Input type="number" min={1} max={500} step={1} value={count} onChange={(e) => setCount(e.target.value)} /></div>
+          <div className="space-y-1.5"><Label title="最多 4 位小数">单张面值(元)</Label><Input type="number" min={0} step="0.0001" value={amount} onChange={(e) => setAmount(e.target.value)} placeholder="如 10" /></div>
           <div className="space-y-1.5"><Label>批次名</Label><Input value={batch} onChange={(e) => setBatch(e.target.value)} placeholder="如 2026-08 活动" /></div>
-          <div className="space-y-1.5"><Label>过期时间(UTC,留空永不过期)</Label><Input type="date" value={expires} onChange={(e) => setExpires(e.target.value)} /></div>
+          <div className="space-y-1.5"><Label title="留空永不过期;按 UTC 日期">过期时间</Label><Input type="date" value={expires} onChange={(e) => setExpires(e.target.value)} /></div>
           <div className="space-y-1.5"><Label>备注(可选)</Label><Input value={note} onChange={(e) => setNote(e.target.value)} placeholder="仅管理员可见" /></div>
           <div className="flex justify-end gap-2 pt-2">
             <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>取消</Button>
@@ -125,10 +125,7 @@ export function RedemptionSection() {
   return (
     <div className="space-y-4">
       <div className="flex items-center justify-between">
-        <div>
-          <h2 className="text-xl font-bold">兑换码</h2>
-          <p className="text-sm text-muted-foreground">批量生成兑换码,用户在钱包页兑换充值</p>
-        </div>
+        <h2 className="text-xl font-bold">兑换码</h2>
         <Button onClick={() => setGenOpen(true)}>+ 批量生成</Button>
       </div>
       {genOpen && <GenerateModal open={genOpen} onOpenChange={setGenOpen} />}
@@ -154,10 +151,10 @@ export function RedemptionSection() {
       <Card>
         <CardContent className="p-0">
           {data.length === 0 && page === 0 ? (
-            <div className="py-10 text-center text-sm text-muted-foreground">{list.isLoading ? '加载中...' : '暂无兑换码,点击右上角批量生成'}</div>
+            <div className="py-10 text-center text-sm text-muted-foreground">{list.isLoading ? '加载中...' : '暂无兑换码,点「批量生成」添加'}</div>
           ) : (
             <Table>
-              <THead><TR><TH>兑换码</TH><TH>面值(元)</TH><TH>批次</TH><TH>状态</TH><TH>使用者</TH><TH>创建时间</TH><TH>过期时间 (UTC)</TH><TH>使用时间</TH><TH>备注</TH><TH>操作</TH></TR></THead>
+              <THead><TR><TH>兑换码</TH><TH>面值(元)</TH><TH>批次</TH><TH>状态</TH><TH>使用者</TH><TH>创建时间</TH><TH title="按 UTC 日期">过期时间</TH><TH>使用时间</TH><TH>备注</TH><TH>操作</TH></TR></THead>
               <TBody>
                 {data.map((c) => (
                   <TR key={c.id}>
@@ -184,7 +181,7 @@ export function RedemptionSection() {
             </Table>
           )}
           <div className="flex items-center justify-between p-4">
-            <span className="text-sm text-muted-foreground">共 {total} 条 · 第 {page + 1}/{totalPages} 页</span>
+            <span className="text-sm leading-relaxed text-muted-foreground">共 {total} 条 · 第 {page + 1}/{totalPages} 页</span>
             <div className="flex gap-2">
               <Button size="sm" variant="outline" disabled={page === 0} onClick={() => setPage((p) => p - 1)}>上一页</Button>
               <Button size="sm" variant="outline" disabled={page + 1 >= totalPages} onClick={() => setPage((p) => p + 1)}>下一页</Button>

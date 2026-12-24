@@ -86,8 +86,8 @@ export function ModelMappingEditor({
   return (
     <div className="space-y-1.5">
       {entries.length === 0 && (
-        <p className="text-[11px] text-muted-foreground">
-          还没有映射。例:请求时用 deepseek-flash,发往上游的是 deepseek-v4.1-flash。
+        <p className="text-xs text-muted-foreground">
+          还没有映射
         </p>
       )}
       {entries.map(([a, t]) => {
@@ -152,7 +152,7 @@ export function ModelMappingEditor({
         />
         <Button size="sm" variant="outline" className="shrink-0" disabled={disabled || problem !== ''} onClick={add}>添加</Button>
       </div>
-      {problem && <p className="text-[11px] text-amber-600">{problem}</p>}
+      {problem && <p className="text-xs text-amber-700">{problem}</p>}
       <datalist id={`${listId}-alias`}>
         {models.map((m) => <option key={m} value={m} />)}
       </datalist>

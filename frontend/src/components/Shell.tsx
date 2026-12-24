@@ -29,21 +29,22 @@ export function Shell({ children }: { children: React.ReactNode }) {
     // 内容变长会把整个容器撑高,侧栏也跟着一起滚走。
     <div className="flex h-screen overflow-hidden">
       <aside className="flex w-[6.5rem] shrink-0 flex-col border-r border-border bg-card">
-        <div className="flex items-center gap-1.5 px-2 py-4 border-b border-border">
+        <div className="flex items-center gap-1.5 px-3 py-4 border-b border-border">
           <div className="flex size-7 shrink-0 items-center justify-center rounded-md bg-primary text-primary-foreground">
             <Settings2 className="size-3.5" />
           </div>
           <div className="text-xs font-bold leading-tight">Aikun</div>
         </div>
-        <nav className="flex-1 overflow-y-auto p-2 space-y-0.5">
+        <nav className="flex-1 overflow-y-auto p-3 space-y-0.5">
           {NAV.filter((n) => !n.admin || isAdmin).map((n) => (
             <NavLink
               key={n.to}
               to={n.to}
               end={n.to === '/'}
               className={({ isActive }) =>
-                `flex items-center gap-2 rounded-md px-2.5 py-2 text-sm transition-colors ${
-                  isActive ? 'bg-primary/10 text-primary font-medium' : 'text-muted-foreground hover:bg-muted hover:text-foreground'
+                `flex items-center gap-2 rounded-md px-3 py-2 text-sm transition-colors ${
+                  // 选中项用 blue-700:primary 本身落在 primary/10 的底色上只有 4.49:1
+                  isActive ? 'bg-primary/10 text-blue-700 font-medium' : 'text-muted-foreground hover:bg-muted hover:text-foreground'
                 }`
               }
             >
@@ -52,14 +53,14 @@ export function Shell({ children }: { children: React.ReactNode }) {
             </NavLink>
           ))}
         </nav>
-        <div className="border-t border-border p-3">
+        <div className="border-t border-border px-4 py-3">
           <div className="mb-2 truncate text-center text-xs text-muted-foreground" title={user?.display_name || user?.username}>
             {user?.display_name || user?.username}
           </div>
           <Button
             variant="outline"
             size="sm"
-            className="w-full"
+            className="w-full px-2"
             onClick={() => {
               logout()
               sonnerToast.success('已退出登录')
@@ -68,7 +69,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
           >
             退出登录
           </Button>
-          {version && <div className="mt-1.5 text-center text-[10px] text-muted-foreground">v{version}</div>}
+          {version && <div className="mt-1.5 text-center text-xs leading-relaxed text-muted-foreground">v{version}</div>}
         </div>
       </aside>
       <main className="min-w-0 flex-1 overflow-y-auto overflow-x-hidden p-6">{children}</main>

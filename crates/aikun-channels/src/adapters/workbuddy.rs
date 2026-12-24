@@ -5,7 +5,7 @@
 //! 国际站 `www.workbuddy.ai` 不在这里。
 //!
 //! 出站请求体在发送前要过上游的几道校验（提示词指纹门、`tool_choice` 形态、
-//! 工具 schema 写法），见 [`sanitize`] 与 [`schema`]。
+//! 工具 schema 写法），见 `sanitize` 与 `schema` 两个子模块。
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -96,7 +96,7 @@ impl ChannelAdapter for WorkBuddyAdapter {
     }
 
     /// 发送前的修补:角色归一(developer 上游不收)、输出上限、恒为流式,然后是上游的
-    /// 几道校验(提示词指纹、`tool_choice` 形态、工具 schema 写法,见 [`sanitize`])。
+    /// 几道校验(提示词指纹、`tool_choice` 形态、工具 schema 写法,见 `sanitize` 模块)。
     fn prepare_request(&self, _provider: &Provider, _protocol: Protocol, body: &mut Value) {
         if let Some(msgs) = body.get_mut("messages").and_then(|m| m.as_array_mut()) {
             for msg in msgs {

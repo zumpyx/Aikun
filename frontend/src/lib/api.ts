@@ -1,5 +1,4 @@
 // API 客户端:与管理面 problem+json 错误约定对齐(core.js 迁移)
-import { sonnerToast } from './toast'
 
 export interface ApiResult<T = Record<string, unknown>> {
   ok: boolean
@@ -69,7 +68,3 @@ export function errMsg(r: { data: { message?: string; detail?: string; error?: s
 
 // 查询列表信封
 export interface Page<T> { items: T[]; total: number }
-
-export function toastErr(r: ApiResult, prefix = '') {
-  sonnerToast.error(prefix + errMsg(r))
-}

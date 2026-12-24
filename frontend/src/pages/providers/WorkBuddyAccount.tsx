@@ -1,22 +1,23 @@
-// WorkBuddy(国内)账号面板:可用积分(按来源分组的积分包与到期)、每日签到、
+// WorkBuddy(国内)账号面板:可用积分(大数 + 按来源分组的积分包与到期)、每日签到、
 // 连登阶梯、活动状态(猫猫旅行 / 抽奖 / 礼包 / 成长任务)。
 //
 // 数据是 GET /api/providers/{id}/workbuddy/account-info 读到的落库快照(后端
 // account_snapshot 的契约):quota / checkin / streak / lottery / travel / gift / tasks
 // 七节;某一节的上游请求失败时该节缺省、对应 *_error 是一句可读中文。
 //
-// 排版参照社区几个 WorkBuddy 管理面板的共识:积分用大数字 + 按来源分段并标出到期,
-// 签到只看「今天签没签」,连登画成阶梯,活动只报状态;操作结果写在面板里,
-// 原始 JSON 默认折叠在最后。
-import { useEffect, useState, type ReactNode } from 'react'
+// 页面只给看得懂的结果:积分按来源分块并标出到期,签到只看「今天签没签」,连登
+// 画成阶梯,活动只报状态;操作结果写回面板顶部,不摆原始 JSON。
+import { useEffect, useState } from 'react'
 import { Dices, Gift, ListChecks, Plane, type LucideIcon } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { api, errMsg } from '@/lib/api'
-import { fmtTime } from '@/lib/utils'
 import {
-  hasData, isRecord, num, readAccountCache, str, writeAccountCache,
+  Missing, OperationResult, PanelCard as Card, PanelEmpty, PanelSkeleton, SectionHeader, Stat, Tag,
+  hasData, isRecord, num, readAccountCache, str, writeAccountCache, type ResultStep,
 } from './AccountPanelShared'
+import { fmtClock } from './types'
+import { fmtRun, useWorkbuddySchedule, workbuddyPlan } from './workbuddySchedule'
 
 /** 与后端选路的积分闸门同值:低于它这条渠道不再参与选路。 */
 const MIN_CREDITS = 100
@@ -62,11 +63,7 @@ interface Tier {
   status: string
 }
 
-interface Step {
-  label: string
-  ok: boolean
-  text: string
-}
+type Step = ResultStep
 
 const pick = (o: unknown, path: string[]): unknown =>
   path.reduce<unknown>((acc, k) => (isRecord(acc) ? acc[k] : undefined), o)
@@ -86,8 +83,40 @@ function fmtDay(v: unknown): string {
   return m ? m[1] : s
 }
 
+/** 时刻(时:分);无效时间返回空串。 */
+function fmtHm(d: Date): string {
+  return Number.isNaN(d.getTime())
+    ? ''
+    : d.toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit' })
+}
+
+/** 到达时刻:上游给秒级时间戳(旅行中)或时间串;今天 / 明天写「今天 19:29」,其余写「12/25 09:00」。 */
+function fmtArrival(v: unknown): string {
+  let t: number
+  if (typeof v === 'number' && Number.isFinite(v)) t = v > 1e12 ? v : v * 1000
+  else {
+    const parsed = parseCst(v)
+    if (parsed != null) t = parsed
+    else {
+      const s = str(v)
+      if (!s) return ''
+      const p = new Date(s.includes('T') ? s : s.replace(' ', 'T')).getTime()
+      if (Number.isNaN(p)) return s
+      t = p
+    }
+  }
+  const d = new Date(t)
+  const hm = fmtHm(d)
+  const startOfDay = (x: Date) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime()
+  const diffDays = Math.round((startOfDay(d) - startOfDay(new Date())) / DAY_MS)
+  if (diffDays === 0) return `今天 ${hm}`
+  if (diffDays === 1) return `明天 ${hm}`
+  return `${d.toLocaleDateString('zh-CN', { month: '2-digit', day: '2-digit' })} ${hm}`
+}
+
 /** 积分按整数显示(向下取整:余额 0.61 不该显示成 1)。 */
 const fmtInt = (n: number) => Math.floor(n + 1e-9).toLocaleString('zh-CN')
+const fmtStat = (v: number | undefined) => (v == null ? '—' : fmtInt(v))
 
 function daysLeft(endAt: number): number {
   return Math.ceil((endAt - Date.now()) / DAY_MS)
@@ -248,31 +277,25 @@ function tasksSteps(d: Info): Step[] {
   return out
 }
 
-function Card({ title, extra, children }: { title: string; extra?: ReactNode; children: ReactNode }) {
-  return (
-    <div className="rounded-md border p-3">
-      <div className="flex items-baseline justify-between gap-2">
-        <span className="text-xs font-medium text-muted-foreground">{title}</span>
-        {extra}
-      </div>
-      {children}
-    </div>
-  )
-}
-
+/** 左边是可用积分的大数,右边按来源分块:各包剩余 / 总量与最近到期。 */
 function Credits({ info }: { info: Info }) {
+  const quotaError = str(info.quota_error)
   const packs = readPacks(info)
   const groups = groupPacks(packs)
-  const total = num(info.credits) ?? groups.reduce((s, g) => s + g.remain, 0)
+  const precise = num(info.credits)
+  if (quotaError || (precise == null && groups.length === 0)) {
+    return <Missing title="可用积分" reason={quotaError} />
+  }
+  const total = precise ?? groups.reduce((s, g) => s + g.remain, 0)
   const size = groups.reduce((s, g) => s + g.size, 0)
   const used = Math.max(0, size - total)
   const tone =
     total < MIN_CREDITS
       ? { label: `低于 ${MIN_CREDITS},已停止选路`, cls: 'text-destructive', badge: 'destructive' as const }
       : total < LOW_CREDITS
-        ? { label: '偏低', cls: 'text-amber-600', badge: 'warn' as const }
+        ? { label: '偏低', cls: 'text-amber-700', badge: 'warn' as const }
         : { label: '充足', cls: '', badge: 'success' as const }
-  // 认不出的来源按出现顺序领一个备用色;同一次渲染里分段条与图例必须同色,所以先算成表
+  // 认不出的来源按出现顺序领一个备用色;同一次渲染里分段条与分块必须同色,所以先算成表
   const colors: Record<string, string> = {}
   let fallback = 0
   for (const g of groups) {
@@ -281,63 +304,62 @@ function Credits({ info }: { info: Info }) {
   const colorOf = (key: string) => colors[key]
 
   return (
-    <div className="rounded-md border p-3">
-      <div className="flex items-center justify-between gap-2">
-        <span className="text-xs font-medium text-muted-foreground">可用积分</span>
-        <Badge tone={tone.badge}>{tone.label}</Badge>
-      </div>
-      <div className="mt-1 flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
-        <span className={`font-mono text-2xl font-semibold leading-none tabular-nums ${tone.cls}`}>
-          {fmtInt(total)}
-        </span>
-        {Number.isInteger(total) ? null : (
-          <span className="font-mono text-xs text-muted-foreground">实际 {total.toFixed(2)}</span>
-        )}
-        {size > 0 && (
-          <span className="font-mono text-xs text-muted-foreground">
-            共 {fmtInt(size)} · 已用 {fmtInt(used)}
-          </span>
-        )}
-      </div>
-      {size > 0 && (
-        <div className="mt-2 flex h-2 overflow-hidden rounded-full bg-muted" aria-hidden="true">
-          {groups.map((g) => (
-            <div
-              key={g.key}
-              className={`h-full ${colorOf(g.key)}`}
-              style={{ width: `${Math.min(100, Math.max(0, (g.remain / size) * 100))}%` }}
-            />
-          ))}
+    <div className="rounded-lg border border-border p-4">
+      <div className="grid gap-x-6 gap-y-4 sm:grid-cols-[auto_1fr] sm:items-center">
+        <div className="w-full min-w-0 sm:w-44 sm:shrink-0">
+          <div className="flex items-center gap-2">
+            <span className="text-xs text-muted-foreground">可用积分</span>
+            <Badge tone={tone.badge}>{tone.label}</Badge>
+          </div>
+          <div className={`mt-2 font-mono text-2xl font-semibold leading-none tabular-nums ${tone.cls}`}>
+            {fmtInt(total)}
+          </div>
+          {size > 0 && (
+            <>
+              <div className="mt-2 font-mono text-xs text-muted-foreground">
+                共 {fmtInt(size)} · 已用 {fmtInt(used)}
+              </div>
+              <div className="mt-3 flex h-2 overflow-hidden rounded-full bg-muted" aria-hidden="true">
+                {groups.map((g) => (
+                  <div
+                    key={g.key}
+                    className={`h-full ${colorOf(g.key)}`}
+                    style={{ width: `${Math.min(100, Math.max(0, (g.remain / size) * 100))}%` }}
+                  />
+                ))}
+              </div>
+            </>
+          )}
         </div>
-      )}
-      {groups.length > 0 ? (
-        <ul className="mt-2.5 space-y-1.5">
-          {groups.map((g) => {
-            const days = g.endAt != null ? daysLeft(g.endAt) : null
-            const urgent = days != null && days <= URGENT_DAYS
-            const endText =
-              days == null ? '长期' : days <= 0 ? '已到期' : days <= URGENT_DAYS ? `${days} 天后到期` : `${fmtDay(g.end)} 到期`
-            return (
-              <li key={g.key} className="flex items-center gap-2 text-xs">
-                <span className={`h-2 w-2 shrink-0 rounded-full ${colorOf(g.key)}`} aria-hidden="true" />
-                <span className="min-w-0 flex-1 truncate">
-                  {g.label}
-                  {g.packs.length > 1 && <span className="text-muted-foreground"> · {g.packs.length} 包</span>}
-                </span>
-                <span className="font-mono tabular-nums">
-                  {fmtInt(g.remain)}
-                  {g.size > 0 && <span className="text-muted-foreground"> / {fmtInt(g.size)}</span>}
-                </span>
-                <span className={`w-[7.5rem] shrink-0 text-right tabular-nums ${urgent ? 'font-medium text-amber-600' : 'text-muted-foreground'}`}>
-                  {endText}
-                </span>
-              </li>
-            )
-          })}
-        </ul>
-      ) : (
-        <p className="mt-2 text-xs text-muted-foreground">没有读到积分包</p>
-      )}
+        {groups.length > 0 ? (
+          <ul className="grid min-w-0 grid-cols-[repeat(auto-fit,minmax(8.5rem,1fr))] gap-x-5 gap-y-4">
+            {groups.map((g) => {
+              const days = g.endAt != null ? daysLeft(g.endAt) : null
+              const urgent = days != null && days <= URGENT_DAYS
+              const endText =
+                days == null ? '长期有效' : days <= 0 ? '已到期' : days <= URGENT_DAYS ? `${days} 天后到期` : `${fmtDay(g.end)} 到期`
+              return (
+                <li key={g.key} className="min-w-0">
+                  <div className="flex items-center gap-1.5 text-xs">
+                    <span className={`size-2 shrink-0 rounded-full ${colorOf(g.key)}`} aria-hidden="true" />
+                    <span className="truncate">{g.label}</span>
+                    {g.packs.length > 1 && <span className="shrink-0 text-muted-foreground">· {g.packs.length} 包</span>}
+                  </div>
+                  <div className="mt-1.5 truncate font-mono text-base font-medium tabular-nums">
+                    {fmtInt(g.remain)}
+                    {g.size > 0 && <span className="font-normal text-muted-foreground"> / {fmtInt(g.size)}</span>}
+                  </div>
+                  <div className={`mt-1 truncate text-xs tabular-nums ${urgent ? 'font-medium text-amber-700' : 'text-muted-foreground'}`}>
+                    {endText}
+                  </div>
+                </li>
+              )
+            })}
+          </ul>
+        ) : (
+          <p className="self-center text-xs text-muted-foreground">没有读到积分包明细</p>
+        )}
+      </div>
     </div>
   )
 }
@@ -360,42 +382,38 @@ function Checkin({ checkin }: { checkin: Info }) {
   const todayIndex = beijingWeekday()
   if (today && week.length === WEEKDAYS.length && todayIndex >= 0) week[todayIndex] = true
   return (
-    <Card title="每日签到" extra={fmtDay(checkin.end_time) ? <span className="text-[11px] text-muted-foreground">本期至 {fmtDay(checkin.end_time)}</span> : undefined}>
-      <div className="mt-1.5 flex items-baseline justify-between gap-2">
-        <span className="text-sm">
+    <Card
+      title="每日签到"
+      extra={fmtDay(checkin.end_time) ? <span className="text-xs text-muted-foreground">本期至 {fmtDay(checkin.end_time)}</span> : undefined}
+    >
+      <div className="mt-2 flex items-baseline justify-between gap-2">
+        <span className="text-base font-medium">
           {today ? '今日已签到' : active ? '今日未签到' : '活动已结束'}
         </span>
-        <Badge tone={today ? 'success' : active ? 'warn' : 'muted'}>
-          {today ? `+${num(checkin.today_credit) ?? '-'}` : active ? `可领 ${num(checkin.daily_credit) ?? '-'}` : '—'}
-        </Badge>
+        {(today || active) && (
+          <Badge tone={today ? 'success' : 'warn'}>
+            {today ? `+${num(checkin.today_credit) ?? '-'} 积分` : `可领 ${num(checkin.daily_credit) ?? '-'}`}
+          </Badge>
+        )}
       </div>
       {week.length > 0 && (
-        <div className="mt-2.5 flex items-end justify-between" aria-label="本周签到进度">
+        <div className="mt-3 flex justify-between px-1" aria-label="本周签到进度">
           {week.map((done, i) => (
-            <div key={i} className="flex flex-col items-center gap-1">
+            <div key={i} className="flex flex-col items-center gap-1.5">
               <span
-                className={`h-2.5 w-2.5 rounded-full ${done ? 'bg-emerald-500' : 'border border-border bg-card'}`}
+                className={`size-2.5 rounded-full ${done ? 'bg-emerald-500' : 'border border-border bg-card'}`}
                 title={`周${WEEKDAYS[i] ?? ''}:${done ? '已签' : '未签'}`}
               />
-              <span className="text-[10px] text-muted-foreground">{WEEKDAYS[i]}</span>
+              <span className="text-xs text-muted-foreground">{WEEKDAYS[i]}</span>
             </div>
           ))}
         </div>
       )}
-      <dl className="mt-2.5 grid grid-cols-3 gap-1 text-center">
-        {((
-          [
-            ['连续', num(checkin.streak_days)],
-            ['累计', num(checkin.cumulative_days)],
-            ['本期已领', num(checkin.total_credits)],
-          ] as Array<[string, number | undefined]>
-        )).map(([k, v]) => (
-          <div key={k} className="rounded bg-muted/50 px-1 py-1">
-            <dd className="font-mono text-sm tabular-nums">{v == null ? '-' : fmtInt(v)}</dd>
-            <dt className="text-[10px] text-muted-foreground">{k}</dt>
-          </div>
-        ))}
-      </dl>
+      <div className="mt-3 grid grid-cols-3 gap-2">
+        <Stat label="连续" value={fmtStat(num(checkin.streak_days))} unit="天" />
+        <Stat label="累计" value={fmtStat(num(checkin.cumulative_days))} unit="天" />
+        <Stat label="本期已领" value={fmtStat(num(checkin.total_credits))} unit="积分" />
+      </div>
     </Card>
   )
 }
@@ -409,74 +427,81 @@ function Streak({ streak }: { streak: Info }) {
   const makeup = isRecord(streak.makeup_cards) ? streak.makeup_cards : {}
   return (
     <Card title="连登">
-      <div className="mt-1.5 text-sm">
+      <div className="mt-2 text-base">
         连续 <span className="font-mono font-medium tabular-nums">{days}</span> 天
         {nextTier && remaining != null && remaining > 0 && (
           <span className="text-muted-foreground"> · 距 {nextTier.replace(/d$/, ' 天')}档还差 {remaining} 天</span>
         )}
       </div>
-      {/* 阶梯竖排:卡片只有两百来像素宽,三档并排放不下奖励文案 */}
-      <ol className="mt-2.5">
+      {/* 阶梯竖排:几档奖励并排放不下 */}
+      <ol className="mt-3">
         {tiers.map((t, i) => {
           const reached = t.status === 'claimed' || days >= t.days
           const next = !reached && t.tier === nextTier
           const last = i === tiers.length - 1
           const rewards = tierRewards(t)
           return (
-            <li key={t.tier} className="flex gap-2 pb-2.5 last:pb-0">
+            <li key={t.tier} className="flex gap-2.5 pb-2.5 last:pb-0">
               <span className="relative flex w-2.5 shrink-0 justify-center">
                 <span
-                  className={`mt-1 h-2.5 w-2.5 rounded-full ${
+                  className={`mt-1.5 size-2.5 rounded-full ${
                     reached ? 'bg-emerald-500' : next ? 'bg-card ring-2 ring-primary' : 'border border-border bg-card'
                   }`}
                   aria-hidden="true"
                 />
-                {!last && <span className={`absolute bottom-0 top-3.5 w-px ${reached ? 'bg-emerald-500' : 'bg-border'}`} aria-hidden="true" />}
+                {!last && <span className={`absolute bottom-0 top-4 w-px ${reached ? 'bg-emerald-500' : 'bg-border'}`} aria-hidden="true" />}
               </span>
-              <span className={`w-9 shrink-0 text-xs font-medium leading-5 ${reached || next ? '' : 'text-muted-foreground'}`}>
+              <span className={`w-10 shrink-0 text-xs font-medium leading-5 ${reached || next ? '' : 'text-muted-foreground'}`}>
                 {t.days} 天
               </span>
-              <span className="min-w-0 flex-1 text-[11px] leading-5 text-muted-foreground">
+              <span className="min-w-0 flex-1 text-xs leading-5 text-muted-foreground">
                 {rewards.length === 0 ? '—' : rewards.map((item) => (
-                  // 分隔点跟在前一项后面:窄卡片里换行时不会落到行首
+                  // 分隔点跟在前一项后面:换行时不会落到行首
                   <span key={item} className="inline-block after:ml-1 after:content-['·'] last:after:content-none">
                     {item}
                   </span>
                 ))}
                 {t.status === 'claimable' && <Badge tone="warn" className="ml-1.5 align-[1px]">可兑换</Badge>}
-                {t.status === 'claimed' && <Badge tone="muted" className="ml-1.5 align-[1px]">已兑换</Badge>}
+                {t.status === 'claimed' && <Tag className="ml-1.5 align-[1px]">已兑换</Tag>}
               </span>
             </li>
           )
         })}
       </ol>
-      <div className="mt-2 text-[11px] text-muted-foreground">
+      <div className="mt-3 text-xs text-muted-foreground">
         补登卡 {num(makeup.balance) ?? 0} / {num(makeup.max) ?? 0}
       </div>
     </Card>
   )
 }
 
-function Tile({ icon: Icon, label, value, note, highlight }: {
+function Tile({ icon: Icon, label, value, note, highlight, failed }: {
   icon: LucideIcon
   label: string
   value: string
   note?: string
   highlight?: boolean
+  /** 这一节没取到时的原因:格子里只写「没取到」,原因放在悬停提示里 */
+  failed?: string
 }) {
   return (
-    <div className="flex items-start gap-2 rounded-md border p-2">
+    <div className="flex min-w-0 items-start gap-2.5 rounded-lg border border-border p-3">
       <Icon className="mt-0.5 size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
       <div className="min-w-0">
-        <div className="text-[11px] text-muted-foreground">{label}</div>
-        <div className={`truncate text-sm ${highlight ? 'font-medium text-amber-600' : ''}`}>{value}</div>
-        {note && <div className="truncate text-[11px] text-muted-foreground">{note}</div>}
+        <div className="truncate text-xs text-muted-foreground">{label}</div>
+        <div className={`mt-1 truncate text-sm ${highlight ? 'font-medium text-amber-700' : ''}`} title={value}>{value}</div>
+        {failed ? (
+          <div className="mt-0.5 truncate text-xs text-amber-700" title={failed}>没取到</div>
+        ) : note ? (
+          <div className="mt-0.5 truncate text-xs text-muted-foreground" title={note}>{note}</div>
+        ) : null}
       </div>
     </div>
   )
 }
 
 function Activities({ info }: { info: Info }) {
+  const failed = (key: string) => (str(info[`${key}_error`]) ? str(info[`${key}_error`]) : undefined)
   const travel = isRecord(info.travel) ? info.travel : null
   const lottery = isRecord(info.lottery) ? info.lottery : null
   const gift = isRecord(info.gift) ? info.gift : null
@@ -491,9 +516,10 @@ function Activities({ info }: { info: Info }) {
         : travel.daily_limit_reached === true
           ? '今日已派出'
           : '可以派出'
+  const arrive = fmtArrival(travel?.arrive_at)
   const travelNote =
-    travel?.state === 'traveling' && travel.arrive_at
-      ? `${fmtDay(travel.arrive_at)} ${str(travel.arrive_at).slice(11, 16)} 到达`
+    travel?.state === 'traveling' && arrive
+      ? `${arrive} 到达`
       : travel?.state === 'idle'
         ? '每天一次'
         : undefined
@@ -501,16 +527,23 @@ function Activities({ info }: { info: Info }) {
   const chances = num(lottery?.chances)
 
   return (
-    <div className="grid grid-cols-2 gap-2">
-      <Tile icon={Plane} label="猫猫旅行" value={travelValue} note={travelNote} highlight={travel?.state === 'arrived'} />
-      <Tile icon={Dices} label="抽奖机会" value={chances == null ? '—' : `${chances} 次`} note={chances ? '连登兑换可得' : undefined} highlight={(chances ?? 0) > 0} />
-      <Tile icon={Gift} label="礼包" value={giftClaimable ? `可领 ${num(gift?.credit_num)} 积分` : gift?.claimed === true ? '已领取' : '暂无'} highlight={giftClaimable} />
+    <div className="grid grid-cols-2 gap-2 md:grid-cols-4">
+      <Tile icon={Plane} label="猫猫旅行" value={travelValue} note={travelNote} highlight={travel?.state === 'arrived'} failed={failed('travel')} />
+      <Tile icon={Dices} label="抽奖机会" value={chances == null ? '—' : `${chances} 次`} note="连登兑换可得" highlight={(chances ?? 0) > 0} failed={failed('lottery')} />
+      <Tile
+        icon={Gift}
+        label="礼包"
+        value={giftClaimable ? `可领 ${num(gift?.credit_num)} 积分` : gift?.claimed === true ? '已领取' : '暂无'}
+        highlight={giftClaimable}
+        failed={failed('gift')}
+      />
       <Tile
         icon={ListChecks}
         label="成长任务"
         value={tasks ? `${num(tasks.claimable) ?? 0} 个可领` : '—'}
         note={tasks ? `${num(tasks.in_progress) ?? 0} 个进行中 · 已领 ${num(tasks.claimed) ?? 0}` : undefined}
         highlight={(num(tasks?.claimable) ?? 0) > 0}
+        failed={failed('tasks')}
       />
     </div>
   )
@@ -524,20 +557,20 @@ function Tasks({ tasks }: { tasks: Info }) {
   if (active.length === 0) return null
   return (
     <Card title="进行中的任务">
-      <ul className="mt-2 space-y-1.5">
+      <ul className="mt-2.5 grid gap-x-8 gap-y-2.5 sm:grid-cols-2">
         {shown.map((t) => {
           const current = num(t.current) ?? 0
           const target = num(t.target) ?? 0
           const claimable = t.status === 'claimable'
           const pct = target > 0 ? Math.min(100, Math.max(0, (current / target) * 100)) : 0
           return (
-            <li key={str(t.code) || str(t.title)} className="text-xs">
+            <li key={str(t.code) || str(t.title)} className="min-w-0 text-xs">
               <div className="flex items-baseline justify-between gap-2">
                 <span className="min-w-0 truncate">
                   {str(t.title) || str(t.code)}
                   {target > 0 && <span className="ml-1.5 font-mono text-muted-foreground">{current} / {target}</span>}
                 </span>
-                <span className={`shrink-0 font-mono tabular-nums ${claimable ? 'text-amber-600' : 'text-muted-foreground'}`}>
+                <span className={`shrink-0 font-mono tabular-nums ${claimable ? 'text-amber-700' : 'text-muted-foreground'}`}>
                   {num(t.credit) ? `+${t.credit}` : ''}
                 </span>
               </div>
@@ -553,7 +586,7 @@ function Tasks({ tasks }: { tasks: Info }) {
       {active.length > TASK_PREVIEW && (
         <button
           type="button"
-          className="mt-2 text-[11px] text-primary hover:underline"
+          className="mt-2 text-xs text-primary hover:underline"
           onClick={() => setExpanded((v) => !v)}
         >
           {expanded ? '收起' : `展开全部 ${active.length} 个`}
@@ -563,38 +596,15 @@ function Tasks({ tasks }: { tasks: Info }) {
   )
 }
 
-function OperationResult({ title, steps }: { title: string; steps: Step[] }) {
-  return (
-    <div className="rounded-md border p-2.5">
-      <div className="text-[11px] text-muted-foreground">{title}</div>
-      <ul className="mt-1 space-y-0.5">
-        {steps.map((s, i) => (
-          <li key={i} className="flex items-baseline gap-2 text-xs">
-            <span className={`shrink-0 font-mono ${s.ok ? 'text-emerald-600' : 'text-destructive'}`}>{s.ok ? '✓' : '✗'}</span>
-            <span className="shrink-0">{s.label}</span>
-            <span className="min-w-0 flex-1 break-words text-muted-foreground">{s.text}</span>
-          </li>
-        ))}
-      </ul>
-    </div>
-  )
-}
-
-const ERROR_LABELS = {
-  quota_error: '积分',
-  checkin_error: '签到',
-  streak_error: '连登',
-  lottery_error: '抽奖',
-  travel_error: '猫猫旅行',
-  gift_error: '礼包',
-  tasks_error: '成长任务',
-}
-
 export function WorkBuddyAccountPanel({ id }: { id: string }) {
-  const [info, setInfo] = useState<Info | null>(() => readAccountCache('workbuddy', id))
-  const [fetchedAt, setFetchedAt] = useState(() => str(readAccountCache('workbuddy', id)?.fetched_at))
+  const cached = readAccountCache('workbuddy', id)
+  const [info, setInfo] = useState<Info | null>(cached)
+  const [loading, setLoading] = useState(!cached)
+  const [fetchedAt, setFetchedAt] = useState(() => str(cached?.fetched_at))
   const [busy, setBusy] = useState<'refresh' | 'benefits' | 'tasks' | null>(null)
   const [result, setResult] = useState<{ title: string; steps: Step[] } | null>(null)
+  // 自动领取的排程(渠道页设的):标题旁标出每天几点自动领
+  const schedule = useWorkbuddySchedule()
 
   const apply = (data: Info) => {
     writeAccountCache('workbuddy', id, data)
@@ -606,6 +616,7 @@ export function WorkBuddyAccountPanel({ id }: { id: string }) {
   useEffect(() => {
     let alive = true
     let inflight = false
+    let first = true
     const path = `/api/providers/${id}/workbuddy/account-info`
     const load = async () => {
       if (inflight) return
@@ -617,6 +628,11 @@ export function WorkBuddyAccountPanel({ id }: { id: string }) {
         // 轮询出错不打扰:下一轮再试
       } finally {
         inflight = false
+        // 首次读完就撤骨架:没快照的话下面显示空态与「立即刷新」
+        if (first) {
+          first = false
+          if (alive) setLoading(false)
+        }
       }
     }
     void load()
@@ -628,13 +644,18 @@ export function WorkBuddyAccountPanel({ id }: { id: string }) {
   }, [id])
 
   const refresh = async (): Promise<boolean> => {
-    const r = await api<Info>('POST', `/api/providers/${id}/workbuddy/account-info`, undefined, 60000)
-    if (r.ok && hasData(r.data)) {
-      apply(r.data)
-      return true
+    setBusy('refresh')
+    try {
+      const r = await api<Info>('POST', `/api/providers/${id}/workbuddy/account-info`, undefined, 60000)
+      if (r.ok && hasData(r.data)) {
+        apply(r.data)
+        return true
+      }
+      setResult({ title: '刷新账号信息', steps: [{ label: '账号信息', ok: false, text: errMsg(r) }] })
+      return false
+    } finally {
+      setBusy(null)
     }
-    setResult({ title: '刷新账号信息', steps: [{ label: '账号信息', ok: false, text: errMsg(r) }] })
-    return false
   }
 
   // 活动(签到与旅行 / 成长任务)要串行打多个上游接口,给 60s;跑完重新拉一次快照让各卡片跟上。
@@ -664,72 +685,70 @@ export function WorkBuddyAccountPanel({ id }: { id: string }) {
   const checkin = isRecord(info?.checkin) ? info.checkin : null
   const streak = isRecord(info?.streak) ? info.streak : null
   const tasks = isRecord(info?.tasks) ? info.tasks : null
-  const errors = info
-    ? (Object.keys(ERROR_LABELS) as (keyof typeof ERROR_LABELS)[]).filter((k) => str(info[k]) !== '')
-    : []
+  // 某一节缺省且带着 *_error:原位显示「没取到」和原因
+  const sectionError = (key: string) => (info && !isRecord(info[key]) ? str(info[`${key}_error`]) : '')
+  const checkinError = sectionError('checkin')
+  const streakError = sectionError('streak')
   const working = busy !== null
 
   return (
     <section className="space-y-3">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <h4 className="font-medium">账号与积分</h4>
-        <div className="flex flex-wrap gap-2">
-          {personal && (
-            <>
-              <Button size="sm" variant="outline" disabled={working} onClick={() => void run('benefits')}>
-                {busy === 'benefits' ? '执行中…' : '签到与旅行'}
-              </Button>
-              <Button size="sm" variant="outline" disabled={working} onClick={() => void run('tasks')}>
-                {busy === 'tasks' ? '执行中…' : '成长任务'}
-              </Button>
-            </>
-          )}
-          <Button size="sm" variant="outline" disabled={working} onClick={() => void refresh()}>
-            {busy === 'refresh' ? '刷新中…' : info ? '刷新' : '立即刷新'}
-          </Button>
-        </div>
-      </div>
+      <SectionHeader
+        title="账号与活动"
+        meta={info && (
+          <>
+            <span title="后台自动刷新">更新于 {fmtClock(fetchedAt) || '—'}</span>
+            {personal && schedule && (
+              <span title={schedule.enabled ? `上次自动领取:${fmtRun(schedule.last_runs?.benefits) || '还没有记录'};时间在渠道页「自动领取」里改` : '在渠道页「自动领取」里打开'}>
+                · {schedule.enabled ? `自动领取 ${workbuddyPlan(schedule).claim.join(' / ')}` : '自动领取已关'}
+              </span>
+            )}
+          </>
+        )}
+        actions={info && (
+          <>
+            {personal && (
+              <>
+                <Button size="sm" variant="outline" disabled={working} onClick={() => void run('benefits')}>
+                  {busy === 'benefits' ? '执行中…' : '签到与旅行'}
+                </Button>
+                <Button size="sm" variant="outline" disabled={working} onClick={() => void run('tasks')}>
+                  {busy === 'tasks' ? '执行中…' : '成长任务'}
+                </Button>
+              </>
+            )}
+            <Button size="sm" variant="outline" disabled={working} onClick={() => void refresh()}>
+              {busy === 'refresh' ? '刷新中…' : '刷新'}
+            </Button>
+          </>
+        )}
+      />
 
-      {!info ? (
-        <p className="rounded-md border border-dashed p-3 text-xs text-muted-foreground">
-          还没有账号信息。后台会自动拉取,也可以点「立即刷新」。
-        </p>
+      {loading ? (
+        <PanelSkeleton />
+      ) : !info ? (
+        <PanelEmpty
+          title="还没有账号信息"
+          text="后台会自动拉取,也可以现在刷新。"
+          action={<Button size="sm" disabled={working} onClick={() => void refresh()}>{busy === 'refresh' ? '刷新中…' : '立即刷新'}</Button>}
+        />
       ) : !personal ? (
-        <p className="text-xs text-muted-foreground">企业号或静态 Key:可以对话,没有签到、积分包这些个人活动。</p>
+        <p className="rounded-lg border border-dashed p-4 text-xs leading-relaxed text-muted-foreground">
+          企业号或静态 Key:可以对话,没有签到、积分包这些个人活动。
+        </p>
       ) : (
         <div className="space-y-3">
-          {errors.length > 0 && (
-            <div className="space-y-0.5 text-xs text-amber-600">
-              {errors.map((k) => (
-                <div key={k}>{ERROR_LABELS[k]}:{str(info?.[k])}</div>
-              ))}
-            </div>
-          )}
+          {result && <OperationResult title={result.title} steps={result.steps} onClose={() => setResult(null)} />}
           <Credits info={info} />
-          {(checkin || streak) && (
+          {(checkin || checkinError || streak || streakError) && (
             <div className="grid gap-3 sm:grid-cols-2">
-              {checkin && <Checkin checkin={checkin} />}
-              {streak && <Streak streak={streak} />}
+              {checkin ? <Checkin checkin={checkin} /> : checkinError ? <Missing title="每日签到" reason={checkinError} /> : null}
+              {streak ? <Streak streak={streak} /> : streakError ? <Missing title="连登" reason={streakError} /> : null}
             </div>
           )}
           <Activities info={info} />
           {tasks && <Tasks tasks={tasks} />}
-          {result && <OperationResult title={`上次操作:${result.title}`} steps={result.steps} />}
         </div>
-      )}
-
-      {info && (
-        <p className="text-[11px] text-muted-foreground">
-          后台每 5 分钟自动刷新{fetchedAt ? ` · 更新于 ${fmtTime(fetchedAt)}` : ''}
-        </p>
-      )}
-      {info && (
-        <details className="text-[11px] text-muted-foreground">
-          <summary className="cursor-pointer select-none">原始数据</summary>
-          <pre className="mt-1 max-h-64 overflow-auto rounded-md bg-muted/40 p-2 text-[11px]">
-            {JSON.stringify(info, null, 2)}
-          </pre>
-        </details>
       )}
     </section>
   )

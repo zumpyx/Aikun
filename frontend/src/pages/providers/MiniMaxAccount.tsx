@@ -1,9 +1,13 @@
-// MiniMax Code 账号面板:身份 + 额度(5 小时窗 / 本周)+ 每日签到(7 天)。
+// MiniMax Code 账号面板:额度(5 小时窗 / 本周)+ 每日签到(7 格通栏),账号身份放在分区标题旁。
 // 字段口径对照官方客户端 MiniMax-AI/minimax-code 的
 // account/matrix-account-client.ts(额度)与 shared/daily-signin.ts(签到)。
 import { Badge } from '@/components/ui/badge'
-import { InfoBody } from '@/components/InfoView'
 import { Button } from '@/components/ui/button'
+import { cn } from '@/lib/utils'
+import {
+  ErrorCallout, PanelCard, PanelEmpty, PanelSkeleton, SectionHeader, str,
+} from './AccountPanelShared'
+import { fmtClock } from './types'
 
 type Remains = Record<string, unknown>
 
@@ -112,64 +116,57 @@ export function signinStreak(days: SigninDay[]): number {
   return streak
 }
 
-const DAY_STATUS: Record<number, { label: string; tone: 'muted' | 'default' | 'success' | 'destructive' }> = {
-  1: { label: '未开始', tone: 'muted' },
-  2: { label: '可领取', tone: 'default' },
-  3: { label: '已领取', tone: 'success' },
-  4: { label: '不可用', tone: 'destructive' },
+/** 签到格的状态文字与颜色(格宽只有四十来像素,文字都很短)。 */
+const DAY_STATUS: Record<number, { label: string; cls: string }> = {
+  1: { label: '未开始', cls: 'text-muted-foreground' },
+  2: { label: '可领', cls: 'text-primary' },
+  3: { label: '已领', cls: 'text-emerald-700' },
+  4: { label: '不可用', cls: 'text-red-700' },
+}
+
+const ERROR_LABELS = {
+  identity_error: '账号身份',
+  signin_error: '签到状态',
+  quota_error: '额度',
+  models_error: '模型目录',
 }
 
 /// 剩余量进度条:条子画的是剩余比例,越少越红;不限量只给徽章。
 function RemainingBar({ label, window: w }: { label: string; window: QuotaWindow }) {
   const pct = w.remainingPercent
+  if (w.unlimited) {
+    return (
+      <div className="flex items-baseline justify-between gap-2 text-xs">
+        <span>{label}</span>
+        <Badge tone="success">不限量</Badge>
+      </div>
+    )
+  }
   return (
     <div>
-      <div className="flex items-baseline justify-between text-xs">
+      <div className="flex items-baseline justify-between gap-2 text-xs">
         <span>{label}</span>
-        {w.unlimited ? (
-          <Badge tone="success">不限量</Badge>
-        ) : (
-          <span className="font-mono text-muted-foreground">
-            {w.text ?? (pct != null ? `剩余 ${Math.round(pct)}%` : '未知')}
-          </span>
-        )}
+        <span className="font-mono text-muted-foreground">
+          {w.text ?? (pct != null ? `剩余 ${Math.round(pct)}%` : '未知')}
+        </span>
       </div>
-      {!w.unlimited && (
-        <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-muted">
-          <div
-            className={`h-full rounded-full ${pct == null ? 'bg-muted' : pct <= 5 ? 'bg-destructive' : pct <= 20 ? 'bg-amber-500' : 'bg-emerald-500'}`}
-            style={{ width: `${Math.min(100, Math.max(0, pct ?? 0))}%` }}
-          />
-        </div>
-      )}
-      {w.resetAt != null && !w.unlimited && (
-        <div className="mt-1 text-[11px] text-muted-foreground">{fmtTime(w.resetAt)} 重置</div>
+      <div className="mt-1.5 h-1.5 overflow-hidden rounded-full bg-muted">
+        <div
+          className={`h-full rounded-full ${pct == null ? 'bg-muted' : pct <= 5 ? 'bg-destructive' : pct <= 20 ? 'bg-amber-500' : 'bg-emerald-500'}`}
+          style={{ width: `${Math.min(100, Math.max(0, pct ?? 0))}%` }}
+        />
+      </div>
+      {w.resetAt != null && (
+        <div className="mt-1 text-xs text-muted-foreground">{fmtTime(w.resetAt)} 重置</div>
       )}
     </div>
   )
 }
 
-function ErrorLines({ info }: { info: Record<string, unknown> }) {
-  const keys = ['identity_error', 'signin_error', 'quota_error', 'models_error'] as const
-  const labels: Record<(typeof keys)[number], string> = {
-    identity_error: '账号身份',
-    signin_error: '签到状态',
-    quota_error: '额度',
-    models_error: '模型目录',
-  }
-  const lines = keys.filter((k) => typeof info[k] === 'string' && info[k])
-  if (lines.length === 0) return null
-  return (
-    <div className="space-y-0.5 text-xs text-amber-600">
-      {lines.map((k) => (
-        <div key={k}>{labels[k]}:{String(info[k])}</div>
-      ))}
-    </div>
-  )
-}
-
-export function MiniMaxAccountPanel({ info, busy, onCheckin, onRefresh }: {
+export function MiniMaxAccountPanel({ info, loading, busy, onCheckin, onRefresh }: {
   info: Record<string, unknown> | null
+  /** 第一次读取还没回来 */
+  loading: boolean
   busy: boolean
   onCheckin: () => void
   onRefresh: () => void
@@ -181,84 +178,95 @@ export function MiniMaxAccountPanel({ info, busy, onCheckin, onRefresh }: {
   const claimable = days.find((d) => d.is_today && d.status === 2)
   const claimed = days.some((d) => d.is_today && d.status === 3)
   const streak = signinStreak(days)
-  const modelCount = Array.isArray(info?.models) ? info!.models.length : 0
-  const hasAny = !!info && (buckets.length > 0 || days.length > 0 || modelCount > 0 || !!identity)
+  const hasAny = buckets.length > 0 || days.length > 0 || !!identity
+  const errorLines = (Object.keys(ERROR_LABELS) as (keyof typeof ERROR_LABELS)[])
+    .filter((k) => str(info?.[k]) !== '')
+    .map((k) => `${ERROR_LABELS[k]}没取到:${str(info?.[k])}`)
+  const name = identity?.name || identity?.email || ''
+
+  const quotaCard = buckets.length > 0 && (
+    <PanelCard title="模型额度">
+      <div className={cn('mt-3', buckets.length > 1 && 'grid gap-x-8 gap-y-4 sm:grid-cols-2')}>
+        {buckets.map((b) => (
+          <div key={b.name} className="space-y-2.5">
+            {buckets.length > 1 && <div className="text-xs font-medium">{b.name}</div>}
+            <RemainingBar label="5 小时窗口" window={b.fiveHour} />
+            <RemainingBar label="本周" window={b.weekly} />
+          </div>
+        ))}
+      </div>
+    </PanelCard>
+  )
+  // 七格排成通栏一条。手机宽度下一格只有三十几像素,放不下「未开始」三个字,所以
+  // 430px 以下折成两行(4 + 3);格内文字居中、左右不留内边距。
+  const signinCard = days.length > 0 && (
+    <PanelCard
+      title="每日签到"
+      extra={
+        <span className="text-xs text-muted-foreground" title="每天 400 积分,连续第 4、7 天 1000">
+          {streak > 0 ? `已连续 ${streak} 天` : '每天 400,连续第 4、7 天 1000'}
+        </span>
+      }
+    >
+      <div className="mt-3 grid grid-cols-4 gap-1 min-[430px]:grid-cols-7">
+        {days.map((d) => {
+          const st = DAY_STATUS[d.status] ?? { label: '未知', cls: 'text-muted-foreground' }
+          const todayClaim = d.is_today && d.status === 2
+          return (
+            <div
+              key={d.day_no}
+              className={`min-w-0 rounded-md border px-0 py-2 text-center ${d.is_today ? 'border-primary ring-1 ring-primary' : 'border-border'}`}
+              title={d.is_today ? '今天' : undefined}
+            >
+              <div className="truncate text-xs leading-4 text-muted-foreground">第{d.day_no}天</div>
+              <div className="font-mono text-sm tabular-nums">{d.points}</div>
+              <div className={cn('truncate text-xs leading-4', todayClaim ? 'font-medium text-amber-700' : st.cls)}>
+                {todayClaim ? '可领' : st.label}
+              </div>
+            </div>
+          )
+        })}
+      </div>
+    </PanelCard>
+  )
 
   return (
-    <section className="space-y-2">
-      <div className="flex items-center justify-between">
-        <h4 className="font-medium">账号 / 额度 / 签到</h4>
-        <div className="flex gap-2">
-          <Button size="sm" variant="outline" disabled={busy || (days.length > 0 && !claimable)} onClick={onCheckin}>
-            {busy ? '处理中…' : claimable ? `签到领 ${claimable.points} 积分` : claimed ? '今日已签到' : '每日签到'}
-          </Button>
-          <Button size="sm" variant="outline" disabled={busy} onClick={onRefresh}>
-            {busy ? '获取中…' : '获取账号信息'}
-          </Button>
-        </div>
-      </div>
+    <section className="space-y-3">
+      <SectionHeader
+        title="账号与额度"
+        meta={info && (
+          <span title={[identity?.email, '后台自动刷新'].filter(Boolean).join(' · ')}>
+            {name ? `${name} · ` : ''}更新于 {fmtClock(str(info.fetched_at)) || '—'}
+          </span>
+        )}
+        actions={info && (
+          <>
+            <Button size="sm" variant="outline" disabled={busy || (days.length > 0 && !claimable)} onClick={onCheckin}>
+              {busy ? '处理中…' : claimable ? `签到领 ${claimable.points} 积分` : claimed ? '今日已签到' : '每日签到'}
+            </Button>
+            <Button size="sm" variant="outline" disabled={busy} onClick={onRefresh}>
+              {busy ? '获取中…' : '刷新'}
+            </Button>
+          </>
+        )}
+      />
 
-      {!info ? (
-        <p className="text-xs text-muted-foreground">
-          账号信息由后台自动刷新,打开详情即可看到最新结果;也可点「获取账号信息」立即拉取(手动拉取时模型目录会同步到渠道)。每日签到领积分:每天 400,连续第 4、7 天 1000。
-        </p>
-      ) : !hasAny ? (
-        <InfoBody data={info} />
+      {loading ? (
+        <PanelSkeleton blocks="cards" />
+      ) : !info ? (
+        <PanelEmpty
+          title="还没有账号信息"
+          text="后台会自动拉取,也可以现在拉取。"
+          action={<Button size="sm" disabled={busy} onClick={onRefresh}>{busy ? '获取中…' : '获取账号信息'}</Button>}
+        />
       ) : (
-        <div className="space-y-2 text-xs">
-          <ErrorLines info={info} />
-
-          {(identity?.name || identity?.email) && (
-            <div className="text-xs text-muted-foreground">
-              账号:<span className="text-foreground">{identity.name || identity.email}</span>
-              {identity.name && identity.email ? <span className="ml-1.5">({identity.email})</span> : null}
-            </div>
+        <div className="space-y-3">
+          <ErrorCallout lines={errorLines} />
+          {!hasAny && errorLines.length === 0 && (
+            <p className="rounded-lg border border-dashed p-4 text-xs leading-relaxed text-muted-foreground">账号信息里没有可展示的内容。</p>
           )}
-
-          {buckets.length > 0 && (
-            <div className="space-y-2 rounded-md border p-2">
-              {buckets.map((b) => (
-                <div key={b.name} className="space-y-1.5">
-                  <div className="mb-1 text-muted-foreground">{b.name}额度</div>
-                  <RemainingBar label="5 小时窗口" window={b.fiveHour} />
-                  <RemainingBar label="本周" window={b.weekly} />
-                </div>
-              ))}
-            </div>
-          )}
-
-          {days.length > 0 && (
-            <div className="rounded-md border p-2">
-              <div className="mb-1.5 flex items-center justify-between">
-                <span className="text-muted-foreground">
-                  每日签到{streak > 0 ? `(已连续 ${streak} 天)` : ''}
-                </span>
-                <span className="text-[11px] text-muted-foreground">每天 400,连续第 4、7 天 1000</span>
-              </div>
-              <div className="grid grid-cols-7 gap-1.5">
-                {days.map((d) => {
-                  const st = DAY_STATUS[d.status] ?? { label: '未知', tone: 'muted' as const }
-                  return (
-                    <div
-                      key={d.day_no}
-                      className={`rounded-md border px-1 py-1.5 text-center ${d.is_today ? 'ring-1 ring-primary' : ''} ${d.status === 3 ? 'bg-primary/5' : ''}`}
-                      title={d.is_today ? '今天' : undefined}
-                    >
-                      <div className="text-[11px] text-muted-foreground">第 {d.day_no} 天</div>
-                      <div className="font-mono text-sm">{d.points}</div>
-                      <div className="mt-0.5">
-                        <Badge tone={st.tone}>{d.is_today && d.status === 2 ? '今日可领' : st.label}</Badge>
-                      </div>
-                    </div>
-                  )
-                })}
-              </div>
-            </div>
-          )}
-
-          {modelCount > 0 && (
-            <div className="text-[11px] text-muted-foreground">官方模型目录 {modelCount} 个,已同步到渠道的可用模型。</div>
-          )}
+          {quotaCard}
+          {signinCard}
         </div>
       )}
     </section>

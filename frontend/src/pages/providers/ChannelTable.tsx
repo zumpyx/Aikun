@@ -112,7 +112,7 @@ function CapacityCell({ cap }: { cap?: ChannelCapacity }) {
         {low && <Badge tone="warn" title={detail}>低余量 ×{cap.factor.toFixed(2)}</Badge>}
       </div>
       {(cap.burn_tokens_per_min > 0 || cap.eta_secs != null) && (
-        <div className="mt-0.5 text-[11px] text-muted-foreground">
+        <div className="mt-0.5 text-xs text-muted-foreground">
           {cap.burn_tokens_per_min > 0 ? `${fmtCapAmount(cap.burn_tokens_per_min)}/分` : ''}
           {cap.burn_tokens_per_min > 0 && cap.eta_secs != null ? ' · ' : ''}
           {cap.eta_secs != null ? `约 ${Math.max(1, Math.round(cap.eta_secs / 60))} 分钟后耗尽` : ''}
@@ -164,15 +164,15 @@ export function ChannelTable({ rows, selected, onToggle, onToggleAll, actions, s
       <THead>
         <TR>
           <TH className="w-8"><Checkbox checked={allChecked} onChange={() => onToggleAll(rows)} aria-label="全选" /></TH>
-          <TH>名称</TH><TH>{showType ? '类型 / 地址' : '地址'}</TH><TH>模型</TH><TH>用量 / 余量</TH><TH>状态</TH><TH>延迟</TH><TH>优先级</TH><TH>权重</TH><TH>操作</TH>
+          <TH>名称</TH><TH>{showType ? '类型 / 地址' : '地址'}</TH><TH>模型</TH><TH>用量 / 余量</TH><TH className="whitespace-nowrap">状态</TH><TH className="whitespace-nowrap">延迟</TH><TH className="whitespace-nowrap">优先级</TH><TH className="whitespace-nowrap">权重</TH><TH className="whitespace-nowrap">操作</TH>
         </TR>
       </THead>
       <TBody>
         {rows.map((p) => (
           <TR key={p.id} className={selected.has(p.id) ? 'bg-primary/5' : undefined}>
             <TD><Checkbox checked={selected.has(p.id)} onChange={() => onToggle(p.id)} aria-label={`选择 ${p.name}`} /></TD>
-            <TD><strong>{p.name}</strong></TD>
-            <TD className="max-w-56">
+            <TD className="max-w-52"><strong className="block truncate" title={p.name}>{p.name}</strong></TD>
+            <TD className="max-w-48">
               <div className="flex items-center gap-1.5">
                 {showType && <Badge className="shrink-0">{typeLabel(p)}</Badge>}
                 <div className="truncate">
@@ -191,7 +191,7 @@ export function ChannelTable({ rows, selected, onToggle, onToggleAll, actions, s
             <TD>{p.latency_ms > 0 ? `${Math.round(p.latency_ms)}ms` : '-'}</TD>
             <TD>{p.priority}</TD>
             <TD>{p.weight}</TD>
-            <TD><div className="flex flex-wrap gap-1.5">{actions(p)}</div></TD>
+            <TD className="whitespace-nowrap"><div className="flex flex-nowrap gap-1.5">{actions(p)}</div></TD>
           </TR>
         ))}
       </TBody>

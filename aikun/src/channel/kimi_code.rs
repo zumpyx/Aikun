@@ -1061,15 +1061,16 @@ pub fn parse_wallet(body: &Value) -> Option<Value> {
 
 // ---------- 手写路由 ----------
 
-/// `GET|POST /api/providers/{id}/kimi/account-info`:换好 access token 后拉三节;
-/// 手动刷新时拿到模型会写回渠道 `models`(后台自动刷新不改)。凭证作废返回
-/// 200 + `revoked: true`。全程强制直连。
-/// 后台定时刷新账号额度快照(容量与界面自动更新用):静默刷新,
-/// **不覆盖**渠道模型清单(新模型只由界面提醒);失败只留痕。
+/// 后台定时刷新账号额度快照(容量与界面自动更新用):静默刷新,**不改**渠道的
+/// 模型清单;失败只留痕。
 pub(crate) async fn refresh_account_info(state: &crate::AppState, id: &str) -> bool {
-    fetch_and_save_account_info(state, id, false).await.is_ok()
+    fetch_and_save_account_info(state, id).await.is_ok()
 }
 
+/// `GET|POST /api/providers/{id}/kimi/account-info`:换好 access token 后拉三节。
+/// 手动刷新也**不改渠道的模型清单**——用户会手动删掉不想启用的模型,刷一下不该
+/// 让它们回来;上游目录只进账号信息缓存,由界面提醒、在「获取模型」里勾选同步
+/// (渠道的清单只在登录时填一次)。凭证作废返回 200 + `revoked: true`。全程强制直连。
 async fn account_info_handler(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -1084,16 +1085,12 @@ async fn account_info_handler(
                 .unwrap_or(Value::Null),
         ));
     }
-    fetch_and_save_account_info(&state, &id, true).await
+    fetch_and_save_account_info(&state, &id).await
 }
 
-/// sync_models=true(手动刷新):拿到上游模型目录时写回渠道 `models`;
-/// false(后台自动刷新):只更新账号信息缓存,不动渠道模型清单。
-async fn fetch_and_save_account_info(
-    state: &AppState,
-    id: &str,
-    sync_models: bool,
-) -> Result<Json<Value>, Problem> {
+/// 账号信息三节落库。**不碰渠道的模型清单**(手动刷新与后台刷新一样):清单只在
+/// 登录时填一次,之后由用户自己增删,或走「获取模型」勾选同步。
+async fn fetch_and_save_account_info(state: &AppState, id: &str) -> Result<Json<Value>, Problem> {
     let mut p = state
         .store
         .channels
@@ -1152,16 +1149,6 @@ async fn fetch_and_save_account_info(
                 e.message()
             ),
         }
-    }
-    if sync_models
-        && let Some(models) = info["models"].as_array()
-        && !models.is_empty()
-    {
-        let patch = ProviderPatch {
-            models_json: Some(serde_json::to_string(models).unwrap_or_default()),
-            ..Default::default()
-        };
-        let _ = state.store.channels.update_provider(id, patch).await;
     }
     crate::channel::account_info::save(state, id, "kimi-code", &info).await;
     Ok(Json(info))

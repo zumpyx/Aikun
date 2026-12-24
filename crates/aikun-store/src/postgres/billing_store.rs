@@ -91,6 +91,8 @@ pub struct LogRow {
     pub user_id: Option<String>,
     pub username: Option<String>,
     pub api_key_id: Option<String>,
+    /// API Key 的名称(关联已删除时 None)。
+    pub api_key_name: Option<String>,
     pub provider_id: Option<String>,
     pub provider_name: Option<String>,
     pub model: String,
@@ -117,6 +119,11 @@ pub struct LogFilters {
     pub success: Option<bool>,
     pub since: Option<chrono::DateTime<chrono::Utc>>,
     pub until: Option<chrono::DateTime<chrono::Utc>>,
+    /// 关键词搜索:按空白拆词(最多 8 个词、只取前 200 个字符),每个词都要命中
+    /// 模型 / 错误信息 / 请求追踪号 / 渠道名 / 用户名 / API Key 名称或后缀里的
+    /// 任一列(大小写不敏感的子串);纯数字的词另按 HTTP 状态码精确匹配;
+    /// `%` `_` `\` 按字面匹配。None / 空白 = 不过滤。
+    pub q: Option<String>,
 }
 
 /// 兑换结果。
@@ -303,6 +310,11 @@ pub trait BillingStore: Send + Sync {
     /// 某日只剩聚合时这两项为 None。top 模型仍只统计明细。
     async fn usage_snapshot(&self) -> Result<UsageSnapshotRaw, StoreError>;
 
+    /// 面板运营总览(明细口径):今日(UTC 日)与昨日同一时刻之前、近 24 小时三个
+    /// 窗口的合计,今日分时与每分钟峰值,近 24 小时各渠道 / 各模型 / 失败分布。
+    /// 只读 `request_logs`(保留期内的明细),不并 `usage_daily`;空集各项为 0。
+    async fn usage_overview(&self) -> Result<UsageOverviewRaw, StoreError>;
+
     /// 今日请求数(admin global-stats 的第四项)。
     async fn requests_today(&self) -> Result<i64, StoreError>;
 
@@ -387,6 +399,48 @@ pub struct UsageSnapshotRaw {
     pub daily: Vec<UsageDayRaw>,
     /// (model, requests, tokens) 按请求数降序 LIMIT 8。
     pub top_models: Vec<(String, i64, i64)>,
+}
+
+/// 面板运营总览里一个时间窗口的合计(明细口径)。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct UsageTotalsRaw {
+    pub requests: i64,
+    pub tokens: i64,
+    /// success 为假的请求数
+    pub failures: i64,
+    /// 用户侧消费(micro 元)
+    pub cost_micro: i64,
+    pub prompt_tokens: i64,
+    pub cached_tokens: i64,
+    /// 有请求的用户数
+    pub active_users: i64,
+    /// 成功请求的平均延迟;没有成功请求时 None
+    pub avg_latency_ms: Option<f64>,
+}
+
+/// 面板运营总览的原始聚合。
+#[derive(Debug, Clone, Default)]
+pub struct UsageOverviewRaw {
+    /// 今日(UTC 日)00:00 至今
+    pub today: UsageTotalsRaw,
+    /// 昨日 00:00 至与现在同一时刻(同时段对比)
+    pub yesterday: UsageTotalsRaw,
+    /// 近 24 小时
+    pub day: UsageTotalsRaw,
+    /// 今日分时:(小时 0..24, 请求数, tokens, 失败数),只含有请求的小时,按小时升序
+    pub hourly: Vec<(i32, i64, i64, i64)>,
+    /// 今日每分钟请求数的峰值(今日没有请求时 0)
+    pub peak_rpm: i64,
+    /// 近 24 小时各渠道:(provider_id, 请求数, tokens, 失败数, 消费 micro 元,
+    /// 成功请求平均延迟),按请求数降序。缓存命中的请求没有渠道,不计入
+    pub channels: Vec<(String, i64, i64, i64, i64, Option<f64>)>,
+    /// 近 24 小时各模型:(model, 请求数, tokens, 消费 micro 元, cached tokens),
+    /// 按 tokens 降序
+    pub models: Vec<(String, i64, i64, i64, i64)>,
+    /// 近 24 小时失败按状态码:(status_code, 次数),按次数降序
+    pub errors: Vec<(i32, i64)>,
+    /// 近 24 小时失败原因:(错误信息前 120 字, 次数),按次数降序
+    pub top_errors: Vec<(String, i64)>,
 }
 
 /// 价格表完整行(管理面出参口径)。
@@ -506,6 +560,38 @@ fn day_start(day: NaiveDate) -> DateTime<Utc> {
         .and_utc()
 }
 
+/// 一个时间窗口 [from, until) 内的请求日志合计(面板运营总览用)。空集各项为 0,
+/// 平均延迟为 None(不把「没有成功请求」写成 0ms)。
+async fn usage_totals(
+    client: &Client,
+    from: DateTime<Utc>,
+    until: DateTime<Utc>,
+) -> Result<UsageTotalsRaw, StoreError> {
+    let row = client
+        .query_one(
+            "SELECT count(*), coalesce(sum(total_tokens), 0)::bigint, \
+                    count(*) FILTER (WHERE NOT success)::bigint, \
+                    coalesce(sum(cost_micro), 0)::bigint, \
+                    coalesce(sum(prompt_tokens), 0)::bigint, \
+                    coalesce(sum(cached_tokens), 0)::bigint, \
+                    count(DISTINCT user_id)::bigint, \
+                    (avg(latency_ms) FILTER (WHERE success))::double precision \
+             FROM request_logs WHERE created_at >= $1::timestamptz AND created_at < $2::timestamptz",
+            &args![from, until],
+        )
+        .await?;
+    Ok(UsageTotalsRaw {
+        requests: row.try_get(0)?,
+        tokens: row.try_get(1)?,
+        failures: row.try_get(2)?,
+        cost_micro: row.try_get(3)?,
+        prompt_tokens: row.try_get(4)?,
+        cached_tokens: row.try_get(5)?,
+        active_users: row.try_get(6)?,
+        avg_latency_ms: row.try_get(7)?,
+    })
+}
+
 const PRICE_COLS: &str = "model, prompt_price, completion_price, cached_price";
 const PRICE_RECORD_COLS: &str =
     "id, model, prompt_price, completion_price, cached_price, created_at, updated_at";
@@ -576,9 +662,10 @@ fn tx_record_full(row: &Row) -> Result<TxRecordFull, StoreError> {
 }
 
 const LOG_SELECT: &str = "l.id, l.request_id, u.id AS user_id, u.username, k.id AS api_key_id, \
-     k.key_suffix, p.id AS provider_id, p.name AS provider_name, l.model, l.request_type, \
-     l.prompt_tokens, l.completion_tokens, l.total_tokens, l.cached_tokens, l.latency_ms, \
-     l.status_code, l.success, l.error_message, l.cost_micro, l.created_at";
+     k.key_suffix, k.name AS api_key_name, p.id AS provider_id, p.name AS provider_name, \
+     l.model, l.request_type, l.prompt_tokens, l.completion_tokens, l.total_tokens, \
+     l.cached_tokens, l.latency_ms, l.status_code, l.success, l.error_message, l.cost_micro, \
+     l.created_at";
 const LOG_FROM: &str = "FROM request_logs l \
      LEFT JOIN users u ON u.id = l.user_id \
      LEFT JOIN api_keys k ON k.id = l.api_key_id \
@@ -604,6 +691,11 @@ fn log_row(row: &Row) -> Result<LogRow, StoreError> {
         username,
         api_key_id: if has_key {
             Some(row.try_get("api_key_id")?)
+        } else {
+            None
+        },
+        api_key_name: if has_key {
+            Some(row.try_get("api_key_name")?)
         } else {
             None
         },
@@ -633,23 +725,86 @@ fn eq_clause(clauses: &mut Vec<String>, params: &mut Params<'_>, column: &str) {
     clauses.push(format!("{column} = ${}", params.len() + 1));
 }
 
-/// LogFilters 的归一副本:id 去掉首尾空白与 `表:` 前缀,其余条件原样。
-/// `log_where` 的参数借用这份副本,所以由调用方持有。
-fn normalized(f: &LogFilters) -> LogFilters {
-    LogFilters {
-        user_id: f.user_id.as_deref().map(|u| record_key("user", u)),
-        api_key_id: f.api_key_id.as_deref().map(|k| record_key("api_key", k)),
-        provider_id: f.provider_id.as_deref().map(|p| record_key("provider", p)),
-        model: f.model.clone(),
-        success: f.success,
-        since: f.since,
-        until: f.until,
+/// 归一后的日志过滤,外加由 `q` 预先拆好的搜索词。`log_where` 的参数借用这里的
+/// id 与搜索词的 LIKE 模式,所以整份都由调用方持有。
+struct PreparedLogs {
+    filters: LogFilters,
+    words: Vec<SearchWord>,
+}
+
+/// 一个搜索词:LIKE 模式,以及它作为 HTTP 状态码时的数值(纯数字的词才有)。
+struct SearchWord {
+    pattern: String,
+    status: Option<i32>,
+}
+
+/// 搜索串最多取多少个字符。
+const MAX_SEARCH_CHARS: usize = 200;
+
+/// LogFilters 的归一副本:id 去掉首尾空白与 `表:` 前缀,搜索串截到
+/// [`MAX_SEARCH_CHARS`] 个字符并拆成词(全是空白等于没搜),其余条件原样。
+fn normalized(f: &LogFilters) -> PreparedLogs {
+    let q: Option<String> =
+        f.q.as_deref()
+            .map(|q| q.chars().take(MAX_SEARCH_CHARS).collect())
+            .filter(|q: &String| !q.trim().is_empty());
+    let words = q
+        .iter()
+        .flat_map(|q| q.split_whitespace())
+        .take(MAX_SEARCH_WORDS)
+        .map(|word| SearchWord {
+            pattern: search_pattern(word),
+            status: word.parse().ok(),
+        })
+        .collect();
+    PreparedLogs {
+        filters: LogFilters {
+            user_id: f.user_id.as_deref().map(|u| record_key("user", u)),
+            api_key_id: f.api_key_id.as_deref().map(|k| record_key("api_key", k)),
+            provider_id: f.provider_id.as_deref().map(|p| record_key("provider", p)),
+            model: f.model.clone(),
+            success: f.success,
+            since: f.since,
+            until: f.until,
+            q,
+        },
+        words,
     }
 }
 
+/// 关键词搜索匹配的列(与 [`log_where`] 里每个词的 OR 组一一对应)。
+const SEARCH_COLUMNS: &[&str] = &[
+    "l.model",
+    "l.error_message",
+    "l.request_id",
+    "p.name",
+    "u.username",
+    "k.name",
+    "k.key_suffix",
+];
+
+/// 关键词搜索最多拆出多少个词(再多的忽略,免得一个请求拼出上百个 OR 组)。
+const MAX_SEARCH_WORDS: usize = 8;
+
+/// 一个搜索词的 LIKE 模式:`%词%`,`%` `_` `\` 转义成字面量(配 `ESCAPE '\'`)。
+fn search_pattern(word: &str) -> String {
+    let mut out = String::with_capacity(word.len() + 2);
+    out.push('%');
+    for c in word.chars() {
+        if matches!(c, '%' | '_' | '\\') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('%');
+    out
+}
+
 /// LogFilters(已归一)→(WHERE 子句,不含 WHERE 关键字;参数)。since / until
-/// 是闭区间(>= / <=)。
-fn log_where(f: &LogFilters) -> (String, Params<'_>) {
+/// 是闭区间(>= / <=)。搜索词之间是 AND,每个词在 [`SEARCH_COLUMNS`] 里任一列
+/// 命中即可;纯数字的词另按状态码精确匹配(搜 `401` = 所有 401 的请求)。
+fn log_where(p: &PreparedLogs) -> (String, Params<'_>) {
+    let f = &p.filters;
     let mut clauses = Vec::new();
     let mut params: Params = Vec::new();
     if let Some(u) = &f.user_id {
@@ -679,6 +834,20 @@ fn log_where(f: &LogFilters) -> (String, Params<'_>) {
     if let Some(u) = &f.until {
         clauses.push(format!("l.created_at <= ${}", params.len() + 1));
         params.push(u);
+    }
+    for word in &p.words {
+        // 同一个模式参数在每一列上各比一次;纯数字的词多一个状态码的等值条件。
+        let pattern_at = params.len() + 1;
+        let mut ors: Vec<String> = SEARCH_COLUMNS
+            .iter()
+            .map(|c| format!("{c} ILIKE ${pattern_at} ESCAPE '\\'"))
+            .collect();
+        params.push(&word.pattern);
+        if let Some(code) = &word.status {
+            ors.push(format!("l.status_code = ${}", params.len() + 1));
+            params.push(code);
+        }
+        clauses.push(format!("({})", ors.join(" OR ")));
     }
     let where_sql = if clauses.is_empty() {
         String::new()
@@ -1520,7 +1689,7 @@ impl BillingStore for PgBilling {
                     "SELECT count(*), COALESCE(sum(l.total_tokens), 0), \
                      COALESCE(avg(l.latency_ms)::double precision, 0), \
                      count(*) FILTER (WHERE l.success), COALESCE(sum(l.cost_micro), 0)::bigint \
-                     FROM request_logs l {where_sql}"
+                     {LOG_FROM} {where_sql}"
                 ),
                 &params,
             )
@@ -1713,6 +1882,126 @@ impl BillingStore for PgBilling {
             month: month_acc,
             daily,
             top_models,
+        })
+    }
+
+    async fn usage_overview(&self) -> Result<UsageOverviewRaw, StoreError> {
+        // 三个窗口:今日 00:00 起、昨日 00:00 到同一时刻、近 24 小时。都用应用时钟。
+        let now = Utc::now();
+        let today_start = day_start(now.date_naive());
+        let day_ago = now - Duration::hours(24);
+        let client = self.pool.client().await?;
+        let today = usage_totals(&client, today_start, now).await?;
+        let yesterday = usage_totals(&client, today_start - Duration::days(1), day_ago).await?;
+        let day = usage_totals(&client, day_ago, now).await?;
+
+        // 分时按 UTC 小时(与日界同口径);每分钟峰值与分钟边界无关
+        let hourly = client
+            .query(
+                "SELECT extract(hour FROM created_at AT TIME ZONE 'UTC')::int, count(*), \
+                        coalesce(sum(total_tokens), 0)::bigint, \
+                        count(*) FILTER (WHERE NOT success)::bigint \
+                 FROM request_logs WHERE created_at >= $1::timestamptz GROUP BY 1 ORDER BY 1",
+                &args![today_start],
+            )
+            .await?
+            .iter()
+            .map(|row| {
+                Ok((
+                    row.try_get(0)?,
+                    row.try_get(1)?,
+                    row.try_get(2)?,
+                    row.try_get(3)?,
+                ))
+            })
+            .collect::<Result<Vec<_>, StoreError>>()?;
+        let peak_rpm = client
+            .query_one(
+                "SELECT coalesce(max(per_minute), 0)::bigint FROM ( \
+                     SELECT count(*) AS per_minute FROM request_logs \
+                     WHERE created_at >= $1::timestamptz GROUP BY date_trunc('minute', created_at)) t",
+                &args![today_start],
+            )
+            .await?
+            .try_get(0)?;
+
+        let channels = client
+            .query(
+                "SELECT provider_id, count(*), coalesce(sum(total_tokens), 0)::bigint, \
+                        count(*) FILTER (WHERE NOT success)::bigint, \
+                        coalesce(sum(cost_micro), 0)::bigint, \
+                        (avg(latency_ms) FILTER (WHERE success))::double precision \
+                 FROM request_logs WHERE created_at >= $1::timestamptz AND provider_id IS NOT NULL \
+                 GROUP BY provider_id ORDER BY count(*) DESC, provider_id LIMIT 20",
+                &args![day_ago],
+            )
+            .await?
+            .iter()
+            .map(|row| {
+                Ok((
+                    row.try_get(0)?,
+                    row.try_get(1)?,
+                    row.try_get(2)?,
+                    row.try_get(3)?,
+                    row.try_get(4)?,
+                    row.try_get(5)?,
+                ))
+            })
+            .collect::<Result<Vec<_>, StoreError>>()?;
+        let models = client
+            .query(
+                "SELECT model, count(*), coalesce(sum(total_tokens), 0)::bigint, \
+                        coalesce(sum(cost_micro), 0)::bigint, \
+                        coalesce(sum(cached_tokens), 0)::bigint \
+                 FROM request_logs WHERE created_at >= $1::timestamptz \
+                 GROUP BY model ORDER BY sum(total_tokens) DESC, model LIMIT 8",
+                &args![day_ago],
+            )
+            .await?
+            .iter()
+            .map(|row| {
+                Ok((
+                    row.try_get(0)?,
+                    row.try_get(1)?,
+                    row.try_get(2)?,
+                    row.try_get(3)?,
+                    row.try_get(4)?,
+                ))
+            })
+            .collect::<Result<Vec<_>, StoreError>>()?;
+        let errors = client
+            .query(
+                "SELECT coalesce(status_code, 0), count(*)::bigint FROM request_logs \
+                 WHERE created_at >= $1::timestamptz AND NOT success \
+                 GROUP BY 1 ORDER BY count(*) DESC, 1",
+                &args![day_ago],
+            )
+            .await?
+            .iter()
+            .map(|row| Ok((row.try_get(0)?, row.try_get(1)?)))
+            .collect::<Result<Vec<_>, StoreError>>()?;
+        let top_errors = client
+            .query(
+                "SELECT left(error_message, 120), count(*)::bigint FROM request_logs \
+                 WHERE created_at >= $1::timestamptz AND NOT success AND error_message IS NOT NULL \
+                 GROUP BY 1 ORDER BY count(*) DESC, 1 LIMIT 5",
+                &args![day_ago],
+            )
+            .await?
+            .iter()
+            .map(|row| Ok((row.try_get(0)?, row.try_get(1)?)))
+            .collect::<Result<Vec<_>, StoreError>>()?;
+
+        Ok(UsageOverviewRaw {
+            today,
+            yesterday,
+            day,
+            hourly,
+            peak_rpm,
+            channels,
+            models,
+            errors,
+            top_errors,
         })
     }
 
@@ -2615,6 +2904,11 @@ mod tests {
         assert_eq!(r.provider_name.as_deref(), Some("prov-one"));
         assert_eq!(r.provider_id.as_deref(), Some("p1"));
         assert_eq!(r.api_key_id.as_deref(), Some("k1"));
+        assert_eq!(
+            r.api_key_name.as_deref(),
+            Some(""),
+            "没起过名字的 key 是空串"
+        );
         assert_eq!(r.cost_micro, 10);
         assert_eq!((r.prompt_tokens, r.total_tokens), (100, 150));
 
@@ -2648,6 +2942,75 @@ mod tests {
         };
         let (_, rows) = s.query_logs(&f, 10, 0).await.unwrap();
         assert!(rows[0].api_key_id.is_none());
+        assert!(rows[0].api_key_name.is_none());
+    }
+
+    /// 关键词搜索:模型 / 错误信息 / 渠道名 / 用户名 / key 后缀 / 请求追踪号各命中一列;
+    /// 多个词是 AND;纯数字的词按状态码精确匹配;`%` `_` `\` 是字面量;统计口径一致。
+    #[tokio::test]
+    async fn query_logs_search() {
+        let (db, s) = setup("logsearch").await;
+        mk_user(db.pool(), "u1", 0).await;
+        mk_user(db.pool(), "u2", 0).await;
+        mk_api_key(db.pool(), "k1", "u1").await;
+        mk_provider(db.pool(), "p1", "prov-one").await;
+        let mut ok = entry("u1", Some("k1"), Some("p1"), 10);
+        ok.request_id = Some("req-alpha".into());
+        s.record_request(ok).await.unwrap();
+        let mut fail = entry("u1", None, None, 0);
+        fail.success = false;
+        fail.status_code = 500;
+        fail.error_message = Some("boom: upstream timeout".into());
+        fail.model = "other-model".into();
+        s.record_request(fail).await.unwrap();
+        s.record_request(entry("u2", None, None, 5)).await.unwrap();
+        let mut weird = entry("u2", None, None, 1);
+        weird.model = "a_b%c".into();
+        s.record_request(weird).await.unwrap();
+
+        let s = &s;
+        let count = |q: &str| {
+            let f = LogFilters {
+                q: Some(q.to_string()),
+                ..Default::default()
+            };
+            async move { s.query_logs(&f, 10, 0).await.unwrap().0 }
+        };
+        assert_eq!(count("   ").await, 4, "空白搜索串等于不过滤");
+        assert_eq!(count("GPT").await, 2, "模型名,大小写不敏感");
+        assert_eq!(count("timeout").await, 1, "错误信息");
+        assert_eq!(count("prov-one").await, 1, "渠道名");
+        assert_eq!(count("u-u2").await, 2, "用户名");
+        assert_eq!(count("k1").await, 1, "key 后缀");
+        assert_eq!(count("alpha").await, 1, "请求追踪号");
+        assert_eq!(count("gpt timeout").await, 0, "多个词是 AND");
+        assert_eq!(count("gpt 200").await, 2, "纯数字的词按状态码匹配");
+        assert_eq!(count("500").await, 1, "搜状态码");
+        assert_eq!(count("404").await, 0);
+        assert_eq!(count("%").await, 1, "% 是字面量,不是通配");
+        assert_eq!(count("_").await, 1, "_ 是字面量,不是单字通配");
+        assert_eq!(count("a_b%c").await, 1);
+        assert_eq!(count("A_B").await, 1);
+        assert_eq!(count("\\").await, 0, "反斜杠是字面量");
+        // 与其它条件叠加;超出上限的词被忽略
+        let f = LogFilters {
+            q: Some("gpt 200 200 200 200 200 200 200 200 404".into()),
+            ..Default::default()
+        };
+        assert_eq!(s.query_logs(&f, 10, 0).await.unwrap().0, 2);
+        let f = LogFilters {
+            q: Some("gpt".into()),
+            provider_id: Some("p1".into()),
+            ..Default::default()
+        };
+        assert_eq!(s.query_logs(&f, 10, 0).await.unwrap().0, 1);
+        // 统计与列表同一口径
+        let f = LogFilters {
+            q: Some("500".into()),
+            ..Default::default()
+        };
+        let stats = s.log_stats(&f).await.unwrap();
+        assert_eq!(stats.total_requests, 1);
     }
 
     // ---- 清理:聚合进 usage_daily 再删(对账依据) ----
@@ -3235,6 +3598,115 @@ mod tests {
     }
 
     // ---- 统计 / 钱包 / 价格记录的库内行为 ----
+
+    /// 面板运营总览:今日 / 昨日同一时刻之前 / 近 24 小时三个窗口的合计,今日分时
+    /// 与每分钟峰值,近 24 小时各渠道 / 模型 / 失败分布;窗口边界(昨日同一时刻之后
+    /// 的那条不进昨日)与空库不返回 NULL。
+    #[tokio::test]
+    async fn integration_usage_overview() {
+        use chrono::Timelike;
+        let (db, s) = setup("ovw").await;
+        let pool = db.pool();
+        mk_user(pool, "u1", 5_000).await;
+        mk_user(pool, "u2", 5_000).await;
+        let now = Utc::now();
+        // 昨日同一时刻之前 10 分钟的一条(进「昨日」);之后 10 分钟的一条(不进今日与
+        // 昨日,但在近 24 小时内)
+        for (ago, cost) in [
+            (Duration::minutes(24 * 60 + 10), 7_i64),
+            (Duration::minutes(24 * 60 - 10), 99_i64),
+        ] {
+            pool.client()
+                .await
+                .expect("client")
+                .execute(
+                    "INSERT INTO request_logs (user_id, provider_id, model, total_tokens, latency_ms, \
+                         status_code, success, cost_micro, created_at) \
+                     VALUES ('u1', 'p1', 'big', 150, 12, 200, true, $1, $2)",
+                    &args![cost, now - ago],
+                )
+                .await
+                .expect("insert old row");
+        }
+
+        let empty = s.usage_overview().await.unwrap();
+        assert_eq!(empty.today.requests, 0);
+        assert_eq!(empty.today.avg_latency_ms, None, "没有成功请求不编造延迟");
+        assert_eq!(empty.yesterday.requests, 1, "只有昨日同一时刻之前的那条");
+        assert_eq!(
+            empty.day.requests, 1,
+            "只有 24 小时前 10 分钟的那条在近 24 小时内"
+        );
+        assert_eq!(empty.peak_rpm, 0);
+        assert!(empty.hourly.is_empty(), "今日没有请求就没有分时");
+        assert_eq!(
+            (empty.channels, empty.models, empty.errors.clone()),
+            (
+                vec![("p1".to_string(), 1, 150, 0, 99, Some(12.0))],
+                vec![("big".to_string(), 1, 150, 99, 0)],
+                Vec::new(),
+            ),
+            "近 24 小时的分布只有那一条"
+        );
+
+        // 今日:u1 走 p1 成功两次;u2 走 p2 失败一次(429);u2 缓存命中一次(没有渠道)
+        let mut a = entry("u1", None, Some("p1"), 10);
+        a.model = "big".into();
+        s.record_request(a.clone()).await.unwrap();
+        s.record_request(a).await.unwrap();
+        let mut fail = entry("u2", None, Some("p2"), 0);
+        fail.model = "big".into();
+        fail.prompt_tokens = 0;
+        fail.completion_tokens = 0;
+        fail.total_tokens = 0;
+        fail.cached_tokens = 0;
+        fail.status_code = 429;
+        fail.success = false;
+        fail.error_message = Some("upstream rate limited".into());
+        s.record_request(fail).await.unwrap();
+        s.record_request(entry("u2", None, None, 3)).await.unwrap();
+
+        let ov = s.usage_overview().await.unwrap();
+        let t = ov.today;
+        assert_eq!(
+            (t.requests, t.failures, t.tokens, t.cost_micro),
+            (4, 1, 450, 23)
+        );
+        assert_eq!((t.active_users, t.cached_tokens), (2, 30));
+        assert_eq!(t.avg_latency_ms, Some(12.0));
+        assert_eq!(ov.yesterday.requests, 1, "今日的不进昨日");
+        assert_eq!(
+            ov.day.requests, 5,
+            "近 24 小时 = 今日 4 条 + 24 小时前 10 分钟的那条"
+        );
+        assert_eq!(
+            ov.hourly,
+            vec![(now.hour() as i32, 4, 450, 1)],
+            "都在当前 UTC 小时"
+        );
+        assert!(ov.peak_rpm >= 2, "同一分钟内至少有几次:{ }", ov.peak_rpm);
+        assert_eq!(
+            ov.channels,
+            vec![
+                ("p1".to_string(), 3, 450, 0, 119, Some(12.0)),
+                ("p2".to_string(), 1, 0, 1, 0, None),
+            ],
+            "近 24 小时窗口按请求数降序;缓存命中没有渠道"
+        );
+        assert_eq!(
+            ov.models,
+            vec![
+                ("big".to_string(), 4, 450, 119, 20),
+                ("gpt-test".to_string(), 1, 150, 3, 10)
+            ],
+            "按 tokens 降序"
+        );
+        assert_eq!(ov.errors, vec![(429, 1)]);
+        assert_eq!(
+            ov.top_errors,
+            vec![("upstream rate limited".to_string(), 1)]
+        );
+    }
 
     /// 统计聚合 / 钱包序列 / 仪表盘快照 / 价格记录 CRUD / 流水分页 /
     /// 兑换码点查:按日分组(UTC)、成功率与延迟只取明细、日期窗口的边界。

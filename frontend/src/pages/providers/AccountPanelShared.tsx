@@ -1,9 +1,9 @@
-// Grok / Kimi 账号面板共用的小件:两个面板结构相同(标题 + 获取按钮、失效提示、
-// 分节错误、若干卡片)。数据形态见 account-info 契约:某一节的上游请求失败时该节
+// 各渠道账号面板共用的小件:分区标题、卡片、占位、骨架、操作结果、失效与错误提示,
+// 外加读字段的小工具。数据形态见 account-info 契约:某一节的上游请求失败时该节
 // 缺省、对应 *_error 是一句可读中文;凭证作废另见 isRevoked。
-import { Fragment } from 'react'
-import { InfoBody } from '@/components/InfoView'
-import { Button } from '@/components/ui/button'
+import type { ReactNode } from 'react'
+import { X } from 'lucide-react'
+import { cn } from '@/lib/utils'
 
 /** 最近一次拉取失败(non-2xx problem)时的原因与错误码。 */
 export interface AccountPanelError {
@@ -80,26 +80,158 @@ export function isRevoked(info: Record<string, unknown> | null, error: AccountPa
   return Object.entries(info).some(([k, v]) => k.endsWith('_error') && str(v).includes(RELOGIN_HINT))
 }
 
-/// 分节错误列表:[错误键, 标签, 原因]。
-export function errorLines(info: Record<string, unknown> | null, labels: Record<string, string>): Array<[string, string, string]> {
-  if (!info) return []
-  return Object.entries(labels)
-    .map(([k, label]) => [k, label, str(info[k])] as [string, string, string])
-    .filter(([, , message]) => message !== '')
+// ---- 排版小件 ----
+
+/// 详情页一个分区的标题行:标题 + 右侧的说明文字与操作按钮。
+export function SectionHeader({ title, meta, actions }: {
+  title: string
+  /** 标题旁的补充信息(计数、更新时间) */
+  meta?: ReactNode
+  actions?: ReactNode
+}) {
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
+      <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+        <h3 className="font-medium">{title}</h3>
+        {meta && <span className="text-xs text-muted-foreground">{meta}</span>}
+      </div>
+      {actions && <div className="flex flex-wrap items-center gap-2">{actions}</div>}
+    </div>
+  )
 }
 
-/// 分节错误:某一节的上游请求失败时,后端在对应 *_error 里给一句可读中文。
-/// suppress:含该子串的行不显示(凭证作废时四节都写同一句「重新在线登录」,已有失效提示,不再重复四遍)。
-export function SectionErrors({ info, labels, suppress }: {
-  info: Record<string, unknown> | null
-  labels: Record<string, string>
-  suppress?: string
+/// 账号区里的一张卡:左上角小标题,右上角补充信息。
+export function PanelCard({ title, extra, children, className }: {
+  title?: ReactNode
+  extra?: ReactNode
+  children: ReactNode
+  className?: string
 }) {
-  const lines = errorLines(info, labels).filter(([, , message]) => !(suppress && message.includes(suppress)))
+  return (
+    <div className={cn('rounded-lg border border-border p-4', className)}>
+      {(title || extra) && (
+        <div className="flex items-baseline justify-between gap-2">
+          {title ? <span className="text-xs font-medium text-muted-foreground">{title}</span> : <span />}
+          {extra}
+        </div>
+      )}
+      {children}
+    </div>
+  )
+}
+
+/// 描边小标签:类型、区域这类只作说明的短标记。用描边而不是实底灰——实底灰标签上的
+/// 字对比度只有 4.29:1。
+export function Tag({ children, className, title }: { children: ReactNode; className?: string; title?: string }) {
+  return (
+    <span
+      title={title}
+      className={cn('rounded-full border border-border px-2 py-0.5 text-xs font-medium text-muted-foreground', className)}
+    >
+      {children}
+    </span>
+  )
+}
+
+/// 小统计:数值(带单位)在上、名称在下。
+export function Stat({ label, value, unit }: { label: string; value: ReactNode; unit?: string }) {
+  return (
+    <div className="min-w-0">
+      <div className="truncate font-mono text-base font-medium tabular-nums">
+        {value}
+        {unit && <span className="ml-1 font-sans text-xs font-normal text-muted-foreground">{unit}</span>}
+      </div>
+      <div className="truncate text-xs text-muted-foreground">{label}</div>
+    </div>
+  )
+}
+
+/** 某一节没取到:原位留一张虚线卡写明原因,其余各节照常显示。 */
+export function Missing({ title, reason, children }: { title: string; reason?: string; children?: ReactNode }) {
+  return (
+    <div role="status" className="rounded-lg border border-dashed p-4">
+      {title && <div className="text-xs font-medium text-muted-foreground">{title}</div>}
+      <p className={cn('break-words text-xs leading-relaxed text-amber-700', title && 'mt-2')}>
+        没取到:{reason || '上游没有返回'}
+      </p>
+      {children}
+    </div>
+  )
+}
+
+/** 还没有账号信息:一句说明 + 一个主按钮。 */
+export function PanelEmpty({ title, text, action }: { title: string; text: string; action: ReactNode }) {
+  return (
+    <div className="rounded-lg border border-dashed p-4">
+      <p className="text-sm font-medium">{title}</p>
+      <p className="mt-1 text-xs leading-relaxed text-muted-foreground">{text}</p>
+      <div className="mt-3">{action}</div>
+    </div>
+  )
+}
+
+/** 首次读取时的骨架:几块与后面版式相当的灰块。 */
+export function PanelSkeleton({ blocks = 'credits' }: { blocks?: 'credits' | 'cards' }) {
+  const block = 'rounded-lg border border-border bg-muted/40 motion-safe:animate-pulse'
+  return (
+    <div className="space-y-3" role="status" aria-label="正在读取账号信息">
+      <div className={`${block} h-28`} />
+      {blocks === 'credits' && (
+        <div className="grid grid-cols-2 gap-3">
+          <div className={`${block} h-40`} />
+          <div className={`${block} h-40`} />
+        </div>
+      )}
+      {blocks === 'cards' && <div className={`${block} h-40`} />}
+    </div>
+  )
+}
+
+export interface ResultStep {
+  label: string
+  ok: boolean
+  text: string
+}
+
+/** 一次操作(签到 / 领取 / 刷新)的逐项结果,写在面板顶部,可关。 */
+export function OperationResult({ title, steps, onClose }: { title: string; steps: ResultStep[]; onClose: () => void }) {
+  return (
+    <div role="status" className="flex items-start gap-3 rounded-lg border border-border py-2.5 pl-3 pr-1.5">
+      <div className="min-w-0 flex-1">
+        <div className="text-xs text-muted-foreground">{title}</div>
+        <ul className="mt-1 flex flex-wrap gap-x-4 gap-y-0.5 text-xs leading-relaxed">
+          {steps.map((s, i) => (
+            <li key={i} className="min-w-0 max-w-full break-words">
+              <span className={`mr-1 font-mono ${s.ok ? 'text-emerald-700' : 'text-red-700'}`} aria-hidden="true">
+                {s.ok ? '✓' : '✗'}
+              </span>
+              <span>{s.label}</span>
+              <span className="ml-1.5 text-muted-foreground">{s.text}</span>
+            </li>
+          ))}
+        </ul>
+      </div>
+      <button
+        type="button"
+        aria-label="关闭操作结果"
+        onClick={onClose}
+        className="shrink-0 rounded p-1 text-muted-foreground hover:bg-muted hover:text-foreground"
+      >
+        <X className="size-3.5" aria-hidden="true" />
+      </button>
+    </div>
+  )
+}
+
+/** 需要用户看一眼的提示(拉取失败、分节没取到):浅琥珀底的一小块。 */
+export function ErrorCallout({ title, lines }: { title?: string; lines: string[] }) {
   if (lines.length === 0) return null
   return (
-    <div className="space-y-0.5 text-xs text-amber-600">
-      {lines.map(([k, label, message]) => <div key={k}>{label}:{message}</div>)}
+    <div role="status" className="rounded-lg border border-amber-300/70 bg-amber-50/70 px-3 py-2 text-xs text-amber-800">
+      {title && <div className="font-medium">{title}</div>}
+      <div className="min-w-0 space-y-0.5 leading-relaxed">
+        {lines.map((l) => <div key={l} className="break-words">{l}</div>)}
+      </div>
     </div>
   )
 }
@@ -108,29 +240,13 @@ export function SectionErrors({ info, labels, suppress }: {
 /// 授权(会新建渠道;旧渠道的凭证换不回来,可删除)。
 export function RevokedNotice({ section }: { section: string }) {
   return (
-    <div className="rounded-md border border-destructive/40 bg-destructive/5 p-2 text-xs text-destructive">
+    // 主题的 destructive 红偏亮,小字压在浅红底上只有 3.5:1;这里的文字用 red-800
+    <div role="alert" className="rounded-lg border border-red-300/70 bg-red-50/70 px-3 py-2.5 text-sm text-red-800">
       <div className="font-medium">登录已失效,请重新在线登录</div>
-      <p className="mt-0.5 leading-relaxed">
+      <p className="mt-1 leading-relaxed">
         这条渠道保存的 refresh token 已被上游作废(与官方客户端共用过凭证、在别处重新登录过,或轮换后的新值没能写回)。
         到渠道页「{section}」区块点「在线登录」重新授权——会新建一条渠道,这一条可删除。
       </p>
-    </div>
-  )
-}
-
-export function PanelHeader({ title, busy, loaded, onRefresh }: {
-  title: string
-  busy: boolean
-  /** 已成功拉到过一次:按钮改叫「重新获取」 */
-  loaded: boolean
-  onRefresh: () => void
-}) {
-  return (
-    <div className="flex items-center justify-between">
-      <h4 className="font-medium">{title}</h4>
-      <Button size="sm" variant="outline" disabled={busy} onClick={onRefresh}>
-        {busy ? '获取中…' : loaded ? '重新获取' : '获取账号信息'}
-      </Button>
     </div>
   )
 }
@@ -151,44 +267,13 @@ export function UsedBar({ label, percent, note, reset }: {
         <span>{label}</span>
         <span className="font-mono text-muted-foreground">{note ?? (pct != null ? `已用 ${Math.round(pct)}%` : '未知')}</span>
       </div>
-      <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-muted">
+      <div className="mt-1.5 h-1.5 overflow-hidden rounded-full bg-muted">
         <div
           className={`h-full rounded-full ${pct == null ? 'bg-muted' : pct >= 90 ? 'bg-destructive' : pct >= 70 ? 'bg-amber-500' : 'bg-emerald-500'}`}
           style={{ width: `${pct ?? 0}%` }}
         />
       </div>
-      {resetText && <div className="mt-1 text-[11px] text-muted-foreground">{resetText} 重置</div>}
+      {resetText && <div className="mt-1 text-xs text-muted-foreground">{resetText} 重置</div>}
     </div>
-  )
-}
-
-const isScalar = (v: unknown) =>
-  typeof v === 'number' || typeof v === 'boolean' || (typeof v === 'string' && v.trim() !== '')
-
-/// 上游原文:顶层标量字段平铺成键值,完整 JSON 折叠在下面(默认收起)。
-export function RawFacts({ title, data }: { title: string; data: unknown }) {
-  if (data == null || data === '') return null
-  if (Array.isArray(data) && data.length === 0) return null
-  if (isRecord(data) && Object.keys(data).length === 0) return null
-  const scalars: Array<[string, string]> = isRecord(data)
-    ? Object.entries(data)
-      .filter(([, v]) => isScalar(v))
-      .map(([k, v]) => [k, typeof v === 'boolean' ? (v ? '是' : '否') : String(v).trim()])
-    : []
-  return (
-    <details className="rounded-md border p-2">
-      <summary className="cursor-pointer text-xs text-muted-foreground">{title}</summary>
-      {scalars.length > 0 && (
-        <div className="mt-1.5 grid grid-cols-[auto_1fr] gap-x-3 gap-y-0.5 text-xs">
-          {scalars.map(([k, v]) => (
-            <Fragment key={k}>
-              <span className="break-all text-muted-foreground">{k}</span>
-              <span className="break-all">{v}</span>
-            </Fragment>
-          ))}
-        </div>
-      )}
-      <div className="mt-1.5"><InfoBody data={data as Record<string, unknown>} /></div>
-    </details>
   )
 }

@@ -254,8 +254,9 @@ pub struct ZcodeAccountInfo {
     pub balance: serde_json::Value,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub display: Option<String>,
-    /**上游 coding-plan 模型目录(用于管理端「上游有未加入渠道的模型」提示;
-    后台自动刷新不会自动写回渠道 models,手动刷新才会同步)
+    /**上游 coding-plan 模型目录(用于管理端「上游有未加入渠道的模型」提示)。
+    只进这份缓存:刷新账号信息(手动、后台)都不写回渠道 models——渠道的
+    模型清单只在刚建好渠道且还空着时用它填一次,之后要同步走「获取模型」勾选
     */
     #[serde(skip_serializing_if = "Option::is_none")]
     pub models: Option<Vec<String>>,
@@ -379,6 +380,14 @@ pub struct UsageStats {
     ///Constraint: maxItems=30
     pub daily: Vec<UsageStatsDailyItem>,
     pub month: UsageStatsMonth,
+    /**运营总览(请求日志明细口径)。today = 今日(UTC 日)00:00 至今,yesterday =
+    昨日 00:00 至同一时刻(同时段对比用),day = 近 24 小时;hourly / peak_rpm
+    是今日的分时,channels / models / errors / top_errors 是近 24 小时的分布。
+    失败 = success 为假的请求记录(按尝试计:故障转移的一次请求可能有多条)。
+    这组聚合出错时整个字段缺省,不影响上面的基础用量。
+    */
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub overview: Option<UsageStatsOverview>,
     pub today: UsageStatsToday,
     ///近 30 天按请求数排序
     ///Constraint: maxItems=8
@@ -407,6 +416,87 @@ pub struct UsageStatsToday {
     pub requests: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tokens: Option<i64>,
+}
+/**运营总览(请求日志明细口径)。today = 今日(UTC 日)00:00 至今,yesterday =
+昨日 00:00 至同一时刻(同时段对比用),day = 近 24 小时;hourly / peak_rpm
+是今日的分时,channels / models / errors / top_errors 是近 24 小时的分布。
+失败 = success 为假的请求记录(按尝试计:故障转移的一次请求可能有多条)。
+这组聚合出错时整个字段缺省,不影响上面的基础用量。
+*/
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct UsageStatsOverview {
+    ///近 24 小时各渠道,按请求数降序(缓存命中的请求没有渠道,不计入)
+    ///Constraint: maxItems=20
+    pub channels: Vec<UsageStatsOverviewChannelsItem>,
+    pub day: UsageTotals,
+    ///近 24 小时失败按 HTTP 状态码,按次数降序(没有状态码的记 0)
+    pub errors: Vec<UsageStatsOverviewErrorsItem>,
+    ///今日分时(只列有请求的小时,小时按 UTC)
+    ///Constraint: maxItems=24
+    pub hourly: Vec<UsageStatsOverviewHourlyItem>,
+    ///近 24 小时按 tokens 降序
+    ///Constraint: maxItems=8
+    pub models: Vec<UsageStatsOverviewModelsItem>,
+    ///今日每分钟请求数的峰值
+    pub peak_rpm: i64,
+    pub today: UsageTotals,
+    ///近 24 小时失败原因(错误信息前 120 字),按次数降序
+    ///Constraint: maxItems=5
+    pub top_errors: Vec<UsageStatsOverviewTopErrorsItem>,
+    pub yesterday: UsageTotals,
+}
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct UsageStatsOverviewTopErrorsItem {
+    pub count: i64,
+    pub message: String,
+}
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct UsageStatsOverviewModelsItem {
+    pub cached_tokens: i64,
+    pub cost: f64,
+    pub model: String,
+    pub requests: i64,
+    pub tokens: i64,
+}
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct UsageStatsOverviewHourlyItem {
+    pub failures: i64,
+    pub hour: i64,
+    pub requests: i64,
+    pub tokens: i64,
+}
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct UsageStatsOverviewErrorsItem {
+    pub count: i64,
+    pub status_code: i64,
+}
+///一个时间窗口内的用量合计(请求日志明细口径)
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct UsageTotals {
+    ///有请求的用户数
+    pub active_users: i64,
+    ///成功请求的平均延迟;没有成功请求时为 0
+    pub avg_latency_ms: i64,
+    pub cached_tokens: i64,
+    ///用户侧消费(元)
+    pub cost: f64,
+    pub failures: i64,
+    pub prompt_tokens: i64,
+    pub requests: i64,
+    ///百分数(两位小数);没有请求时为 0
+    pub success_rate: f64,
+    pub tokens: i64,
+}
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct UsageStatsOverviewChannelsItem {
+    ///成功请求的平均延迟;没有成功请求时为 0
+    pub avg_latency_ms: i64,
+    ///用户侧消费(元)
+    pub cost: f64,
+    pub failures: i64,
+    pub provider_id: String,
+    pub requests: i64,
+    pub tokens: i64,
 }
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct UsageStatsMonth {
@@ -1412,12 +1502,20 @@ pub struct LogPage {
 }
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct RequestLog {
+    ///API Key 的 id;key 已删除时为 null(api_key_name 同为 null)
     #[serde(
         skip_serializing_if = "Option::is_none",
         default,
         deserialize_with = "tri_state_serde::deserialize"
     )]
-    pub api_key_id: Option<Option<i64>>,
+    pub api_key_id: Option<Option<String>>,
+    ///LEFT JOIN api_keys 的名称;key 已删除时 null,没起过名字时为空串
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        default,
+        deserialize_with = "tri_state_serde::deserialize"
+    )]
+    pub api_key_name: Option<Option<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cached_tokens: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1437,12 +1535,18 @@ pub struct RequestLog {
     pub model: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt_tokens: Option<i64>,
+    /**承接这次请求的渠道 id,可直接用作 GET /api/logs 的 provider_id 过滤值。
+    响应缓存命中的请求没有触达上游,为 null;渠道已删除时也为 null
+    (provider_name 同为 null——关联记录删掉后,引用字段一并置空)。
+    2026-12-22 前这三个 id 字段在 spec 里是 int64,库内 ID 解析不成数字,
+    实际恒为 null。
+    */
     #[serde(
         skip_serializing_if = "Option::is_none",
         default,
         deserialize_with = "tri_state_serde::deserialize"
     )]
-    pub provider_id: Option<Option<i64>>,
+    pub provider_id: Option<Option<String>>,
     ///LEFT JOIN providers;渠道已删除时 null
     #[serde(
         skip_serializing_if = "Option::is_none",
@@ -1450,6 +1554,16 @@ pub struct RequestLog {
         deserialize_with = "tri_state_serde::deserialize"
     )]
     pub provider_name: Option<Option<String>>,
+    /**请求追踪号;网关运行日志里同一请求的全部日志行都带
+    `request_id=<这个值>`,拿它能在服务端日志里查到这次请求的完整过程。
+    可能为 null。
+    */
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        default,
+        deserialize_with = "tri_state_serde::deserialize"
+    )]
+    pub request_id: Option<Option<String>>,
     ///协议(openai / anthropic / responses / passthrough)
     pub request_type: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1457,12 +1571,15 @@ pub struct RequestLog {
     pub success: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub total_tokens: Option<i64>,
+    /**属主用户的 id(不透明字符串,见 ResourceId)。用户已删除时为 null
+    (username 同为 null)。
+    */
     #[serde(
         skip_serializing_if = "Option::is_none",
         default,
         deserialize_with = "tri_state_serde::deserialize"
     )]
-    pub user_id: Option<Option<i64>>,
+    pub user_id: Option<Option<String>>,
     ///LEFT JOIN users;用户已删除时 null(前端显示"已删除")
     #[serde(
         skip_serializing_if = "Option::is_none",

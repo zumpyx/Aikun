@@ -3,6 +3,7 @@ import { useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { api, type Page } from '@/lib/api'
 import { fmtPrice } from '@/lib/utils'
+import { onPageMuted } from '@/lib/ui'
 import { useAuth } from '@/lib/auth'
 import { sonnerToast } from '@/lib/toast'
 import { Badge } from '@/components/ui/badge'
@@ -160,7 +161,7 @@ export default function Models() {
   if (!isAdmin || !providers.data) {
     return (
       <div className="space-y-4">
-        <div><h2 className="text-xl font-bold">模型列表</h2><p className="text-sm text-muted-foreground">网关上所有可用模型</p></div>
+        <h2 className="text-xl font-bold">模型列表</h2>
         <Card><CardContent className="p-0">
           {data.length === 0 ? (
             <div className="py-10 text-center text-sm text-muted-foreground">暂无可用模型，请先配置上游渠道</div>
@@ -200,21 +201,21 @@ export default function Models() {
   return (
     <div className="space-y-4">
       <div className="flex items-start justify-between gap-3">
-        <div><h2 className="text-xl font-bold">模型列表</h2><p className="text-sm text-muted-foreground">价格与计费页同一份刊例价(元/1M tokens)</p></div>
+        <h2 className="text-xl font-bold">模型列表</h2>
         <Button type="button" size="sm" disabled={testing} onClick={() => void testAll()}>
           {testing ? `测试中 ${progress}` : '测试全部渠道模型'}
         </Button>
       </div>
-      <div className="flex flex-wrap items-center gap-4 text-xs text-muted-foreground">
+      <div className={`flex flex-wrap items-center gap-4 text-xs leading-relaxed ${onPageMuted}`}>
         <span className="flex items-center gap-1.5"><i className="size-2.5 rounded-[2px] bg-emerald-500" />正常</span>
         <span className="flex items-center gap-1.5"><i className="size-2.5 rounded-[2px] bg-amber-400" />限速</span>
         <span className="flex items-center gap-1.5"><i className="size-2.5 rounded-[2px] bg-red-500" />故障</span>
         <span className="flex items-center gap-1.5"><i className="size-2.5 rounded-[2px] bg-gray-300" />未测/禁用</span>
-        <span className="ml-auto">共 {data.length} 个模型 · 悬停查看健康度</span>
+        <span className="ml-auto">共 {data.length} 个模型</span>
       </div>
       <Card><CardContent className="p-0">
         <Table>
-          <THead><TR><TH className="w-[28%]">模型 ID</TH><TH>输入价</TH><TH>输出价</TH><TH>渠道健康（每个方块代表一个支持渠道）</TH></TR></THead>
+          <THead><TR><TH className="w-[28%]">模型 ID</TH><TH>输入价(元/1M)</TH><TH>输出价(元/1M)</TH><TH>渠道健康</TH></TR></THead>
           <TBody>
             {data.map((m) => {
               const provs = provMap[m.id.toLowerCase()] ?? []

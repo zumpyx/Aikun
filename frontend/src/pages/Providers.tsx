@@ -15,16 +15,18 @@ import { AddChannelDialog, type AddPick } from './providers/AddChannelDialog'
 import { OnlineLoginDialog } from './providers/OnlineLoginDialog'
 import { ChannelDetailDialog } from './providers/ChannelDetailDialog'
 import { ImportDialog } from './providers/ImportDialog'
-import { MiniMaxSchedule } from './providers/MiniMaxSchedule'
 import {
   DEEPSEEK, GROK_BUILD, KIMI_CN, MINIMAX_CN, QODER_CN, WORKBUDDY_CN, ZCODE_CN,
   builtinDefFor, sectionOf, type BuiltinDef, type SectionId,
 } from './providers/registry'
 import { ActivitySchedule } from './providers/ActivitySchedule'
+import { WORKBUDDY_SCHEDULE_PATH, workbuddyPlanText, type WorkbuddyLastRuns } from './providers/workbuddySchedule'
 import { coolingDown, matchesStatusFilter, STATUS_FILTER_LABELS, type ChannelStatusFilter, type ProviderDetail } from './providers/types'
 
 /** 接口单页上限 200;超出部分不显示(页面顶部有提示)。 */
 const PAGE_SIZE = 200
+/** 「领取闲时额度」的悬停说明(不占版面)。 */
+const ZCODE_OFFPEAK_NOTE = '工作日 23:00–次日 09:00 窗口 3 亿 tokens,周末窗口 5 亿;每天 07:10 自动领取'
 
 type Dialog =
   | { kind: 'picker' }
@@ -250,10 +252,7 @@ export default function Providers() {
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h2 className="text-xl font-bold">渠道管理</h2>
-          <p className="text-sm text-muted-foreground">内置应用与自定义渠道同级,按优先级统一选路</p>
-        </div>
+        <h2 className="text-xl font-bold">渠道管理</h2>
         <div className="flex flex-wrap items-center gap-2">
           <select
             aria-label="按状态筛选"
@@ -275,7 +274,7 @@ export default function Providers() {
         <p className="text-xs text-amber-600">共 {list.data?.total} 条渠道,当前只显示前 {allRows.length} 条。</p>
       )}
       {statusFilter !== 'all' && (
-        <p className="text-xs text-muted-foreground">状态筛选:{STATUS_FILTER_LABELS[statusFilter]} · 命中 {rows.length}/{allRows.length} 个渠道</p>
+        <p className="text-xs text-muted-foreground">{STATUS_FILTER_LABELS[statusFilter]} · {rows.length}/{allRows.length}</p>
       )}
 
       {selected.size > 0 && (
@@ -293,89 +292,92 @@ export default function Providers() {
       )}
 
       <Section
-        title={ZCODE_CN.label} desc={ZCODE_CN.desc} rows={groups['zcode-cn']} unit="账号"
+        title={ZCODE_CN.label} rows={groups['zcode-cn']} unit="账号"
         toolbar={<>
           <Button variant="outline" onClick={() => setDialog({ kind: 'login', def: ZCODE_CN })}>在线登录</Button>
           <Button onClick={() => setDialog({ kind: 'account', def: ZCODE_CN })}>添加账号</Button>
-          <Button variant="outline" disabled={claimingAll || claiming.size > 0} onClick={() => void claimAll()}>领取闲时额度</Button>
+          <Button variant="outline" disabled={claimingAll || claiming.size > 0} onClick={() => void claimAll()} title={ZCODE_OFFPEAK_NOTE}>领取闲时额度</Button>
           <Button variant="outline" onClick={() => void setGroupPriority(ZCODE_CN.label, groups['zcode-cn'])}>统一优先级</Button>
         </>}
-        footnote="领取闲时额度(仅国内账号有;不自动到账):工作日窗口(晚 23:00–次日 09:00)3 亿 tokens,周末窗口(周五 23:00–周一 09:00,含周末全天)5 亿。服务端每日北京时间 07:10 自动领取(工作日早 7 点领当晚额度,周五领周末 5 亿;AIKUN_ZCODE_AUTO_CLAIM / AIKUN_ZCODE_CLAIM_HOUR 可调)。"
       >
-        <ChannelTable rows={groups['zcode-cn']} selected={selected} onToggle={toggleOne} onToggleAll={toggleAll} actions={accountActions} emptyText={loading ? '加载中...' : '暂无账号——「添加账号」批量粘贴 JWT,或用「在线登录」一键接入'} />
+        <ChannelTable rows={groups['zcode-cn']} selected={selected} onToggle={toggleOne} onToggleAll={toggleAll} actions={accountActions} emptyText={loading ? '加载中...' : '暂无账号,点「在线登录」接入'} />
       </Section>
 
       <Section
-        title={MINIMAX_CN.label} desc={MINIMAX_CN.desc} rows={groups['minimax-code-cn']} unit="账号"
+        title={MINIMAX_CN.label} rows={groups['minimax-code-cn']} unit="账号"
         toolbar={<>
           <Button variant="outline" onClick={() => setDialog({ kind: 'login', def: MINIMAX_CN })}>在线登录</Button>
           <Button onClick={() => setDialog({ kind: 'account', def: MINIMAX_CN })}>添加账号</Button>
           <Button variant="outline" onClick={() => void setGroupPriority(MINIMAX_CN.label, groups['minimax-code-cn'])}>统一优先级</Button>
         </>}
       >
-        <div className="px-4 pt-3"><MiniMaxSchedule /></div>
-        <ChannelTable rows={groups['minimax-code-cn']} selected={selected} onToggle={toggleOne} onToggleAll={toggleAll} actions={accountActions} emptyText={loading ? '加载中...' : '暂无账号——用「在线登录」一键接入(推荐),或「添加账号」粘贴 OAuth refresh token'} />
+        <div className="px-4 pt-3"><ActivitySchedule path="/api/settings/minimax-checkin" label="自动签到" timed /></div>
+        <ChannelTable rows={groups['minimax-code-cn']} selected={selected} onToggle={toggleOne} onToggleAll={toggleAll} actions={accountActions} emptyText={loading ? '加载中...' : '暂无账号,点「在线登录」接入'} />
       </Section>
 
       <Section
-        title={WORKBUDDY_CN.label} desc={WORKBUDDY_CN.desc} rows={groups.workbuddy} unit="账号"
+        title={WORKBUDDY_CN.label} rows={groups.workbuddy} unit="账号"
         toolbar={<>
           <Button variant="outline" onClick={() => setDialog({ kind: 'login', def: WORKBUDDY_CN })}>在线登录</Button>
           <Button onClick={() => setDialog({ kind: 'account', def: WORKBUDDY_CN })}>添加账号</Button>
           <Button variant="outline" onClick={() => void setGroupPriority(WORKBUDDY_CN.label, groups.workbuddy)}>统一优先级</Button>
         </>}
-        footnote="个人号每天北京时间 09:00 / 21:00 签到并处理连登与猫猫旅行，10:00 上报活跃，11:00 领取已完成的成长任务，22:00 续期。企业号和静态 Key 不跑这些活动。国内直连，不需要代理。"
       >
-        <div className="px-4 pt-3"><ActivitySchedule path="/api/settings/workbuddy-activities" label="自动活动" /></div>
-        <ChannelTable rows={groups.workbuddy} selected={selected} onToggle={toggleOne} onToggleAll={toggleAll} actions={accountActions} emptyText={loading ? '加载中...' : '暂无账号——用「在线登录」接入国内 WorkBuddy'} />
+        <div className="px-4 pt-3">
+          <ActivitySchedule
+            path={WORKBUDDY_SCHEDULE_PATH}
+            label="自动领取"
+            timed
+            describe={(s, last) => workbuddyPlanText(s, last as WorkbuddyLastRuns)}
+          />
+        </div>
+        <ChannelTable rows={groups.workbuddy} selected={selected} onToggle={toggleOne} onToggleAll={toggleAll} actions={accountActions} emptyText={loading ? '加载中...' : '暂无账号,点「在线登录」接入'} />
       </Section>
 
       <Section
-        title={QODER_CN.label} desc={QODER_CN.desc} rows={groups.qoder} unit="账号"
+        title={QODER_CN.label} rows={groups.qoder} unit="账号"
         toolbar={<>
           <Button variant="outline" onClick={() => setDialog({ kind: 'login', def: QODER_CN })}>在线登录</Button>
           <Button onClick={() => setDialog({ kind: 'account', def: QODER_CN })}>添加账号</Button>
           <Button variant="outline" onClick={() => void setGroupPriority(QODER_CN.label, groups.qoder)}>统一优先级</Button>
         </>}
-        footnote="每天北京时间 09:00 / 21:00 领取已可领的积分和兑换码，并尝试一次 Pro 包；22:00 续期。网关不代做桌面任务。同一身份已被领过时，6 小时内不再重试。"
       >
-        <div className="px-4 pt-3"><ActivitySchedule path="/api/settings/qoder-activities" label="自动领取" /></div>
-        <ChannelTable rows={groups.qoder} selected={selected} onToggle={toggleOne} onToggleAll={toggleAll} actions={accountActions} emptyText={loading ? '加载中...' : '暂无账号——用「在线登录」接入国内 Qoder'} />
+        <div className="px-4 pt-3"><ActivitySchedule path="/api/settings/qoder-activities" label="自动领取" note="每天 09:00 / 21:00 自动领取积分、兑换码与 Pro 包" /></div>
+        <ChannelTable rows={groups.qoder} selected={selected} onToggle={toggleOne} onToggleAll={toggleAll} actions={accountActions} emptyText={loading ? '加载中...' : '暂无账号,点「在线登录」接入'} />
       </Section>
 
       <Section
-        title={KIMI_CN.label} desc={KIMI_CN.desc} rows={groups['kimi-code-cn']} unit="账号"
+        title={KIMI_CN.label} rows={groups['kimi-code-cn']} unit="账号"
         toolbar={<>
           <Button variant="outline" onClick={() => setDialog({ kind: 'login', def: KIMI_CN })}>在线登录</Button>
           <Button onClick={() => setDialog({ kind: 'account', def: KIMI_CN })}>添加账号</Button>
           <Button variant="outline" onClick={() => void setGroupPriority(KIMI_CN.label, groups['kimi-code-cn'])}>统一优先级</Button>
         </>}
       >
-        <ChannelTable rows={groups['kimi-code-cn']} selected={selected} onToggle={toggleOne} onToggleAll={toggleAll} actions={accountActions} emptyText={loading ? '加载中...' : '暂无账号——「添加账号」批量粘贴 OAuth refresh token,或用「在线登录」一键接入'} />
+        <ChannelTable rows={groups['kimi-code-cn']} selected={selected} onToggle={toggleOne} onToggleAll={toggleAll} actions={accountActions} emptyText={loading ? '加载中...' : '暂无账号,点「在线登录」接入'} />
       </Section>
 
       <Section
-        title={GROK_BUILD.label} desc={GROK_BUILD.desc} rows={groups['grok-build']} unit="账号"
+        title={GROK_BUILD.label} rows={groups['grok-build']} unit="账号"
         toolbar={<>
           <Button variant="outline" onClick={() => setDialog({ kind: 'login', def: GROK_BUILD })}>在线登录</Button>
           <Button onClick={() => setDialog({ kind: 'account', def: GROK_BUILD })}>添加账号</Button>
           <Button variant="outline" onClick={() => void setGroupPriority(GROK_BUILD.label, groups['grok-build'])}>统一优先级</Button>
         </>}
-        footnote="默认走出网代理 http://127.0.0.1:7897:「在线登录」与「添加账号」都已预填,可改成别的代理,留空 = 直连;登录与之后的全部上游请求都走它(grok.com 从大陆直连不通)。需 SuperGrok 或 X Premium+ 订阅。"
       >
-        <ChannelTable rows={groups['grok-build']} selected={selected} onToggle={toggleOne} onToggleAll={toggleAll} actions={accountActions} emptyText={loading ? '加载中...' : '暂无账号——「添加账号」批量粘贴 OAuth refresh token,或用「在线登录」一键接入'} />
+        <ChannelTable rows={groups['grok-build']} selected={selected} onToggle={toggleOne} onToggleAll={toggleAll} actions={accountActions} emptyText={loading ? '加载中...' : '暂无账号,点「在线登录」接入'} />
       </Section>
 
       <Section
-        title={DEEPSEEK.label} desc={DEEPSEEK.desc} rows={groups.deepseek} unit="渠道"
+        title={DEEPSEEK.label} rows={groups.deepseek} unit="渠道"
         toolbar={<Button onClick={() => setDialog({ kind: 'form', def: DEEPSEEK, batch: false, editing: null })}>添加渠道</Button>}
       >
-        <ChannelTable rows={groups.deepseek} selected={selected} onToggle={toggleOne} onToggleAll={toggleAll} actions={standardActions} emptyText={loading ? '加载中...' : '暂无 DeepSeek 渠道,点击「添加渠道」接入'} />
+        <ChannelTable rows={groups.deepseek} selected={selected} onToggle={toggleOne} onToggleAll={toggleAll} actions={standardActions} emptyText={loading ? '加载中...' : '暂无渠道,点「添加渠道」接入'} />
       </Section>
 
       {groups.other.length > 0 && (
         <Section
-          title="其他内置渠道" desc="暂未开放添加入口的类型(国际区 ZCode / MiniMax / Kimi Code、Coding Plan API Key、WorkBuddy、Qoder 等);已有渠道照常可用,勾选后可批量启停或删除。"
+          title="其他内置渠道" desc="这些类型暂未开放添加入口"
           rows={groups.other} unit="渠道"
         >
           <ChannelTable rows={groups.other} selected={selected} onToggle={toggleOne} onToggleAll={toggleAll} actions={accountActions} showType />
@@ -383,14 +385,14 @@ export default function Providers() {
       )}
 
       <Section
-        title="自定义渠道" desc="中转站等 OpenAI / Anthropic 兼容接口:填 Base URL、协议类型、API Key。"
+        title="自定义渠道"
         rows={groups.custom} unit="渠道"
         toolbar={<>
           <Button variant="outline" onClick={() => setDialog({ kind: 'form', def: null, batch: true, editing: null })}>批量添加</Button>
           <Button onClick={() => setDialog({ kind: 'form', def: null, batch: false, editing: null })}>+ 添加</Button>
         </>}
       >
-        <ChannelTable rows={groups.custom} selected={selected} onToggle={toggleOne} onToggleAll={toggleAll} actions={standardActions} emptyText={loading ? '加载中...' : '暂无自定义渠道,点击「添加」接入中转站或其它兼容接口'} />
+        <ChannelTable rows={groups.custom} selected={selected} onToggle={toggleOne} onToggleAll={toggleAll} actions={standardActions} emptyText={loading ? '加载中...' : '暂无渠道,点「添加」接入'} />
       </Section>
 
       {dialog?.kind === 'picker' && <AddChannelDialog onPick={onPick} onClose={close} />}
@@ -419,13 +421,13 @@ export default function Providers() {
 }
 
 /** 一个区块:标题行(名称 / 数量 / 健康度 + 该类型自己的操作栏)+ 表格。 */
-function Section({ title, desc, rows, unit, toolbar, footnote, children }: {
+function Section({ title, desc, rows, unit, toolbar, children }: {
   title: string
-  desc: string
+  /** 只在标题本身说不清时给一句(如「暂未开放添加入口」) */
+  desc?: string
   rows: ProviderDetail[]
   unit: '账号' | '渠道'
   toolbar?: React.ReactNode
-  footnote?: React.ReactNode
   children: React.ReactNode
 }) {
   const healthy = rows.filter((p) => p.health_status === 'healthy').length
@@ -447,12 +449,11 @@ function Section({ title, desc, rows, unit, toolbar, footnote, children }: {
             )}
             {cooling > 0 && <Badge tone="warn">{cooling} 冷却中</Badge>}
           </div>
-          <p className="mt-0.5 text-xs text-muted-foreground">{desc}</p>
+          {desc && <p className="mt-0.5 text-xs text-muted-foreground">{desc}</p>}
         </div>
         {toolbar && <div className="flex flex-wrap gap-2">{toolbar}</div>}
       </div>
       <CardContent className="p-0">{children}</CardContent>
-      {footnote && <div className="border-t border-border px-4 py-2 text-xs text-muted-foreground">{footnote}</div>}
     </Card>
   )
 }

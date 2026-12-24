@@ -640,11 +640,12 @@ fn pg_log_filters(f: &user_port::LogFilters) -> sbilling::LogFilters {
     sbilling::LogFilters {
         user_id: f.user_id.clone(),
         api_key_id: f.api_key_id.clone(),
-        provider_id: None,
+        provider_id: f.provider_id.clone(),
         model: f.model.clone(),
         success: f.success.map(|s| s == 1),
         since: f.since.as_deref().and_then(crate::auth::parse_expiry),
         until: None,
+        q: f.q.clone(),
     }
 }
 
@@ -799,8 +800,10 @@ impl user_port::UserStore for PgUserStore {
             rows.into_iter()
                 .map(|r| user_port::LogRecord {
                     id: r.id,
+                    request_id: r.request_id,
                     user_id: r.user_id,
                     api_key_id: r.api_key_id,
+                    api_key_name: r.api_key_name,
                     provider_id: r.provider_id,
                     username: r.username,
                     provider_name: r.provider_name,
@@ -2546,6 +2549,100 @@ impl stats_port::StatsStore for PgStatsStore {
         })
     }
 
+    async fn usage_overview(
+        &self,
+    ) -> Result<aikun_openapi::openapi::types::UsageStatsOverview, ()> {
+        use aikun_openapi::openapi::types as t;
+        use aikun_store::postgres::billing_store::UsageTotalsRaw;
+        let o = self
+            .store
+            .billing
+            .usage_overview()
+            .await
+            .map_err(|e| tracing::error!("PgStatsStore::usage_overview: {e}"))?;
+        // 成功率百分数(两位小数);没有请求时 0
+        let success_rate = |requests: i64, failures: i64| {
+            if requests <= 0 {
+                0.0
+            } else {
+                ((requests - failures) as f64 * 10_000.0 / requests as f64).round() / 100.0
+            }
+        };
+        let ms = |v: Option<f64>| v.map_or(0, |x| x.round() as i64);
+        let yuan = |micro: i64| micro as f64 / 1_000_000.0;
+        let totals = |x: UsageTotalsRaw| t::UsageTotals {
+            requests: x.requests,
+            tokens: x.tokens,
+            failures: x.failures,
+            success_rate: success_rate(x.requests, x.failures),
+            avg_latency_ms: ms(x.avg_latency_ms),
+            cost: yuan(x.cost_micro),
+            prompt_tokens: x.prompt_tokens,
+            cached_tokens: x.cached_tokens,
+            active_users: x.active_users,
+        };
+        Ok(t::UsageStatsOverview {
+            today: totals(o.today),
+            yesterday: totals(o.yesterday),
+            day: totals(o.day),
+            hourly: o
+                .hourly
+                .into_iter()
+                .map(
+                    |(hour, requests, tokens, failures)| t::UsageStatsOverviewHourlyItem {
+                        hour: i64::from(hour),
+                        requests,
+                        tokens,
+                        failures,
+                    },
+                )
+                .collect(),
+            peak_rpm: o.peak_rpm,
+            channels: o
+                .channels
+                .into_iter()
+                .map(
+                    |(provider_id, requests, tokens, failures, cost_micro, avg_latency_ms)| {
+                        t::UsageStatsOverviewChannelsItem {
+                            provider_id,
+                            requests,
+                            tokens,
+                            failures,
+                            cost: yuan(cost_micro),
+                            avg_latency_ms: ms(avg_latency_ms),
+                        }
+                    },
+                )
+                .collect(),
+            models: o
+                .models
+                .into_iter()
+                .map(|(model, requests, tokens, cost_micro, cached_tokens)| {
+                    t::UsageStatsOverviewModelsItem {
+                        model,
+                        requests,
+                        tokens,
+                        cost: yuan(cost_micro),
+                        cached_tokens,
+                    }
+                })
+                .collect(),
+            errors: o
+                .errors
+                .into_iter()
+                .map(|(status_code, count)| t::UsageStatsOverviewErrorsItem {
+                    status_code: i64::from(status_code),
+                    count,
+                })
+                .collect(),
+            top_errors: o
+                .top_errors
+                .into_iter()
+                .map(|(message, count)| t::UsageStatsOverviewTopErrorsItem { message, count })
+                .collect(),
+        })
+    }
+
     async fn global_counts(&self) -> Result<stats_port::GlobalCounts, ()> {
         let stats = self
             .store
@@ -2663,16 +2760,16 @@ async fn minimax_account_info(
                 .unwrap_or(serde_json::Value::Null),
         ));
     }
-    let info = refresh_minimax_account_info(&state, &id, true).await?;
+    let info = refresh_minimax_account_info(&state, &id).await?;
     Ok(axum::Json(info))
 }
 
-/// 抓取 MiniMax 账号信息并落库;sync_models=false 是后台自动刷新,不覆盖
-/// 渠道模型清单(上游新模型只由界面提醒)。
+/// 抓取 MiniMax 账号信息并落库。**不碰渠道的模型清单**(手动刷新与后台自动刷新
+/// 一样):清单只在登录时填一次,之后由用户自己增删——删掉的模型不该刷一下就回来;
+/// 上游目录只进账号信息缓存,界面据此提醒,要同步走「获取模型」勾选。
 async fn refresh_minimax_account_info(
     state: &AppState,
     id: &str,
-    sync_models: bool,
 ) -> Result<serde_json::Value, MinimaxError> {
     let (row, token, client, region) = minimax_provider_token(state, id).await?;
     let mut info = crate::channel::minimax_code::account_info(&client, &token, region).await;
@@ -2699,41 +2796,6 @@ async fn refresh_minimax_account_info(
                     tracing::warn!("minimax 账号信息:access token 被上游拒绝,换发暂时失败:{m}")
                 }
             },
-        }
-    }
-    if sync_models && let Some(models) = info.get("models").and_then(|m| m.as_array()) {
-        let names: Vec<String> = models
-            .iter()
-            .filter_map(|v| v.as_str().map(|s| s.to_string()))
-            .collect();
-        if !names.is_empty() {
-            let patch = aikun_store::postgres::channels_store::ProviderPatch {
-                name: None,
-                provider_type: None,
-                channel_kind: None,
-                anthropic_base_url: None,
-                api_key_plain: None,
-                models_json: Some(serde_json::to_string(&names).unwrap_or_default()),
-                model_mapping_json: None,
-                protocols_json: None,
-                default_protocol: None,
-                priority: None,
-                weight: None,
-                is_active: None,
-                max_retries: None,
-                timeout_secs: None,
-                proxy_url: None,
-                note: None,
-                website_url: None,
-                balance_url: None,
-                rate_limit_cooldown_secs: None,
-                quota_cooldown_secs: None,
-                daily_token_budget: None,
-                monthly_token_budget: None,
-                clear_cooldown: false,
-                reset_state: false,
-            };
-            let _ = state.store.channels.update_provider(id, patch).await;
         }
     }
     crate::channel::account_info::save(state, id, "minimax-code", &info).await;
@@ -2888,6 +2950,31 @@ async fn minimax_login_poll(
                 "建渠道失败".into(),
             )
         })?;
+    // 刚建好的渠道先尽力拉一次上游目录填上模型清单:直接用设备码流程给的 access
+    // token(不换发),失败用兜底目录(与 Grok / Kimi 登录同款)。之后清单由用户自己
+    // 增删——刷新账号信息不再改动它。端到端测试经配置把这一步的目标改指模拟服务
+    //(见 oauth::login_initial_fetch_base)。
+    let region = if cn {
+        crate::channel::minimax_code::Region::Cn
+    } else {
+        crate::channel::minimax_code::Region::En
+    };
+    let models = crate::channel::minimax_code::fetch_models_from(
+        &client,
+        &access,
+        &crate::channel::oauth::login_initial_fetch_base(region.gateway()),
+    )
+    .await
+    .unwrap_or_else(|_| crate::channel::minimax_code::fallback_models());
+    let patch = aikun_store::postgres::channels_store::ProviderPatch {
+        models_json: Some(serde_json::to_string(&models).unwrap_or_default()),
+        ..Default::default()
+    };
+    let _ = state
+        .store
+        .channels
+        .update_provider(&created.id, patch)
+        .await;
     Ok(axum::Json(serde_json::json!({
         "status": "ready",
         "provider_id": created.id,

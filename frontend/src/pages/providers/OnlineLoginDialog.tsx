@@ -136,7 +136,7 @@ export function OnlineLoginDialog({ def, onClose, onDone }: {
           setLogin((prev) => ({
             ...prev,
             state: 'waiting',
-            message: `轮询失败,稍后自动重试(${transientFailures}/${MAX_TRANSIENT_FAILURES}):${errMsg(p)}`,
+            message: `连接不稳定,正在重试:${errMsg(p)}`,
           }))
           timer.current = window.setTimeout(() => void tick(), pollMs)
           return
@@ -155,7 +155,7 @@ export function OnlineLoginDialog({ def, onClose, onDone }: {
           setLogin({
             state: 'done',
             message: isDevice
-              ? `授权成功,渠道 ${p.data.name ?? ''} 已创建。在列表里点「详情」可获取账号信息与模型目录。`
+              ? `授权成功,渠道 ${p.data.name ?? ''} 已创建。`
               : '授权成功,渠道已创建。',
           })
         }
@@ -183,11 +183,10 @@ export function OnlineLoginDialog({ def, onClose, onDone }: {
     <Dialog open onOpenChange={(v) => { if (!v) onClose() }}>
       <DialogContent title={`${def.label} 在线登录`}>
         <div className="space-y-3 text-sm">
-          <p className="text-muted-foreground">
-            在打开的官方页面完成登录授权,授权成功后自动创建渠道{isZcode ? '并领取免费额度' : ''}。
-            授权窗口被拦截时,从下方链接重新打开。
+          <p className="leading-relaxed text-muted-foreground">
+            在打开的官方页面完成授权后,渠道会自动创建{isZcode ? '并领取免费额度' : ''}。
           </p>
-          {def.loginNote && <p className="text-xs text-muted-foreground">{def.loginNote}</p>}
+          {def.loginNote && <p className="text-xs leading-relaxed text-muted-foreground">{def.loginNote}</p>}
           {def.defaultProxy !== undefined && (
             <div className="space-y-1.5">
               <Label htmlFor="login-proxy">出网代理</Label>
@@ -198,7 +197,6 @@ export function OnlineLoginDialog({ def, onClose, onDone }: {
                 placeholder="http://127.0.0.1:7897,留空则直连"
                 disabled={locked}
               />
-              <p className="text-xs text-muted-foreground">已填入默认代理;登录与建出的渠道的上游请求都走它,留空 = 直连。</p>
             </div>
           )}
           {login.state !== 'idle' && (

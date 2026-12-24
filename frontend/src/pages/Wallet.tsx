@@ -6,6 +6,7 @@ import { useAuth } from '@/lib/auth'
 import { RedemptionSection } from './Redemption'
 import { api, errMsg, type Page } from '@/lib/api'
 import { fmtNum, fmtCost, fmtPrice } from '@/lib/utils'
+import { DAY_NOTE, useWidth } from '@/lib/ui'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
@@ -30,15 +31,15 @@ interface PublicPrice {
   cached_price: number | null
 }
 
-function Stat({ icon: Icon, value, label, color }: { icon: typeof Coins; value: string; label: string; color: string }) {
+function Stat({ icon: Icon, value, label, tip, color }: { icon: typeof Coins; value: string; label: string; tip?: string; color: string }) {
   return (
-    <div className="flex items-center gap-3 rounded-lg border border-border bg-card p-4">
-      <div className="flex size-10 items-center justify-center rounded-lg" style={{ color, background: `${color}1a` }}>
+    <div className="flex min-w-0 items-center gap-3 rounded-lg border border-border bg-card p-4">
+      <div className="flex size-10 shrink-0 items-center justify-center rounded-lg" style={{ color, background: `${color}1a` }}>
         <Icon className="size-5" />
       </div>
       <div className="min-w-0">
-        <div className="text-xl font-bold leading-tight">{value}</div>
-        <div className="truncate text-xs text-muted-foreground">{label}</div>
+        <div className="truncate text-xl font-bold leading-tight" title={value}>{value}</div>
+        <div className="text-xs leading-relaxed text-muted-foreground" title={tip ? `${label} · ${tip}` : label}>{label}</div>
       </div>
     </div>
   )
@@ -46,11 +47,13 @@ function Stat({ icon: Icon, value, label, color }: { icon: typeof Coins; value: 
 
 function CostBarChart({ daily }: { daily: DailyCost[] }) {
   if (daily.length === 0) return <div className="py-10 text-center text-sm text-muted-foreground">暂无消费数据</div>
-  const W = 920, H = 220, PT = 16, PB = 26, PL = 48, PR = 8
+  const [ref, width] = useWidth<HTMLDivElement>()
+  const W = Math.max(width, 200), H = 220, PT = 16, PB = 26, PL = 48, PR = 8
   const iw = W - PL - PR, ih = H - PT - PB
   const max = Math.max(0.000001, ...daily.map((d) => d.cost))
   const bw = iw / daily.length
   return (
+    <div ref={ref}>
     <svg viewBox={`0 0 ${W} ${H}`} className="block w-full" role="img" aria-label="近 30 天消费趋势">
       <defs>
         <linearGradient id="cost-bar-grad" x1="0" y1="0" x2="0" y2="1">
@@ -63,7 +66,7 @@ function CostBarChart({ daily }: { daily: DailyCost[] }) {
         return (
           <g key={f}>
             <line x1={PL} y1={y} x2={W - PR} y2={y} stroke="#e2e8f0" strokeWidth={1} strokeDasharray={f === 0 ? undefined : '3 4'} />
-            <text x={PL - 6} y={+y + 3.5} textAnchor="end" fontSize={10} fill="#94a3b8">{fmtCost(max * f)}</text>
+            <text x={PL - 6} y={+y + 4} textAnchor="end" fontSize={12} fill="#475569">{fmtCost(max * f)}</text>
           </g>
         )
       })}
@@ -76,9 +79,13 @@ function CostBarChart({ daily }: { daily: DailyCost[] }) {
       {[0, Math.floor(daily.length / 2), daily.length - 1].map((i) => {
         const d = daily[i]
         if (!d) return null
-        return <text key={d.date} x={(PL + i * bw + bw / 2).toFixed(1)} y={H - 8} textAnchor="middle" fontSize={10} fill="#94a3b8">{d.date.slice(5)}</text>
+        // 首尾标签贴边对齐,不超出画布
+        const anchor = i === 0 ? 'start' : i === daily.length - 1 ? 'end' : 'middle'
+        const x = anchor === 'start' ? PL : anchor === 'end' ? W - PR : (PL + i * bw + bw / 2).toFixed(1)
+        return <text key={d.date} x={x} y={H - 6} textAnchor={anchor} fontSize={12} fill="#475569">{d.date.slice(5)}</text>
       })}
     </svg>
+    </div>
   )
 }
 
@@ -108,17 +115,14 @@ export default function Wallet() {
   const w = wallet.data
   return (
     <div className="space-y-4">
-      <div>
-        <h2 className="text-xl font-bold">钱包</h2>
-        <p className="text-sm text-muted-foreground">余额、消费与模型价格</p>
-      </div>
+      <h2 className="text-xl font-bold">钱包</h2>
       {w && (
         <>
           <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
             <Stat icon={Coins} value={`¥${fmtCost(w.balance ?? 0)}`} label="当前余额" color="#6366f1" />
-            <Stat icon={CircleDollarSign} value={`¥${fmtCost(w.today.cost)}`} label={`今日消耗 (UTC) · ${fmtNum(w.today.requests)} 次`} color="#f43f5e" />
-            <Stat icon={CircleDollarSign} value={`¥${fmtCost(w.week.cost)}`} label={`近 7 天消耗 (UTC) · ${fmtNum(w.week.requests)} 次`} color="#f97316" />
-            <Stat icon={CircleDollarSign} value={`¥${fmtCost(w.month.cost)}`} label={`近 30 天消耗 (UTC) · ${fmtNum(w.month.requests)} 次 · ${fmtNum(w.month.tokens)} tokens`} color="#14b8a6" />
+            <Stat icon={CircleDollarSign} value={`¥${fmtCost(w.today.cost)}`} label={`今日消耗 · ${fmtNum(w.today.requests)} 次`} tip={DAY_NOTE} color="#f43f5e" />
+            <Stat icon={CircleDollarSign} value={`¥${fmtCost(w.week.cost)}`} label={`近 7 天消耗 · ${fmtNum(w.week.requests)} 次`} tip={DAY_NOTE} color="#f97316" />
+            <Stat icon={CircleDollarSign} value={`¥${fmtCost(w.month.cost)}`} label={`近 30 天消耗 · ${fmtNum(w.month.requests)} 次`} tip={`${DAY_NOTE};共 ${fmtNum(w.month.tokens)} tokens`} color="#14b8a6" />
           </div>
           <Card>
             <CardContent className="flex flex-col items-center gap-4 p-5 sm:flex-row">
@@ -127,7 +131,6 @@ export default function Wallet() {
               </div>
               <div className="flex-1">
                 <h3 className="font-semibold">兑换码充值</h3>
-                <p className="text-sm text-muted-foreground">输入管理员发放的兑换码,余额立即到账</p>
               </div>
               <div className="flex w-full max-w-md gap-2">
                 <Input value={code} onChange={(e) => setCode(e.target.value)} placeholder="AK-XXXX-XXXX-XXXX-XXXX" autoComplete="off" spellCheck={false} />
@@ -172,7 +175,6 @@ export default function Wallet() {
       <Card>
         <CardHeader className="flex-row items-center justify-between">
           <CardTitle>模型价格</CardTitle>
-          <span className="text-xs text-muted-foreground">当前在售模型,只读。密钥若限制了可用模型,实际能调用的是其中一部分</span>
         </CardHeader>
         <CardContent>
           {(() => {
