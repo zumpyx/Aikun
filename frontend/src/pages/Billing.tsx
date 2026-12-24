@@ -64,7 +64,7 @@ function PricePolicyCard() {
         <div className="flex items-center justify-between">
           <div>
             <div className="font-medium">价格策略</div>
-            <div className="text-xs text-muted-foreground">闲时倍率与条件表达式。表达式支持 offpeak、hour>=N、hour<N、&&、||</div>
+            <div className="text-xs text-muted-foreground">闲时倍率与条件表达式。表达式支持 offpeak、hour{">="}N、hour{"<"}N、&&、||</div>
           </div>
           <Button size="sm" onClick={() => save.mutate()} disabled={save.isPending}>保存</Button>
         </div>

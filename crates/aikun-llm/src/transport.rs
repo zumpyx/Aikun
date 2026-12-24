@@ -8,7 +8,7 @@ use futures_util::Stream;
 use reqwest::{Client, RequestBuilder, Response};
 use serde_json::Value;
 
-use crate::error::{LlmError, Result};
+use crate::error::Result;
 
 #[derive(Clone, Debug)]
 pub struct TransportConfig {
