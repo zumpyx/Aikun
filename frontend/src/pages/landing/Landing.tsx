@@ -1,7 +1,7 @@
 // Aikun 产品主页。未登录时展示；登录后进入管理端。
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
-  ArrowRight, Copy, Menu, Moon, Play, Search, Sun, X,
+  ArrowRight, Menu, Moon, Play, Search, Sun, X,
 } from 'lucide-react'
 import './landing.css'
 
