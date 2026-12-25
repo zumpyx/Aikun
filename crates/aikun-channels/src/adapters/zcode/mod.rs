@@ -16,8 +16,8 @@
 //!   Zcode2Api chatheaders.go,自 ZCode 3.16.3 抓包);
 //! * 健康探测:GET `{base}/api/v1/client/configs`（2xx 即健康）。
 //!   billing/balance 需要完整 billing 头，缺一项就 400，不用于探测。
-//! * 模型:GLM-5.4 / GLM-5.3(以渠道配置为准,可从 ZCode 客户端
-//!   或账单页抄)。GLM-5.3-Flash 闲时活动已结束。
+//! * 模型不内置。用渠道上已有的清单:上游拉取或手动配置。
+//!   GLM-5.3-Flash 闲时活动已结束。
 //!
 //! **周末额度**(2026-12 官方口径):周五 23:00 连续至周一 09:00
 //! (含周六/周日全天)GLM-5.4 **1 亿** tokens。工作日夜间不再有
@@ -59,19 +59,6 @@ pub const ULTRA_ZAI_MESSAGES_PATH: &str = "/api/v1/ultra-zai/anthropic/v1/messag
 
 /// 默认路径(静态 endpoint_path 用;实际 chat_url 动态选择)。
 pub const MESSAGES_PATH: &str = ULTRA_MESSAGES_PATH;
-
-/// Coding Plan 已知模型基线（官方 builtin + 常见扩展）。
-/// 实际可用以账号套餐为准；fetch-models 会合并 balance 中的 show_name。
-pub const DEFAULT_MODELS: &[&str] = &[
-    "GLM-5.4",
-    "GLM-5.3",
-    "GLM-5.1",
-    "GLM-5.1-Highspeed",
-    "GLM-5",
-    "GLM-5-Turbo",
-    "GLM-4.7",
-    "GLM-4.7-Flash",
-];
 
 /// 健康探测走 client/configs。billing/balance 需要完整 billing 头，
 /// 缺一项就 400，不适合做周期性探测。configs 是官方客户端配置接口，2xx 即健康。
