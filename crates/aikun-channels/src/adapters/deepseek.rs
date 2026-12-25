@@ -19,8 +19,6 @@ pub const KIND: &str = "deepseek";
 pub const CHAT_URL: &str = "https://api.deepseek.com/chat/completions";
 pub const MODELS_URL: &str = "https://api.deepseek.com/models";
 
-pub const DEFAULT_MODELS: &[&str] = &["deepseek-flash", "deepseek-v4-pro"];
-
 impl ChannelAdapter for DeepSeekAdapter {
     fn kind(&self) -> &'static str {
         KIND
@@ -43,14 +41,5 @@ impl ChannelAdapter for DeepSeekAdapter {
         MODELS_URL.to_string()
     }
 
-    fn prepare_request(&self, _provider: &Provider, _protocol: Protocol, body: &mut Value) {
-        if body
-            .get("model")
-            .and_then(|m| m.as_str())
-            .unwrap_or("")
-            .is_empty()
-        {
-            body["model"] = Value::String("deepseek-flash".into());
-        }
-    }
+    fn prepare_request(&self, _provider: &Provider, _protocol: Protocol, _body: &mut Value) {}
 }

@@ -26,8 +26,6 @@ export interface BuiltinDef {
   /** 建渠道时写入的备注。ZCode / MiniMax 的 [国内] 前缀是网关识别国内账号的
    * 依据(看 note、website_url、base 里的 bigmodel / minimax.cn),不能丢。 */
   note?: string
-  /** 模型留空时的兜底 */
-  defaultModels?: string[]
   /** 余额查询地址 */
   balance_url?: string
   /** 凭证逐行粘贴、每个凭证建一个渠道 */
@@ -79,7 +77,6 @@ export const MINIMAX_CN: BuiltinDef = {
   keyPlaceholder: 'MiniMax Code 的 OAuth refresh token,每行一个',
   hint: '会自动续期,不要填 access token。',
   note: '[国内] 手动添加',
-  defaultModels: ['MiniMax-M3', 'MiniMax-M3.1-Flash', 'MiniMax-M2.7', 'MiniMax-M2.7-highspeed'],
   batchKeys: true,
   onlineLogin: 'minimax',
   credentialLabel: 'OAuth refresh token',
@@ -100,7 +97,6 @@ export const KIMI_CN: BuiltinDef = {
   hint: '凭证不要与官方 Kimi Code CLI 共用,会互相踢下线。',
   // [国内] 前缀是网关判定国内账号的依据之一(与 isCnKimi 同口径),不能丢。
   note: '[国内] 手动添加',
-  defaultModels: ['kimi-for-coding', 'k3', 'k3-256k', 'k3.1-pro', 'kimi-for-coding-highspeed', 'k3.1-pro-highspeed'],
   batchKeys: true,
   onlineLogin: 'kimi',
   proxyIgnored: true,
@@ -121,9 +117,6 @@ export const GROK_BUILD: BuiltinDef = {
   anthropic_base_url: 'https://cli-chat-proxy.grok.com/v1',
   keyPlaceholder: 'Grok Build 的 OAuth refresh token,每行一个',
   hint: '需 SuperGrok 或 X Premium+ 订阅。凭证不要与官方 Grok CLI 共用,会互相踢下线。',
-  // 模型留空时的兜底:与适配器 GrokBuildAdapter 的 DEFAULT_MODELS 保持一致(后端拉不到
-  // 目录时用的也是这份);建好后在「详情」里点「获取模型」会被上游真实目录覆盖。
-  defaultModels: ['grok-4.6', 'grok-4.5', 'grok-4', 'grok-4.3', 'grok-3', 'grok-composer-2.5-fast'],
   batchKeys: true,
   onlineLogin: 'grok',
   defaultProxy: 'http://127.0.0.1:7897',
@@ -145,7 +138,6 @@ export const WORKBUDDY_CN: BuiltinDef = {
   keyPlaceholder: 'WorkBuddy refresh token，每行一个',
   hint: '推荐在线登录。手填时填 refresh token,不要填 access token。',
   note: '[国内] 手动添加',
-  defaultModels: ['deepseek-v4.1-flash', 'glm-5.3', 'glm-5.2', 'kimi-k3', 'hy4-preview', 'minimax-m3'],
   batchKeys: true,
   onlineLogin: 'workbuddy',
   credentialLabel: 'refresh token',
@@ -166,7 +158,6 @@ export const QODER_CN: BuiltinDef = {
   keyPlaceholder: 'drt- 开头的 refresh token，或 pt- 个人令牌，每行一个',
   hint: '推荐在线登录。手填时用 drt- 开头的 refresh token 或 pt- 个人令牌。',
   note: '[国内] 手动添加',
-  defaultModels: ['Qwen3.8-Max', 'Qwen3.7-Max', 'DeepSeek-V4-Pro', 'GLM-5.3', 'Kimi-K3', 'Auto'],
   batchKeys: true,
   onlineLogin: 'qoder',
   credentialLabel: 'refresh token 或 PAT',
@@ -194,9 +185,7 @@ export const BUILTINS: readonly BuiltinDef[] = [ZCODE_CN, MINIMAX_CN, KIMI_CN, W
 
 /** 凭证由网关托管的订阅类型:渠道 api_key 存的是 OAuth refresh token,access token
  * 由网关按需换发。refresh token 每次换发都轮换——表单里不能拿用户粘贴的那份去
- * 换发(换完粘贴的这份就作废、新值又没处落库,渠道一建好就是死凭证)。所以这几类
- * 在表单里不拉模型,用内置默认目录建渠道;建好后在「详情」里带 provider_id 拉取
- * (那一步由网关换发并把轮换后的新值写回渠道)。 */
+ * 换发。新建时不预填模型;建好后在详情里拉取,或手动填写。 */
 export const OAUTH_MANAGED_KINDS: readonly string[] = ['grok-build', 'kimi-code', 'minimax-code', 'workbuddy', 'qoder']
 export const isOAuthManaged = (kind?: string | null) => OAUTH_MANAGED_KINDS.includes((kind ?? '').trim())
 

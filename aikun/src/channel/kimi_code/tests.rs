@@ -405,13 +405,6 @@ fn parse_identity_variants() {
         parse_identity(&json!({}), Region::Cn)["user_id"],
         json!(null)
     );
-    assert_eq!(
-        default_models(),
-        DEFAULT_MODELS
-            .iter()
-            .map(|s| s.to_string())
-            .collect::<Vec<_>>()
-    );
 }
 
 /// 新版 usages 形态:四个窗口的 used_ratio(数字或数字串)+ reset_time;没给的窗口缺省。
@@ -969,8 +962,8 @@ fn device_login_init_poll_ready_creates_channel() {
         assert_eq!(row.website_url, WEBSITE_CN);
         assert_eq!(
             row.models,
-            serde_json::to_string(&default_models()).unwrap(),
-            "首拉模型不可达(测试不碰真实上游)→ 兜底目录写回"
+            "[]",
+            "首拉模型不可达时清单留空"
         );
         // token 端点只被打过两次设备码轮询,没有拿 refresh token 去刷新过
         // (建渠道前换发会把还没落库的 refresh token 轮换掉)

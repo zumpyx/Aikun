@@ -89,7 +89,7 @@ export function AccountBatchDialog({ def, onOpenChange, onOnlineLogin }: {
           api_keys: list,
           note: def.note,
           proxy_url: proxyUrl,
-          models: parsed.length ? parsed : (def.defaultModels ?? []),
+          models: parsed,
           priority: parseInt(priority, 10) || 0,
           weight: parseFloat(weight) || 1.0,
         })

@@ -143,12 +143,9 @@ pub fn oauth_app(_provider: &aikun_channels::Provider) -> OAuthApp {
     }
 }
 
-/// 内置模型目录(展示名),单一来源是适配器里的 `DEFAULT_MODELS`。
+/// 不预填模型。展示名到上游 key 的解析仍走 `CATALOG`。
 pub fn default_models() -> Vec<String> {
-    aikun_channels::adapters::qoder::DEFAULT_MODELS
-        .iter()
-        .map(|s| (*s).to_string())
-        .collect()
+    Vec::new()
 }
 
 fn resolve_model(name: &str) -> (&'static str, &'static str, bool, bool, u64) {
@@ -703,7 +700,7 @@ pub async fn fetch_models(
     let mut names = Vec::new();
     collect_keys(&v, &mut names);
     if names.is_empty() {
-        return Ok(default_models());
+        return Ok(Vec::new());
     }
     Ok(names)
 }
@@ -1133,7 +1130,7 @@ async fn finish_login(
         openai_base_url: CN_GATEWAY.into(),
         anthropic_base_url: String::new(),
         api_key_plain: refresh.to_string(),
-        models_json: serde_json::to_string(&default_models()).unwrap_or_else(|_| "[]".into()),
+        models_json: "[]".into(),
         model_mapping_json: "{}".into(),
         protocols_json: "[\"openai\"]".into(),
         default_protocol: "openai".into(),
@@ -1491,22 +1488,11 @@ mod tests {
         );
     }
 
-    /// 内置目录(适配器 DEFAULT_MODELS)与模型目录(CATALOG)是同一批展示名:目录里
-    /// 新增模型而忘了更新内置目录时,这里先红。
+    /// 目录里的展示名都能按名字解析回自己。
     #[test]
-    fn default_models_and_catalog_name_the_same_models() {
-        let defaults: std::collections::BTreeSet<String> = default_models().into_iter().collect();
-        let catalog: std::collections::BTreeSet<String> = CATALOG
-            .iter()
-            .map(|(_, name, ..)| (*name).to_string())
-            .collect();
-        assert_eq!(defaults, catalog);
-        for name in &defaults {
-            assert_eq!(
-                resolve_model(name).1,
-                name.as_str(),
-                "内置目录里的名字都要能按展示名解析"
-            );
+    fn catalog_display_names_resolve() {
+        for (_, name, ..) in CATALOG {
+            assert_eq!(resolve_model(name).1, *name, "{name}");
         }
     }
 

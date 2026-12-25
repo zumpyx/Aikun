@@ -57,10 +57,7 @@ const modelList = (v: string) => v.split(',').map((s) => s.trim()).filter(Boolea
 
 function initialForm(def: BuiltinDef | null, editing: ProviderDetail | null): FormState {
   const protocols = editing?.protocols?.length ? editing.protocols : def ? [...def.protocols] : ['openai']
-  // OAuth 托管类型(Grok Build / Kimi Code):粘贴的 refresh token 不能在表单里换发
-  // (见 registry.isOAuthManaged),没有「填 Key 后自动拉模型」这一步——新建时直接
-  // 把内置默认目录摆进输入框,建好后在「详情」里带 provider_id 拉。
-  const oauthDefaults = !editing && def && isOAuthManaged(def.kind) ? def.defaultModels ?? [] : []
+  // OAuth 托管类型不能在表单里用粘贴的 refresh token 换发,所以新建时不预填模型。
   return {
     name: editing?.name ?? def?.name ?? '',
     note: editing?.note ?? '',
@@ -75,7 +72,7 @@ function initialForm(def: BuiltinDef | null, editing: ProviderDetail | null): Fo
     urlAnthropic: editing?.anthropic_base_url ?? def?.anthropic_base_url ?? '',
     balanceUrl: editing?.balance_url ?? def?.balance_url ?? '',
     key: '',
-    models: editing ? (editing.models ?? []).join(', ') : oauthDefaults.join(', '),
+    models: editing ? (editing.models ?? []).join(', ') : '',
     priority: String(editing?.priority ?? 0),
     weight: String(editing?.weight ?? 1.0),
     retries: String(editing?.max_retries ?? 3),
@@ -90,11 +87,7 @@ function initialForm(def: BuiltinDef | null, editing: ProviderDetail | null): Fo
     quotaCooldown: String(editing?.quota_cooldown_secs ?? 0),
     dailyBudget: String(editing?.daily_token_budget ?? 0),
     monthlyBudget: String(editing?.monthly_token_budget ?? 0),
-    modelsStatus: def && !editing
-      ? oauthDefaults.length > 0
-        ? '留空使用默认模型'
-        : '填入 API Key 后自动获取模型'
-      : '',
+    modelsStatus: def && !editing ? '建好后在详情里获取模型，或在这里手动填写' : '',
     balanceStatus: '',
   }
 }
@@ -127,8 +120,7 @@ function buildBody(form: FormState, batch: boolean, def: BuiltinDef | null, edit
     openai_base_url: d ? d.openai_base_url : form.urlOpenai.trim(),
     anthropic_base_url: d ? d.anthropic_base_url : form.urlAnthropic.trim(),
     balance_url: d ? (d.balance_url ?? '') : form.balanceUrl.trim(),
-    // OAuth 托管类型新建时没有自动拉模型兜底:留空就用内置默认目录
-    models: typedModels.length > 0 ? typedModels : d && isOAuthManaged(d.kind) ? (d.defaultModels ?? []) : typedModels,
+    models: typedModels,
     priority: toInt(form.priority, 0),
     weight: toNum(form.weight, 1.0),
     max_retries: toInt(form.retries, 3),

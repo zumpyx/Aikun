@@ -1458,7 +1458,7 @@ impl GatewayProbes {
     ///   换 access token(轮换落库),真打上游目录;
     /// * 其余(新建态粘贴的 refresh token、编辑态新填的 key):**不换发**。换发会
     ///   在渠道落库之前把粘贴的 token 轮换掉——旧值作废、新值被丢弃,随后表单
-    ///   仍拿原 token 建渠道,渠道一建好就是死凭证。直接给适配器的兜底目录,
+    ///   仍拿原 token 建渠道,渠道一建好就是死凭证。新建态不预填模型,
     ///   token 端点零调用;建好后在详情窗走带 provider_id 的路径拉真实目录。
     async fn fetch_models_oauth(
         &self,
@@ -3185,7 +3185,7 @@ async fn fetch_balance(
 }
 
 /// `GatewayProbes::fetch_models_oauth` 对 Kimi Code 的分流单测(夹具见
-/// `channel::test_support`):新建态不换发、给兜底目录;编辑态(key 就是库内值)按
+/// `channel::test_support`):新建态不换发、模型留空;编辑态(key 就是库内值)按
 /// 渠道换发并真打上游目录,全程直连;编辑态填了新 key 同样不换发。
 #[cfg(test)]
 mod kimi_fetch_models_tests {

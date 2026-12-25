@@ -33,7 +33,7 @@ use axum::{
 use serde_json::{Value, json};
 use tracing::{info, warn};
 
-use aikun_channels::adapters::grok_build::{BASE, CLIENT_VERSION, DEFAULT_MODELS, KIND};
+use aikun_channels::adapters::grok_build::{BASE, CLIENT_VERSION, KIND};
 use aikun_channels::{Provider, base_url_for};
 use aikun_store::postgres::channels_store::{NewProvider, ProviderPatch};
 
@@ -443,7 +443,7 @@ async fn login_poll(
             let status = if code == "expired_token" {
                 StatusCode::GONE
             } else {
-                StatusCode::BAD_REQUEST
+                StatusCode::B   StatusCode::BAD_REQUEST
             };
             Err(problem(status, &code, message))
         }
@@ -496,7 +496,7 @@ async fn poll_device_token(
 }
 
 /// 登录成功后建渠道:api_key 存 refresh token;名称取邮箱前缀;随后尽力拉一次
-/// `/models` 写回,失败用兜底目录。
+/// `/models` 写回,拉不到就留空。
 ///
 /// **建渠道前不走凭证管理器换发**:设备码流程已给出 access token,再换发一次
 /// 会在 refresh token 落库之前就把它轮换掉。
@@ -562,14 +562,13 @@ async fn create_channel(
     )
     .await
     {
-        Ok(m) if !m.is_empty() => m,
-        Ok(_) => default_models(),
+        Ok(m) => m,
         Err(e) => {
             warn!(
-                "grok 在线登录后拉模型失败,用兜底目录: provider={} {e}",
+                "grok 在线登录后拉模型失败,模型清单留空: provider={} {e}",
                 created.id
             );
-            default_models()
+            Vec::new()
         }
     };
     let patch = ProviderPatch {
@@ -584,9 +583,9 @@ async fn create_channel(
     Ok(created)
 }
 
-/// 适配器的兜底模型目录(登录后首拉失败、新建态拉模型都用它)。
+/// 没有内置模型目录。新建态和拉取失败都留空,等上游拉取或手动配置。
 pub fn default_models() -> Vec<String> {
-    DEFAULT_MODELS.iter().map(|s| s.to_string()).collect()
+    Vec::new()
 }
 
 /// 渠道名后缀:邮箱前缀——先看 `id_token`(官方 CLI 的做法,device_code.rs:
@@ -1123,5 +1122,4 @@ pub fn routes() -> Router<AppState> {
         )
 }
 
-#[cfg(test)]
-mod tests;
+#[cfg(test)

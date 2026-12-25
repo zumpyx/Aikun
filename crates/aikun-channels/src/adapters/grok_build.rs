@@ -42,16 +42,6 @@ pub const CLIENT_VERSION: &str = "1.0.60";
 /// `x-grok-client-identifier`(官方 sampler 的进程级回退值,client.rs:47-48)。
 pub const CLIENT_IDENTIFIER: &str = "grok-shell";
 
-/// 目录拉取失败时的兜底模型(参考实现当前目录的对话模型;视频模型不算)。
-pub const DEFAULT_MODELS: &[&str] = &[
-    "grok-4.6",
-    "grok-4.5",
-    "grok-4",
-    "grok-4.3",
-    "grok-3",
-    "grok-composer-2.5-fast",
-];
-
 /// 会话派生只取首条 user 消息的前多少个字符。
 const SESSION_SEED_CHARS: usize = 512;
 
@@ -450,7 +440,7 @@ mod tests {
         );
     }
 
-    /// 注册表:类型合法、归入反代应用;兜底模型非空且无重复。
+    /// 注册表:类型合法、归入反代应用。
     #[test]
     fn registry_and_default_models() {
         let reg = crate::registry();
@@ -462,10 +452,5 @@ mod tests {
             !reg.resolve("generic").oauth_managed(),
             "其余类型默认不托管"
         );
-        assert!(!DEFAULT_MODELS.is_empty());
-        let mut dup = DEFAULT_MODELS.to_vec();
-        dup.sort();
-        dup.dedup();
-        assert_eq!(dup.len(), DEFAULT_MODELS.len());
     }
 }

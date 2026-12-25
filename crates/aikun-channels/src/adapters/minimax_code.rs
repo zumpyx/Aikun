@@ -6,7 +6,7 @@
 //! * 协议 Anthropic Messages，鉴权 `Authorization: Bearer`（登录后的 access token）
 //! * 凭证托管：渠道行 `api_key` 存 refresh token，access token 由网关在发送前
 //!   换、过期前续（只存 access token 的渠道过一阵就 401）
-//! * 模型以官方 catalog 为准：MiniMax-M3 / M3.1-Flash / M2.7 / M2.7-highspeed
+//! * 模型以渠道清单为准:上游 catalog 拉取,或手动配置。没有内置目录。
 
 use aikun_protocol::Protocol;
 use serde_json::Value;
@@ -20,13 +20,6 @@ pub const KIND: &str = "minimax-code";
 
 pub const CN_BASE: &str = "https://agent.minimax.cn/mavis/api/v1/llm/v1";
 pub const INTL_BASE: &str = "https://agent.minimax.io/mavis/api/v1/llm/v1";
-
-pub const DEFAULT_MODELS: &[&str] = &[
-    "MiniMax-M3",
-    "MiniMax-M3.1-Flash",
-    "MiniMax-M2.7",
-    "MiniMax-M2.7-highspeed",
-];
 
 /// 国内账号判定:备注带「国内」、官网或地址含 minimax.cn。账号网关 / 额度接口
 /// 的域名按它选(二进制侧 minimax_code::region_of)。
@@ -109,6 +102,5 @@ mod tests {
             "其余类型默认不托管"
         );
         assert!(!reg.resolve(KIND).force_direct(), "走渠道代理");
-        assert!(!DEFAULT_MODELS.is_empty());
     }
 }

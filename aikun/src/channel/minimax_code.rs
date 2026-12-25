@@ -319,12 +319,9 @@ pub async fn fetch_models_from(
     }
 }
 
-/// 官方 catalog 的兜底模型清单（管理面新建态拉模型也直接给它）。
+/// 拉不到上游目录时不预填。管理面新建态同样留空。
 pub fn fallback_models() -> Vec<String> {
-    aikun_channels::adapters::minimax_code::DEFAULT_MODELS
-        .iter()
-        .map(|s| s.to_string())
-        .collect()
+    Vec::new()
 }
 
 fn extract_model_ids(catalog: &Value) -> Vec<String> {

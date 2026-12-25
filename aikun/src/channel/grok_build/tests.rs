@@ -730,8 +730,8 @@ fn device_login_init_poll_ready_creates_channel() {
         assert!(row.note.is_empty());
         assert_eq!(
             row.models,
-            serde_json::to_string(&default_models()).unwrap(),
-            "首拉模型不可达(测试不碰真实上游)→ 兜底目录写回"
+            "[]",
+            "首拉模型不可达时清单留空"
         );
         // 换发端点只被打过两次设备码轮询,没有拿 refresh token 去刷新过
         // (建渠道前换发会把还没落库的 refresh token 轮换掉)

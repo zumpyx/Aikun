@@ -17,7 +17,7 @@ use crate::channel::test_support::{
     test_store,
 };
 use crate::pipeline::context::{Conversion, RequestCtx};
-use aikun_channels::adapters::grok_build::{CLIENT_VERSION, DEFAULT_MODELS, KIND};
+use aikun_channels::adapters::grok_build::{CLIENT_VERSION, KIND};
 use aikun_store::postgres::billing_store::LogFilters;
 
 const CHAT: &str = "/v1/chat/completions";
@@ -446,7 +446,6 @@ fn unmanaged_channel_keeps_plain_bearer() {
         assert!(sent[0].header("x-grok-client-version").is_none());
         assert!(upstream.requests_to(TOKEN).is_empty());
         assert_eq!(row_key(&store, &p.id).await, "sk-plain");
-        assert!(!DEFAULT_MODELS.is_empty());
     });
 }
 

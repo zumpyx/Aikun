@@ -31,15 +31,6 @@ pub const CHAT_PATH: &str = "/v2/chat/completions";
 pub const CLIENT_VERSION: &str = "5.11.3";
 pub const CLI_VERSION: &str = "2.176.0";
 
-pub const DEFAULT_MODELS: &[&str] = &[
-    "deepseek-v4.1-flash",
-    "glm-5.3",
-    "glm-5.2",
-    "kimi-k3",
-    "hy4-preview",
-    "minimax-m3",
-];
-
 pub fn chat_ua() -> String {
     let v = CLIENT_VERSION;
     format!("WorkBuddy/{v} WorkBuddy/{v} CLI/{CLI_VERSION}")

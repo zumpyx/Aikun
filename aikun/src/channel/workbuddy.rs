@@ -106,10 +106,7 @@ pub fn oauth_app(_provider: &aikun_channels::Provider) -> OAuthApp {
 }
 
 pub fn default_models() -> Vec<String> {
-    aikun_channels::adapters::workbuddy::DEFAULT_MODELS
-        .iter()
-        .map(|s| (*s).to_string())
-        .collect()
+    Vec::new()
 }
 
 pub fn note_uid(note: &str) -> String {

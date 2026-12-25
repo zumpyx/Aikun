@@ -50,16 +50,6 @@ pub const INTL_BASE: &str = "https://api.kimi.ai/coding/v1";
 /// CLIProxyAPI、cc-switch 一致)。公开客户端,无 secret。
 pub const OAUTH_CLIENT_ID: &str = "17e5f671-d194-4dfb-9706-5516cb48c098";
 
-/// 目录拉取失败时的兜底模型(官方文档列出的当前模型 id,按档位从低到高)。
-pub const DEFAULT_MODELS: &[&str] = &[
-    "kimi-for-coding",
-    "k3",
-    "k3-256k",
-    "k3.1-pro",
-    "kimi-for-coding-highspeed",
-    "k3.1-pro-highspeed",
-];
-
 /// Anthropic Messages 主路径的 query(官方 CLI 的 `betaApi` / CLIProxyAPI 同款)。
 const MESSAGES_QUERY: &str = "beta=true";
 
@@ -1017,7 +1007,7 @@ mod tests {
         assert_eq!(normalize_tool_schema(&dangling), dangling);
     }
 
-    /// 注册表:类型合法、归入反代应用、凭证托管、一律直连;兜底模型非空且无重复。
+    /// 注册表:类型合法、归入反代应用、凭证托管、一律直连。
     #[test]
     fn registry_and_default_models() {
         let reg = crate::registry();
@@ -1030,11 +1020,6 @@ mod tests {
             !reg.resolve("grok-build").force_direct(),
             "其余类型默认走渠道代理"
         );
-        assert!(!DEFAULT_MODELS.is_empty());
-        let mut dup = DEFAULT_MODELS.to_vec();
-        dup.sort();
-        dup.dedup();
-        assert_eq!(dup.len(), DEFAULT_MODELS.len());
         assert_eq!(OAUTH_CLIENT_ID.len(), 36);
     }
 }

@@ -24,26 +24,6 @@ pub const CHAT_QUERY: &str = "/algo/api/v2/service/pro/sse/agent_chat_generation
 pub const CHAT_SIGN_PATH: &str = "/api/v2/service/pro/sse/agent_chat_generation";
 pub const MODELS_SIGN_PATH: &str = "/api/v2/model/list";
 
-/// 登录建出的渠道 / 新建态拉模型给的内置目录(展示名)。二进制侧的模型目录
-/// (`aikun::channel::qoder::CATALOG`)靠展示名解析,那边新增模型时这里要跟上。
-pub const DEFAULT_MODELS: &[&str] = &[
-    "Qwen3.8-Max",
-    "Qwen3.8-Flash",
-    "Qwen3.7-Max",
-    "Qwen3.7-Plus",
-    "Qwen3.7-Flash",
-    "DeepSeek-V4-Pro",
-    "DeepSeek-Flash",
-    "GLM-5.3",
-    "GLM-5.3-Flash",
-    "GLM-5.2",
-    "Kimi-K3",
-    "Kimi-K2.8-Preview",
-    "MiniMax-M2.7",
-    "QoDuck",
-    "Auto",
-];
-
 impl ChannelAdapter for QoderAdapter {
     fn kind(&self) -> &'static str {
         KIND

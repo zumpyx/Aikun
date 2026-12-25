@@ -37,7 +37,7 @@ use serde_json::{Value, json};
 use tracing::{info, warn};
 
 use aikun_channels::adapters::kimi_code::{
-    CN_BASE, DEFAULT_MODELS, INTL_BASE, KIND, OAUTH_CLIENT_ID,
+    CN_BASE, INTL_BASE, KIND, OAUTH_CLIENT_ID,
 };
 use aikun_channels::{Provider, base_url_for, build_api_url};
 use aikun_store::postgres::channels_store::{NewProvider, ProviderPatch};
@@ -651,14 +651,13 @@ async fn create_channel(
 
     // 首拉模型目录:直接用设备码流程给的 access token(不换发)。
     let models = match fetch_models(client, &tokens.access_token, &prefetch_root).await {
-        Ok(m) if !m.is_empty() => m,
-        Ok(_) => default_models(),
+        Ok(m) => m,
         Err(e) => {
             warn!(
-                "kimi 在线登录后拉模型失败,用兜底目录: provider={} {e}",
+                "kimi 在线登录后拉模型失败,模型清单留空: provider={} {e}",
                 created.id
             );
-            default_models()
+            Vec::new()
         }
     };
     let patch = ProviderPatch {
@@ -673,9 +672,9 @@ async fn create_channel(
     Ok(created)
 }
 
-/// 适配器的兜底模型目录(登录后首拉失败、新建态拉模型都用它)。
+/// 没有内置模型目录。新建态和拉取失败都留空,等上游拉取或手动配置。
 pub fn default_models() -> Vec<String> {
-    DEFAULT_MODELS.iter().map(|s| s.to_string()).collect()
+    Vec::new()
 }
 
 /// 渠道名后缀:昵称——保留字母数字(含中文)与 `._-`,最多 32 字符;取不到(或滤完

@@ -72,15 +72,6 @@ const RELOGIN_HINT: &str = "登录已失效,请重新在线登录";
 /// 模拟上游的模型目录(两家布局不同,按路径前缀区分)。
 const GROK_MODELS: [&str; 3] = ["grok-4.6", "grok-4.20", "grok-4.3"];
 const KIMI_MODELS: [&str; 4] = ["kimi-for-coding", "k3", "k3-256k", "k3.1-pro"];
-/// WorkBuddy 登录建出的渠道自带的模型目录。
-const WORKBUDDY_MODELS: [&str; 6] = [
-    "deepseek-v4.1-flash",
-    "glm-5.3",
-    "glm-5.2",
-    "kimi-k3",
-    "hy4-preview",
-    "minimax-m3",
-];
 /// Qoder 的公开 client_id 与对话端点(适配器里的常量;这里写字面量,断言才有独立性)。
 const QODER_CLIENT_ID: &str = "1c5e33e1-364d-4ce6-b02c-acaa81274a5c";
 const QODER_CHAT: &str = "/algo/api/v2/service/pro/sse/agent_chat_generation";
@@ -1822,7 +1813,7 @@ async fn g6_account_info_returns_three_sections_and_keeps_channel_models() {
 }
 
 /// G7:拉模型。新建态(粘贴的 refresh token、无 provider_id)**不换发**——换发会在渠道
-/// 落库之前把粘贴的 token 轮换掉——直接给适配器的兜底目录,不打上游、不落库;带
+/// 落库之前把粘贴的 token 轮换掉——模型留空,不打上游、不落库;带
 /// provider_id 且 key 留空的编辑态按渠道换 access token,真打上游目录。
 #[tokio::test]
 async fn g7_fetch_models_new_state_never_exchanges_and_edit_state_pulls_live() {
@@ -1830,10 +1821,8 @@ async fn g7_fetch_models_new_state_never_exchanges_and_edit_state_pulls_live() {
     let app = spawn_app(&mock, None).await;
     let jwt = app.admin_token().await;
     let base = format!("{}/v1", mock.base);
-    let defaults: Vec<&str> = aikun_channels::adapters::grok_build::DEFAULT_MODELS.to_vec();
-    assert!(!defaults.is_empty(), "兜底目录不应为空");
 
-    // 新建态:不换发、不打上游、不落库
+    // 新建态:不换发、不打上游、不落库,模型留空
     let resp = fetch_models(
         &app,
         &jwt,
@@ -1842,7 +1831,7 @@ async fn g7_fetch_models_new_state_never_exchanges_and_edit_state_pulls_live() {
     .await;
     assert_eq!(resp.status(), 200, "{:?}", resp.text().await);
     let body: Value = resp.json().await.unwrap();
-    assert_eq!(body["models"], json!(defaults));
+    assert_eq!(body["models"], json!([]));
     assert!(
         mock.requests().is_empty(),
         "新建态既不换发也不打上游:{:?}",
@@ -1887,8 +1876,7 @@ async fn g7_fetch_models_new_state_never_exchanges_and_edit_state_pulls_live() {
         assert_grok_identity_headers(r);
     }
 
-    // 编辑态里新填的 key 不是库里的当前值:同样不换发(轮换出的新值要么被丢弃、要么
-    // 随后被表单里的旧 key 覆盖),只给兜底目录。先等模拟服务安静:启动健康探测与建
+    // 编辑态里新填的 key 不是库里的当前值:同样不换发,模型留空。先等模拟服务安静:启动健康探测与建
     // 渠道有调度竞态,在途的探测会让「这次调用没有产生任何请求」的计数误报。
     let before = settle(&mock).await;
     let resp = fetch_models(
@@ -1899,7 +1887,7 @@ async fn g7_fetch_models_new_state_never_exchanges_and_edit_state_pulls_live() {
     .await;
     assert_eq!(resp.status(), 200, "{:?}", resp.text().await);
     let body: Value = resp.json().await.unwrap();
-    assert_eq!(body["models"], json!(defaults));
+    assert_eq!(body["models"], json!([]));
     assert_eq!(settle(&mock).await, before, "新填的 key 既不换发也不打上游");
     assert!(
         mock.requests()
@@ -2933,7 +2921,7 @@ async fn w1_workbuddy_login_creates_channel_storing_refresh_token() {
     );
     assert_eq!(row["protocols"], json!(["openai"]));
     assert_eq!(row["default_protocol"], "openai");
-    assert_eq!(row["models"], json!(WORKBUDDY_MODELS));
+    assert_eq!(row["models"], json!([]));
     assert_eq!(row["proxy_url"], "");
     assert!(row.get("api_key").is_none(), "api_key 永不出参:{row}");
 
@@ -3337,7 +3325,7 @@ async fn w7_admin_surface_benefits_models_and_activity_switch() {
     let app = spawn_app(&mock, None).await;
     let jwt = app.admin_token().await;
 
-    // 拉模型,新建态:不换发、不打上游,给内置目录
+    // 拉模型,新建态:不换发、不打上游,模型留空
     let resp = fetch_models(
         &app,
         &jwt,
@@ -3347,7 +3335,7 @@ async fn w7_admin_surface_benefits_models_and_activity_switch() {
     assert_eq!(resp.status(), 200, "{:?}", resp.text().await);
     assert_eq!(
         resp.json::<Value>().await.unwrap()["models"],
-        json!(WORKBUDDY_MODELS)
+        json!([])
     );
     assert!(
         mock.requests().is_empty(),
@@ -3676,11 +3664,7 @@ async fn q1_qoder_login_creates_channel_storing_refresh_token() {
     );
     assert_eq!(row["protocols"], json!(["openai"]));
     assert!(row.get("api_key").is_none(), "api_key 永不出参:{row}");
-    let models = row["models"].as_array().expect("登录建出的渠道带内置目录");
-    assert!(
-        models.contains(&json!("GLM-5.3")) && models.contains(&json!("Auto")),
-        "{row}"
-    );
+    assert_eq!(row["models"], json!([]), "{row}");
 
     // key = drt-7:拉账号信息时换发端点收到它(走 deviceToken/refresh)
     let info = account_info(&app, &pid, "qoder").await;
@@ -3932,7 +3916,7 @@ async fn q6_account_info_models_and_activity_switch() {
     let app = spawn_app(&mock, None).await;
     let jwt = app.admin_token().await;
 
-    // 拉模型,新建态:不换发、不打上游,给内置目录
+    // 拉模型,新建态:不换发、不打上游,模型留空
     let resp = fetch_models(
         &app,
         &jwt,
@@ -3940,10 +3924,9 @@ async fn q6_account_info_models_and_activity_switch() {
     )
     .await;
     assert_eq!(resp.status(), 200, "{:?}", resp.text().await);
-    let defaults: Vec<&str> = aikun_channels::adapters::qoder::DEFAULT_MODELS.to_vec();
     assert_eq!(
         resp.json::<Value>().await.unwrap()["models"],
-        json!(defaults)
+        json!([])
     );
     assert!(
         mock.requests().is_empty(),
