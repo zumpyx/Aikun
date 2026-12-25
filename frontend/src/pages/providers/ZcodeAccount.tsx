@@ -165,7 +165,7 @@ export function ZcodeAccountPanel({ info, loading, fetching, fetchedAt, domestic
         actions={d && (
           <>
             {domestic && (
-              <Button size="sm" variant="outline" disabled={claiming} onClick={onClaim}>
+              <Button size="sm" variant="outline" disabled={claiming} onClick={onClaim} title="周末窗口（周五 23:00–周一 09:00）GLM-5.4 1 亿 tokens。GLM-5.3-Flash 活动已结束。">
                 {claiming ? '领取中…' : '领取闲时额度'}
               </Button>
             )}

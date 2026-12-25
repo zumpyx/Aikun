@@ -59,6 +59,7 @@ export const ZCODE_CN: BuiltinDef = {
   keyPlaceholder: 'ZCode 客户端 JWT(智谱 BigModel 国内账号),每行一个',
   hint: '国内版客户端(「连接 BigModel」登录)的 JWT;推荐用「在线登录」。凭证与国际站 z.ai 互不通用。',
   note: '[国内] 手动添加',
+  defaultModels: ['GLM-5.4', 'GLM-5.3', 'GLM-5.1', 'GLM-5.1-Highspeed', 'GLM-5', 'GLM-5-Turbo', 'GLM-4.7', 'GLM-4.7-Flash'],
   batchKeys: true,
   onlineLogin: 'zcode',
   credentialLabel: '客户端 JWT',

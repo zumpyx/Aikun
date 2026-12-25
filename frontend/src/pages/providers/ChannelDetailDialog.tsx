@@ -24,13 +24,25 @@ import { ModelPickerDialog, mergeModels } from './ModelPicker'
 import { toMapping, type ModelMapping } from './ModelMapping'
 import { type ChannelCapacity, type ProviderDetail } from './types'
 
-/// 北京时间是否处于闲时免费窗口(与后端 is_off_peak 同口径:
-/// 任意日 23:00–次日 09:00,周六/周日全天)。
+/// 北京时间是否处于周末额度窗口(与后端 is_off_peak 同口径:
+/// 周五 23:00 至周一 09:00,含周六/周日全天。工作日夜间不在窗)。
 function beijingOffPeakNow(): boolean {
   const now = new Date(Date.now() + 8 * 3600 * 1000)
   const day = now.getUTCDay() // 0=周日 … 6=周六
   const h = now.getUTCHours()
-  return day === 0 || day === 6 || h >= 23 || h < 9
+  if (day === 0 || day === 6) return true
+  if (day === 5) return h >= 23
+  if (day === 1) return h < 9
+  return false
+}
+
+/// GLM-5.4(大小写与分隔符不敏感)。GLM-5.40 这类更长版本号不算。
+function isGlm54(model: string): boolean {
+  const norm = model.toLowerCase().replace(/[^a-z0-9]/g, '')
+  const i = norm.indexOf('glm54')
+  if (i < 0) return false
+  const next = norm.charAt(i + 5)
+  return next === '' || !/[0-9]/.test(next)
 }
 
 /// 映射表的规范形态(键排序后序列化):服务端把键按字典序回,比较时不看插入顺序。
@@ -426,13 +438,13 @@ export function ChannelDetailDialog({ target, onClose, onDone, onClaim, claiming
   const info = cached.data?.info
   const models = target.models ?? []
   const offPeak = isZcode && beijingOffPeakNow()
-  // ZCode 的 flash 模型按闲时窗口走两条道:窗口内优先免费桶,否则走订阅额度
+  // GLM-5.4 在周末窗口走 1 亿额度,其余模型(含已结束的 GLM-5.3-Flash)不标。
   const laneBadge = isZcode ? (m: string) => {
-    if (!m.toLowerCase().includes('flash')) return null
+    if (!isGlm54(m)) return null
     return offPeak ? (
-      <Badge tone="success" title="闲时窗口内优先走免费桶">闲时优先</Badge>
+      <Badge tone="success" title="周五 23:00–周一 09:00 优先走 1 亿额度">周末额度</Badge>
     ) : (
-      <Tag title="非闲时走订阅额度">订阅</Tag>
+      <Tag title="窗口外走订阅额度">订阅</Tag>
     )
   } : undefined
 
@@ -487,7 +499,7 @@ export function ChannelDetailDialog({ target, onClose, onDone, onClaim, claiming
           onSaveMapping={(next) => void saveMapping(next)}
           savingMapping={savingMapping}
           badgeOf={laneBadge}
-          note={isZcode ? '闲时窗口(23:00–09:00 与周末)优先用免费额度' : undefined}
+          note={isZcode ? '周末窗口（周五 23:00–周一 09:00）GLM-5.4 优先用 1 亿额度' : undefined}
         />
       </DetailLayout>
       {modelPicker && (
