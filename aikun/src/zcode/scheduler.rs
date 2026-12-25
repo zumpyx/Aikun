@@ -4,9 +4,9 @@
 //! 每天在北京时间 `zcode_claim_hour` 点 10 分(默认 7:工作日早 7 点领取,
 //! 错开整点发放竞态)对全部活跃 zcode 渠道串行跑一遍领取序列(渠道间 2s
 //! 间隔,降低上游风控/限流压力——Zcode2Api 对 mass claim 的警告),结果
-//! 写 proxy_task 快照(source=auto),领取面板与管理日志可见。闲时额度
-//! 口径(2026-11-19,仅国内账号有):工作日窗口(晚 23–09)3 亿,周末
-//! 窗口(周五 23–周一 09,含周末全天)5 亿;领取幂等(1003=已领取)。
+//! 写 proxy_task 快照(source=auto),领取面板与管理日志可见。周末额度
+//! 口径(2026-12):周五 23:00–周一 09:00 的 GLM-5.4 为 1 亿;GLM-5.3-Flash
+//! 活动已结束。领取仍吃官方 preview/touch 投放,幂等(1003=已领取)。
 //! `AIKUN_ZCODE_AUTO_CLAIM=false` 可整体关闭。
 //!
 //! 只跑 `channel_kind = zcode`(JWT 订阅形态):zai-plan / bigmodel-plan

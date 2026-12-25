@@ -26,8 +26,7 @@ pub const MCP_SERVERS: &[(&str, &str)] = &[
     ("image_search", "图片搜索"),
 ];
 
-/// 官方闲时窗口(北京时间):每晚 23:00 至次日 09:00,含头不含尾。
-/// ZCode 夜间畅用:窗口内 GLM-5.3-Flash 套餐额度消耗为 0。
+/// 转发给上游 MCP 的客户端头。周末额度窗口不在这里判断。
 pub const MCP_FORWARDED_HEADERS: &[&str] = &["mcp-session-id", "mcp-protocol-version", "accept"];
 
 #[cfg(test)]

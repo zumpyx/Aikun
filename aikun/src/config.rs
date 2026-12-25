@@ -34,8 +34,8 @@ pub struct AppConfig {
     /// ZCode 每日自动领取免费额度(签到任务;渠道串行,2s 间隔)。
     pub zcode_auto_claim: bool,
     /// 自动领取时刻(北京时间整点,0..=23;实际在该点后 10 分钟跑,
-    /// 避开整点发放竞态)。默认 7:工作日早 7 点领取当晚窗口(3 亿),
-    /// 周五领取周末包(5 亿);每天幂等执行。
+    /// 避开整点发放竞态)。默认 7。每天幂等执行;周末 GLM-5.4 的 1 亿
+    /// 额度以官方投放为准,不再按 Flash 的 3 亿/5 亿理解。
     pub zcode_claim_hour: u32,
     /// MiniMax Code 每日自动签到。默认开。
     pub minimax_auto_checkin: bool,

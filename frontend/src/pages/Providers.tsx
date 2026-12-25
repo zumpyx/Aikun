@@ -26,7 +26,7 @@ import { coolingDown, matchesStatusFilter, STATUS_FILTER_LABELS, type ChannelSta
 /** 接口单页上限 200;超出部分不显示(页面顶部有提示)。 */
 const PAGE_SIZE = 200
 /** 「领取闲时额度」的悬停说明(不占版面)。 */
-const ZCODE_OFFPEAK_NOTE = '工作日 23:00–次日 09:00 窗口 3 亿 tokens,周末窗口 5 亿;每天 07:10 自动领取'
+const ZCODE_OFFPEAK_NOTE = '周末窗口（周五 23:00–周一 09:00）GLM-5.4 1 亿 tokens；GLM-5.3-Flash 活动已结束。每天 07:10 自动领取官方投放'
 
 type Dialog =
   | { kind: 'picker' }

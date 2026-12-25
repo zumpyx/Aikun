@@ -16,15 +16,15 @@
 //!   Zcode2Api chatheaders.go,自 ZCode 3.16.3 抓包);
 //! * 健康探测:GET `{base}/api/v1/client/configs`（2xx 即健康）。
 //!   billing/balance 需要完整 billing 头，缺一项就 400，不用于探测。
-//! * 模型:GLM-5.3 / GLM-5.3-Flash(以渠道配置为准,可从 ZCode 客户端
-//!   或账单页抄)。
+//! * 模型:GLM-5.4 / GLM-5.3(以渠道配置为准,可从 ZCode 客户端
+//!   或账单页抄)。GLM-5.3-Flash 闲时活动已结束。
 //!
-//! **免费窗口**(2026-11-19 用户口径):工作日晚 23:00–次日 09:00
-//! 免费额度 **3 亿**;周末窗口周五 23:00 连续至周一 09:00(含周六/
-//! 周日全天)**5 亿**。非高峰 1 倍 / 高峰 3 倍消耗系数只影响上游套餐
-//! 额度,不改变网关对下游的计费口径。网关侧由 [`upstream_free`]
-//! 判定:免费窗口内的 Flash 请求**对下游用户 0 元记账**(tokens 照记、
-//! 日志照落;pipeline 在选中渠道时写入 RequestCtx,见 attempt.rs)。
+//! **周末额度**(2026-12 官方口径):周五 23:00 连续至周一 09:00
+//! (含周六/周日全天)GLM-5.4 **1 亿** tokens。工作日夜间不再有
+//! 免费档。非高峰/高峰消耗系数只影响上游套餐额度,不改变网关对
+//! 下游的计费口径。网关侧由 [`upstream_free`] 判定:周末窗口内的
+//! GLM-5.4 请求**对下游用户 0 元记账**(tokens 照记、日志照落;
+//! pipeline 在选中渠道时写入 RequestCtx,见 attempt.rs)。
 //!
 //! 已知裁剪:上游风控验证码(Zcode2Api 的 3007 + Aliyun captcha 流程)
 //! 不做——触发时按上游失败处理,由既有故障转移接管。
@@ -63,8 +63,8 @@ pub const MESSAGES_PATH: &str = ULTRA_MESSAGES_PATH;
 /// Coding Plan 已知模型基线（官方 builtin + 常见扩展）。
 /// 实际可用以账号套餐为准；fetch-models 会合并 balance 中的 show_name。
 pub const DEFAULT_MODELS: &[&str] = &[
+    "GLM-5.4",
     "GLM-5.3",
-    "GLM-5.3-Flash",
     "GLM-5.1",
     "GLM-5.1-Highspeed",
     "GLM-5",
@@ -85,8 +85,7 @@ pub const BALANCE_PATH: &str = "/api/v1/zcode-plan/billing/balance";
 /// 与 billing 家族统一为一个版本常量,客户端再升版时两处同步)。
 pub const CLIENT_VERSION: &str = "3.18.2";
 
-/// 免费窗口的小时边界(北京时间,含头不含尾):任意日 23:00 起、次日
-/// 09:00 止;周六/周日全天在窗(见 [`is_off_peak`])。
+/// 周末额度窗口的小时边界(北京时间):周五 23:00 起、周一 09:00 止。
 const OFF_PEAK_START_HOUR: u32 = 23;
 const OFF_PEAK_END_HOUR: u32 = 9;
 
@@ -120,7 +119,7 @@ impl ChannelAdapter for ZcodeAdapter {
         "智谱 ZCode 订阅渠道:API Key 填 ZCode 客户端 JWT(登录后从客户端复制),\
          只勾选 Anthropic 协议,Base URL 填 https://zcode.z.ai。国内账号自动走\
          ultra 路径,国际走 ultra-zai;有业务 token 时用 PAT 鉴权打同一 ultra 路径。\
-         凭证互不通用,免费窗口 Flash 零计费"
+         凭证互不通用,周末窗口 GLM-5.4 零计费"
     }
 
     fn endpoint_path(&self, _protocol: Protocol) -> &'static str {
@@ -373,31 +372,40 @@ fn beijing_weekday_hour(unix_now: i64) -> (u32, u32) {
     (weekday as u32, (secs_into_day / 3600) as u32)
 }
 
-/// 是否处于官方免费窗口(2026-11-19 用户口径,北京时间):
-/// * **工作日窗口**:工作日晚 23:00 – 次日 09:00,免费额度 **3 亿**;
-/// * **周末窗口**:周五 23:00 连续至周一 09:00(含周六/周日全天),**5 亿**。
-///
-/// 归一:h<9 或 h>=23 恒在窗(周一凌晨是周末窗口尾、周一 23 点起是工作日
-/// 窗口);周六/周日全天在窗。
+/// 是否处于 GLM-5.4 周末额度窗口(2026-12 官方口径,北京时间):
+/// 周五 23:00 连续至周一 09:00,含周六/周日全天。工作日夜间不在窗
+/// (GLM-5.3-Flash 的 3 亿/5 亿活动已结束)。
 pub fn is_off_peak(unix_now: i64) -> bool {
     let (weekday, h) = beijing_weekday_hour(unix_now);
-    !(OFF_PEAK_END_HOUR..OFF_PEAK_START_HOUR).contains(&h) || weekday >= 6
+    match weekday {
+        6 | 7 => true,
+        5 => h >= OFF_PEAK_START_HOUR,
+        1 => h < OFF_PEAK_END_HOUR,
+        _ => false,
+    }
 }
 
-/// 模型是否为闲时零消耗档(名称含 "flash",大小写与分隔符不敏感)。
-pub fn is_flash_model(model: &str) -> bool {
+/// 模型是否为周末 1 亿额度档(GLM-5.4,大小写与分隔符不敏感)。
+/// `GLM-5.40` 这类更长版本号不算。
+pub fn is_glm54_model(model: &str) -> bool {
     let norm: String = model
         .to_ascii_lowercase()
         .chars()
         .filter(|c| c.is_ascii_alphanumeric())
         .collect();
-    norm.contains("flash")
+    match norm.find("glm54") {
+        Some(i) => {
+            let rest = &norm[i + 5..];
+            !rest.starts_with(|c: char| c.is_ascii_digit())
+        }
+        None => false,
+    }
 }
 
-/// 该请求的上游消耗是否为零(闲时窗口 × Flash 模型)。
+/// 该请求的上游消耗是否为零(周末窗口 × GLM-5.4)。
 /// pipeline 在选中 zcode 渠道时调用,写入 RequestCtx 决定下游计费口径。
 pub fn upstream_free(model: &str, unix_now: i64) -> bool {
-    is_flash_model(model) && is_off_peak(unix_now)
+    is_glm54_model(model) && is_off_peak(unix_now)
 }
 
 #[cfg(test)]
@@ -414,29 +422,17 @@ mod tests {
 
     #[test]
     fn off_peak_window_truth_table() {
-        // ---- 任意日:23:00(含)入窗、凌晨在窗 ----
-        for wd in 1..=7 {
-            assert!(is_off_peak(unix_at_beijing(wd, 23, 0)), "wd{wd} 23:00 入窗");
-            assert!(is_off_peak(unix_at_beijing(wd, 3, 30)), "wd{wd} 03:30 在窗");
-            assert!(is_off_peak(unix_at_beijing(wd, 8, 59)), "wd{wd} 08:59 在窗");
-        }
-        // ---- 工作日白天出窗(09:00–22:59)----
-        for wd in 1..=5 {
-            assert!(!is_off_peak(unix_at_beijing(wd, 9, 0)), "wd{wd} 09:00 出窗");
-            assert!(
-                !is_off_peak(unix_at_beijing(wd, 12, 0)),
-                "wd{wd} 中午不在窗"
-            );
-            assert!(
-                !is_off_peak(unix_at_beijing(wd, 22, 59)),
-                "wd{wd} 22:59 未入窗"
-            );
-        }
-        // ---- 工作日白天不在窗(工作日窗口 = 晚 23–09,3 亿) ----
-        assert!(!is_off_peak(unix_at_beijing(1, 12, 0)), "周一中午");
-        assert!(!is_off_peak(unix_at_beijing(3, 18, 0)), "周三傍晚");
+        // ---- 周末窗:周五 23:00 起,到周一 09:00 止(GLM-5.4,1 亿) ----
+        assert!(
+            is_off_peak(unix_at_beijing(5, 23, 0)),
+            "周五 23:00 周末窗口开始"
+        );
+        assert!(
+            !is_off_peak(unix_at_beijing(5, 22, 59)),
+            "周五 22:59 未入窗"
+        );
         assert!(!is_off_peak(unix_at_beijing(5, 12, 0)), "周五中午");
-        // ---- 周末全天在窗(周五 23 – 周一 09 连续,5 亿) ----
+        assert!(is_off_peak(unix_at_beijing(6, 3, 30)), "周六凌晨");
         assert!(is_off_peak(unix_at_beijing(6, 12, 0)), "周六中午");
         assert!(is_off_peak(unix_at_beijing(6, 18, 0)), "周六傍晚");
         assert!(is_off_peak(unix_at_beijing(7, 12, 0)), "周日中午");
@@ -445,29 +441,44 @@ mod tests {
             "周日晚(仍在周末窗)"
         );
         assert!(is_off_peak(unix_at_beijing(1, 0, 0)), "周一凌晨(周末窗尾)");
-        // 周五 23 点 = 周末窗口起点
-        assert!(
-            is_off_peak(unix_at_beijing(5, 23, 0)),
-            "周五 23:00 周末窗口开始"
-        );
+        assert!(is_off_peak(unix_at_beijing(1, 8, 59)), "周一 08:59 仍在窗");
+        assert!(!is_off_peak(unix_at_beijing(1, 9, 0)), "周一 09:00 出窗");
+        // ---- 工作日夜间不再在窗(Flash 活动已结束) ----
+        assert!(!is_off_peak(unix_at_beijing(1, 23, 0)), "周一晚");
+        assert!(!is_off_peak(unix_at_beijing(2, 3, 30)), "周二凌晨");
+        assert!(!is_off_peak(unix_at_beijing(3, 18, 0)), "周三傍晚");
+        assert!(!is_off_peak(unix_at_beijing(4, 23, 0)), "周四晚");
+        assert!(!is_off_peak(unix_at_beijing(1, 12, 0)), "周一中午");
     }
 
     #[test]
-    fn flash_model_matching() {
-        assert!(is_flash_model("GLM-5.3-Flash"));
-        assert!(is_flash_model("glm-5.3-flash"));
-        assert!(is_flash_model("GLM_5.3_Flash"));
-        assert!(!is_flash_model("GLM-5.3"));
-        assert!(!is_flash_model(""));
+    fn glm54_model_matching() {
+        assert!(is_glm54_model("GLM-5.4"));
+        assert!(is_glm54_model("glm-5.4"));
+        assert!(is_glm54_model("GLM_5.4"));
+        assert!(!is_glm54_model("GLM-5.3"));
+        assert!(!is_glm54_model("GLM-5.3-Flash"));
+        assert!(!is_glm54_model("glm-5.3-flash"));
+        assert!(!is_glm54_model("GLM-5.40"));
+        assert!(!is_glm54_model(""));
     }
 
     #[test]
     fn upstream_free_combines_window_and_model() {
-        let night = unix_at_beijing(2, 2, 0);
-        let day = unix_at_beijing(3, 14, 0);
-        assert!(upstream_free("GLM-5.3-Flash", night));
-        assert!(!upstream_free("GLM-5.3-Flash", day), "白天 Flash 照常计费");
-        assert!(!upstream_free("GLM-5.3", night), "闲时仅 Flash 免费");
+        let weekend = unix_at_beijing(6, 12, 0);
+        let weekday_night = unix_at_beijing(2, 2, 0);
+        let friday_day = unix_at_beijing(5, 14, 0);
+        assert!(upstream_free("GLM-5.4", weekend));
+        assert!(
+            !upstream_free("GLM-5.4", weekday_night),
+            "工作日夜间不再免费"
+        );
+        assert!(!upstream_free("GLM-5.4", friday_day), "周五白天不在窗");
+        assert!(
+            !upstream_free("GLM-5.3-Flash", weekend),
+            "Flash 活动已结束"
+        );
+        assert!(!upstream_free("GLM-5.3", weekend), "5.3 不走周末额度");
     }
 
     #[test]

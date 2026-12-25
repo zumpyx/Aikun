@@ -2273,15 +2273,7 @@ async fn zcode_channel_anthropic_protocol_end_to_end() {
         .unwrap();
     assert_eq!(r.status(), 200, "PATCH channel_kind=zcode");
 
-    // mock 上游：闲时窗口内会先打 off-peak（推 404 让其回退），非闲时直接打 ultra。
-    // 无论哪种情况，最终都要有一条 200 的 Anthropic 响应。
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    if aikun_channels::adapters::zcode::is_off_peak(now) {
-        mock.push_json(404, json!({"code": 404, "msg": "no mock route"}));
-    }
+    // mock 上游：GLM-5.3-Flash 不再走 off-peak，直接打 ultra。
     mock.push_json(
         200,
         json!({

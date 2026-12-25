@@ -292,7 +292,7 @@ pub(super) fn stream_response(
         // 结束、客户端断连、关停取消都触发生成器 Drop,槽位
         // (ctx.concurrency_guard 字段)与上游连接在那时才释放/中止。
         let ctx = ctx;
-        // ZCode 闲时免费(23:00-09:00 Flash 上游零消耗 → 下游 0 元,
+        // ZCode 周末额度(周五 23:00–周一 09:00 的 GLM-5.4 上游零消耗 → 下游 0 元,
         // tokens 照记):按请求模型名 + 渠道类型判定(与 attempt 侧同口径)。
         let free_upstream = adapter.kind() == aikun_channels::adapters::zcode::KIND
             && aikun_channels::adapters::zcode::upstream_free(

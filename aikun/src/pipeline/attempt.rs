@@ -851,7 +851,7 @@ async fn non_stream_success(
             provider.name
         );
     }
-    // ZCode 闲时免费(23:00-09:00 Flash 上游零消耗):按请求模型名判定,
+    // ZCode 周末额度(周五 23:00–周一 09:00 的 GLM-5.4 上游零消耗):按请求模型名判定,
     // 渠道模型映射不参与(映射到别名则不享受,保守方向)。
     let free_upstream = provider.channel_kind.trim() == aikun_channels::adapters::zcode::KIND
         && aikun_channels::adapters::zcode::upstream_free(

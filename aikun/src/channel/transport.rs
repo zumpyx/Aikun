@@ -408,14 +408,17 @@ pub async fn send_request(
     if provider.channel_kind.trim() == aikun_channels::adapters::zcode::KIND
         && protocol == aikun_protocol::Protocol::Anthropic
     {
-        // 闲时窗口内优先走更便宜的 off-peak 通道（任意模型；失败再回退 ultra/plan）。
-        // Flash 仅用于下游零计费判断，路径选择不限模型。
-        let prefer_free = aikun_channels::adapters::zcode::is_off_peak(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or(0),
-        );
+        // 周末窗口内、模型是 GLM-5.4 时才走 off-peak（1 亿额度）。
+        // GLM-5.3-Flash 活动已结束，其它模型和工作日夜间直接走订阅路径。
+        let model = request_body
+            .get("model")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let prefer_free = aikun_channels::adapters::zcode::upstream_free(model, now);
         if prefer_free && offpeak_take {
             let base = if provider.anthropic_base_url.trim().is_empty() {
                 provider.openai_base_url.trim()
