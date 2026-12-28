@@ -99,14 +99,19 @@ async fn run_once(store: &Arc<AppStore>, admin: &aikun_admin::AdminService) {
 
 /// 距下一次北京时间 `hour:minute` 的秒数(含头不含尾语义:恰好在目标
 /// 时刻时顺延到明天)。北京 = UTC+8 无夏令时。
+///
+/// 目标时刻先对一天取模再比:早于北京 8 点的目标换算成 UTC 是负数,
+/// 不归一化的话进程在 UTC 23:10 之后算下一次(正是准点 07:10 跑完一轮
+/// 的时刻)会下溢成 u64 最大值,自动领取从此不再触发、直到进程重启。
 fn secs_until_next_run(hour: u32, minute: u32, now_unix: i64) -> u64 {
-    let target_utc_secs_of_day = i64::from(hour) * 3600 + i64::from(minute) * 60 - 8 * 3600;
-    let now_secs_of_day = now_unix.rem_euclid(86_400);
-    let mut delta = target_utc_secs_of_day - now_secs_of_day;
+    let target = (i64::from(hour) * 3600 + i64::from(minute) * 60 - 8 * 3600).rem_euclid(86_400);
+    let now = now_unix.rem_euclid(86_400);
+    let delta = target - now;
     if delta <= 0 {
-        delta += 86_400;
+        (delta + 86_400) as u64
+    } else {
+        delta as u64
     }
-    delta as u64
 }
 
 #[cfg(test)]
@@ -125,5 +130,35 @@ mod tests {
         // 北京 23:00(UTC 15:00)→ 跨零点到次日 09:10 = 10h10m
         let late = utc_midnight + 15 * 3600;
         assert_eq!(secs_until_next_run(9, 10, late), 10 * 3600 + 600);
+    }
+
+    /// 默认的 7:10 早于北京 8 点,换算成 UTC 是负数(-3000s):必须按一天
+    /// 取模后再比。回归锚:准点 07:10 跑完一轮是 UTC 23:10:06,旧算术在这里
+    /// 下溢成 u64 最大值,下一轮永远不来。
+    #[test]
+    fn next_run_for_a_morning_hour_never_underflows() {
+        let utc_midnight: i64 = 20_000 * 86_400;
+        // 北京 08:00 = UTC 00:00 → 次日 07:10 是 23h10m 之后
+        assert_eq!(secs_until_next_run(7, 10, utc_midnight), 23 * 3600 + 600);
+        // 北京 03:00 = UTC 19:00 → 4h10m
+        assert_eq!(
+            secs_until_next_run(7, 10, utc_midnight + 19 * 3600),
+            4 * 3600 + 600
+        );
+        // 准点跑完一轮(UTC 23:10:06 = 北京 07:10:06)→ 次日 07:10,差 6s
+        assert_eq!(
+            secs_until_next_run(7, 10, utc_midnight + 23 * 3600 + 606),
+            86_400 - 6
+        );
+        // 之后的每一秒都在 24h 以内
+        for s in [86_395, 86_400 - 1] {
+            let wait = secs_until_next_run(7, 10, utc_midnight + s);
+            assert!(wait > 0 && wait <= 86_400, "utc_secs_of_day={s}: {wait}");
+        }
+        // 恰在北京 07:10 → 顺延一天
+        assert_eq!(
+            secs_until_next_run(7, 10, utc_midnight + 23 * 3600 + 600),
+            86_400
+        );
     }
 }
