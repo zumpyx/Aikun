@@ -443,7 +443,7 @@ async fn login_poll(
             let status = if code == "expired_token" {
                 StatusCode::GONE
             } else {
-                StatusCode::B   StatusCode::BAD_REQUEST
+                StatusCode::BAD_REQUEST
             };
             Err(problem(status, &code, message))
         }
@@ -1122,4 +1122,5 @@ pub fn routes() -> Router<AppState> {
         )
 }
 
-#[cfg(test)
+#[cfg(test)]
+mod tests;
