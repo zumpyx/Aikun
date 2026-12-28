@@ -960,11 +960,7 @@ fn device_login_init_poll_ready_creates_channel() {
         assert_eq!(row.default_protocol, "anthropic");
         assert_eq!(row.note, "[国内] Kimi Code 在线登录");
         assert_eq!(row.website_url, WEBSITE_CN);
-        assert_eq!(
-            row.models,
-            "[]",
-            "首拉模型不可达时清单留空"
-        );
+        assert_eq!(row.models, "[]", "首拉模型不可达时清单留空");
         // token 端点只被打过两次设备码轮询,没有拿 refresh token 去刷新过
         // (建渠道前换发会把还没落库的 refresh token 轮换掉)
         let token_hits = oauth.requests_to(TOKEN);

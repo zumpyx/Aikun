@@ -3333,10 +3333,7 @@ async fn w7_admin_surface_benefits_models_and_activity_switch() {
     )
     .await;
     assert_eq!(resp.status(), 200, "{:?}", resp.text().await);
-    assert_eq!(
-        resp.json::<Value>().await.unwrap()["models"],
-        json!([])
-    );
+    assert_eq!(resp.json::<Value>().await.unwrap()["models"], json!([]));
     assert!(
         mock.requests().is_empty(),
         "新建态既不换发也不打上游:{:?}",
@@ -3924,10 +3921,7 @@ async fn q6_account_info_models_and_activity_switch() {
     )
     .await;
     assert_eq!(resp.status(), 200, "{:?}", resp.text().await);
-    assert_eq!(
-        resp.json::<Value>().await.unwrap()["models"],
-        json!([])
-    );
+    assert_eq!(resp.json::<Value>().await.unwrap()["models"], json!([]));
     assert!(
         mock.requests().is_empty(),
         "新建态既不换发也不打上游:{:?}",

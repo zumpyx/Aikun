@@ -29,7 +29,6 @@ pub struct PriceRuleExpr {
     pub multiplier: f64,
 }
 
-
 use std::sync::{OnceLock, RwLock};
 
 static POLICY: OnceLock<RwLock<PricePolicy>> = OnceLock::new();
@@ -56,7 +55,7 @@ pub fn is_beijing_offpeak(now: chrono::DateTime<Utc>) -> bool {
     let bj = now + chrono::Duration::hours(8);
     let day = bj.weekday().num_days_from_sunday(); // 0=周日
     let h = bj.hour();
-    day == 0 || day == 6 || h >= 23 || h < 9
+    day == 0 || day == 6 || !(9..23).contains(&h)
 }
 
 /// 求值简单表达式。不支持括号嵌套，按 `||` 再 `&&` 分割。
@@ -106,12 +105,13 @@ fn eval_atom(atom: &str, now: chrono::DateTime<Utc>) -> bool {
 /// 计算最终倍率：全局闲时倍率与匹配规则倍率取最小。
 pub fn effective_multiplier(policy: &PricePolicy, model: &str, now: chrono::DateTime<Utc>) -> f64 {
     let mut m = 1.0_f64;
-    if is_beijing_offpeak(now) {
-        if let Some(om) = policy.off_peak_multiplier {
-            if om.is_finite() && om > 0.0 && om <= 10.0 {
-                m = m.min(om);
-            }
-        }
+    if is_beijing_offpeak(now)
+        && let Some(om) = policy.off_peak_multiplier
+        && om.is_finite()
+        && om > 0.0
+        && om <= 10.0
+    {
+        m = m.min(om);
     }
     for rule in &policy.rules {
         if rule.multiplier.is_finite()
@@ -131,11 +131,7 @@ pub fn apply_multiplier(prices: (f64, f64, Option<f64>), m: f64) -> (f64, f64, O
     if (m - 1.0).abs() < f64::EPSILON {
         return prices;
     }
-    (
-        prices.0 * m,
-        prices.1 * m,
-        prices.2.map(|c| c * m),
-    )
+    (prices.0 * m, prices.1 * m, prices.2.map(|c| c * m))
 }
 
 #[cfg(test)]

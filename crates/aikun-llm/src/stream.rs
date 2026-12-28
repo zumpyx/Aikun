@@ -86,7 +86,10 @@ mod tests {
 
     #[test]
     fn encode_sse_with_event() {
-        let ev = StreamEvent::named("content_block_delta", json!({"type": "content_block_delta"}));
+        let ev = StreamEvent::named(
+            "content_block_delta",
+            json!({"type": "content_block_delta"}),
+        );
         let s = String::from_utf8(encode_sse(&ev)).unwrap();
         assert!(s.starts_with("event: content_block_delta\n"));
         assert!(s.contains("data: "));

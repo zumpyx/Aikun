@@ -23,7 +23,7 @@ export function AccountBatchDialog({ def, onOpenChange, onOnlineLogin }: {
 }) {
   const qc = useQueryClient()
   // OAuth 托管类型(Grok Build / Kimi Code):粘贴的是 refresh token,不能在表单里
-  // 换发(见 registry.isOAuthManaged),所以这里不拉模型,用内置默认目录建渠道。
+  // 换发(见 registry.isOAuthManaged),所以这里不拉模型,清单留空,建好后在「详情」里拉取。
   const oauthManaged = isOAuthManaged(def.kind)
   const [keys, setKeys] = useState('')
   // 新建时的代理初值:Grok Build 默认 7897,其余直连(ProxyField 挂载后会再同步一次)

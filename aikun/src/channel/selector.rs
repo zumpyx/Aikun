@@ -54,8 +54,14 @@ fn cost_factor(p: &Provider) -> f64 {
         return 1.0;
     }
     const SUBSCRIPTION_KINDS: &[&str] = &[
-        "workbuddy", "qoder", "zcode", "kimi-code", "minimax-code",
-        "bigmodel-plan", "zai-plan", "grok-build",
+        "workbuddy",
+        "qoder",
+        "zcode",
+        "kimi-code",
+        "minimax-code",
+        "bigmodel-plan",
+        "zai-plan",
+        "grok-build",
     ];
     let is_sub = SUBSCRIPTION_KINDS.contains(&p.channel_kind.trim());
     match p.credit_balance {
@@ -111,8 +117,14 @@ fn score_provider(p: &Provider, max_latency: f64) -> f64 {
     let (hi, mid) = if free_first { (1.4, 1.2) } else { (1.15, 1.05) };
     // 订阅/套餐类渠道（有积分余额概念）给予剩余额度加成。
     const SUBSCRIPTION_KINDS: &[&str] = &[
-        "workbuddy", "qoder", "zcode", "kimi-code", "minimax-code",
-        "bigmodel-plan", "zai-plan", "grok-build",
+        "workbuddy",
+        "qoder",
+        "zcode",
+        "kimi-code",
+        "minimax-code",
+        "bigmodel-plan",
+        "zai-plan",
+        "grok-build",
     ];
     let is_sub = SUBSCRIPTION_KINDS.contains(&p.channel_kind.trim());
     let credit_boost = match p.credit_balance {

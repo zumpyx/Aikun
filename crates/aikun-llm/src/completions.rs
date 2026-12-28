@@ -75,7 +75,9 @@ pub fn extract_usage(chunk: &Value) -> Option<(i32, i32, i32, i32)> {
     let u = chunk.get("usage")?;
     let prompt = u["prompt_tokens"].as_i64().unwrap_or(0) as i32;
     let completion = u["completion_tokens"].as_i64().unwrap_or(0) as i32;
-    let total = u["total_tokens"].as_i64().unwrap_or((prompt + completion) as i64) as i32;
+    let total = u["total_tokens"]
+        .as_i64()
+        .unwrap_or((prompt + completion) as i64) as i32;
     let cached = u["prompt_tokens_details"]["cached_tokens"]
         .as_i64()
         .unwrap_or(0) as i32;

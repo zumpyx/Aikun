@@ -66,7 +66,9 @@ pub fn extract_usage(body: &Value) -> Option<(i32, i32, i32, i32)> {
     let u = body.get("usage")?;
     let input = u["input_tokens"].as_i64().unwrap_or(0) as i32;
     let output = u["output_tokens"].as_i64().unwrap_or(0) as i32;
-    let total = u["total_tokens"].as_i64().unwrap_or((input + output) as i64) as i32;
+    let total = u["total_tokens"]
+        .as_i64()
+        .unwrap_or((input + output) as i64) as i32;
     let cached = u["input_tokens_details"]["cached_tokens"]
         .as_i64()
         .unwrap_or(0) as i32;

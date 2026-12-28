@@ -36,9 +36,7 @@ use axum::{
 use serde_json::{Value, json};
 use tracing::{info, warn};
 
-use aikun_channels::adapters::kimi_code::{
-    CN_BASE, INTL_BASE, KIND, OAUTH_CLIENT_ID,
-};
+use aikun_channels::adapters::kimi_code::{CN_BASE, INTL_BASE, KIND, OAUTH_CLIENT_ID};
 use aikun_channels::{Provider, base_url_for, build_api_url};
 use aikun_store::postgres::channels_store::{NewProvider, ProviderPatch};
 

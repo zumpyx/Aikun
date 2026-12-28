@@ -2825,7 +2825,6 @@ async fn minimax_checkin(
     }
 }
 
-
 #[derive(serde::Serialize, serde::Deserialize)]
 struct RoutingPref {
     prefer_free_quota: bool,
@@ -2911,7 +2910,6 @@ async fn routing_pref_set(
     Ok(axum::Json(body))
 }
 
-
 async fn price_policy_get(
     axum::extract::State(state): axum::extract::State<AppState>,
 ) -> axum::Json<crate::billing::policy::PricePolicy> {
@@ -2933,10 +2931,7 @@ async fn price_policy_get(
 async fn price_policy_set(
     axum::extract::State(state): axum::extract::State<AppState>,
     axum::Json(body): axum::Json<crate::billing::policy::PricePolicy>,
-) -> Result<
-    axum::Json<crate::billing::policy::PricePolicy>,
-    (axum::http::StatusCode, String),
-> {
+) -> Result<axum::Json<crate::billing::policy::PricePolicy>, (axum::http::StatusCode, String)> {
     let val = serde_json::to_value(&body).unwrap_or(serde_json::Value::Null);
     state
         .store
@@ -2947,7 +2942,6 @@ async fn price_policy_set(
     crate::billing::policy::set_cached(body.clone());
     Ok(axum::Json(body))
 }
-
 
 async fn minimax_schedule_get(
     axum::extract::State(state): axum::extract::State<AppState>,

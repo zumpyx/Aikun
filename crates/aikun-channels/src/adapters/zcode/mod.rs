@@ -461,10 +461,7 @@ mod tests {
             "工作日夜间不再免费"
         );
         assert!(!upstream_free("GLM-5.4", friday_day), "周五白天不在窗");
-        assert!(
-            !upstream_free("GLM-5.3-Flash", weekend),
-            "Flash 活动已结束"
-        );
+        assert!(!upstream_free("GLM-5.3-Flash", weekend), "Flash 活动已结束");
         assert!(!upstream_free("GLM-5.3", weekend), "5.3 不走周末额度");
     }
 
