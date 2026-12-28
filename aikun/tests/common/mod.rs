@@ -376,6 +376,14 @@ fn spawn_child(
         .expect("failed to spawn aikun binary")
 }
 
+/// 被测进程自己的健康答复(`/api/health` → `{"status":"ok",…}`)。同进程里
+/// 其它用例的 MockUpstream 对任何路径都回 200 + 补全 JSON,所以就绪不能只看
+/// 状态码:端口被它抢注时「就绪」之后登录拿到的是 mock 的 200,响应里没有
+/// token(2026-12-28 CI 实录:`default_prices_seeded_when_table_empty_on_startup`)。
+fn is_app_health(body: &Value) -> bool {
+    body["status"] == json!("ok")
+}
+
 /// 探测服务就绪;子进程提前退出(端口被抢注 → bind panic 秒退)立即返回 false,
 /// 供调用方换端口重拉。60s 上限覆盖冷启动竞争。
 /// 测试只打本机网关。机器上若有 http_proxy,默认客户端会把
@@ -396,6 +404,11 @@ async fn probe_ready(child: &mut Child, base: &str) -> bool {
         }
         if let Ok(r) = client.get(format!("{}/api/health", base)).send().await
             && r.status().is_success()
+            && let Ok(body) = r.json::<Value>().await
+            && is_app_health(&body)
+            // 答复也可能来自抢了端口的别的服务:被测进程这时若已经退出
+            // (bind 失败秒退),不算就绪,交给调用方换端口重拉。
+            && child.try_wait().ok().flatten().is_none()
         {
             return true;
         }
@@ -534,18 +547,44 @@ impl TestApp {
         app
     }
 
-    /// 杀掉进程并在同一 schema、同一端口上重新拉起——用于验证重启语义
-    /// (如默认价格重播种、渠道密钥跨重启可用)。
+    /// 杀掉进程并在同一 schema 上重新拉起——用于验证重启语义
+    /// (如默认价格重播种、渠道密钥跨重启可用)。端口优先沿用;被抢注时换
+    /// 端口重拉(同 [`TestApp::spawn`] 的端口竞态保护),`base` 跟着变。
     pub async fn restart(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        self.child = spawn_child(
+        // 老进程退出到新进程 bind 之间端口是空的,可能被并行用例抢注(同
+        // spawn_inner 里的窗口):探测不到就绪就换端口重拉,至多 3 次。
+        let mut port = self.port;
+        let mut child = spawn_child(
             self.dir.path(),
-            self.port,
+            port,
             &self.extra_env,
             &self.db,
             self.log_path.as_deref(),
         );
+        for attempt in 0..3 {
+            if probe_ready(&mut child, &format!("http://127.0.0.1:{port}")).await {
+                break;
+            }
+            assert!(
+                attempt < 2,
+                "aikun did not come back after restart (port race or startup failure)"
+            );
+            let _ = child.kill();
+            let _ = child.wait();
+            port = free_port();
+            child = spawn_child(
+                self.dir.path(),
+                port,
+                &self.extra_env,
+                &self.db,
+                self.log_path.as_deref(),
+            );
+        }
+        self.child = child;
+        self.port = port;
+        self.base = format!("http://127.0.0.1:{port}");
         // 启动期 AIKUN_RESET_ADMIN_PASSWORD 再次重置(token_version+1),
         // 旧 admin JWT 全部失效:丢弃缓存,下次按需重新登录。
         *self.admin_token.lock().await = None;
@@ -591,9 +630,10 @@ impl TestApp {
             "login({username}) 必须成功: {:?}",
             resp.text().await
         );
-        resp.json::<Value>().await.unwrap()["token"]
+        let body: Value = resp.json().await.unwrap();
+        body["token"]
             .as_str()
-            .unwrap()
+            .unwrap_or_else(|| panic!("login({username}) 响应里没有 token: {body}"))
             .to_string()
     }
 
@@ -984,4 +1024,38 @@ pub async fn wait_success_log(app: &TestApp, user_id: &str, timeout: Duration) -
         .find(|l| l["success"] == serde_json::json!(true))
         .cloned()
         .unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 就绪判定只认被测进程的健康答复:MockUpstream 对任何路径回的默认
+    /// 补全 JSON 不能被当成「就绪」。
+    #[test]
+    fn readiness_ignores_mock_fallback_answer() {
+        assert!(is_app_health(&json!({"status": "ok", "version": "0.10.0"})));
+        assert!(!is_app_health(&openai_completion("OK")));
+        assert!(!is_app_health(&json!({})));
+        assert!(!is_app_health(&Value::Null));
+    }
+
+    /// 端口被别的服务(这里是 MockUpstream)占着时,「被测进程」还活着也
+    /// 不能算就绪:旧实现只看状态码,在这里会被 mock 的 200 骗过。
+    #[tokio::test]
+    async fn probe_ready_rejects_a_mock_answering_on_the_port() {
+        let mock = MockUpstream::start().await;
+        // 占位的「被测进程」:只负责活着,不监听。probe_ready 每 100ms 问一次,
+        // 0.3s 足够它问到 mock 至少一次。
+        let mut child = Command::new("sleep").arg("0.3").spawn().unwrap();
+        assert!(!probe_ready(&mut child, &mock.base).await);
+        // 确实问到过 mock(不是子进程先退出才返回 false)
+        assert!(
+            mock.requests().iter().any(|r| r.path == "/api/health"),
+            "{:?}",
+            mock.requests()
+        );
+        let _ = child.kill();
+        let _ = child.wait();
+    }
 }
