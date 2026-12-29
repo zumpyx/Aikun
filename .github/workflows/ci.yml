@@ -2,7 +2,9 @@ name: CI
 
 # 额度有限,按分支分档:
 #   dev 推送   —— 只跑 test(单元 / 集成测试)
-#   main 推送  —— test + 格式、clippy、生成物守卫、前端,并构建发布镜像
+#   main 推送  —— 格式、clippy、生成物守卫、前端,并构建发布镜像;test 只在
+#                 这个提交没在 dev 上跑绿过时才跑(发版时 main 是从 dev 快进
+#                 来的,同一个提交不重复测)
 on:
   push:
     branches: [dev, main]
@@ -19,10 +21,49 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # main 推送专用的前置判断:同一个提交在 dev 上有没有跑绿过。发版时 main 是
+  # 从 dev 快进来的,dev 的 CI 已经对同一个 SHA 跑过 test,main 不必再跑一遍。
+  # 不装工具链,只查一次 Actions 的运行记录。查不到(查询失败、限流、不是从
+  # dev 来的提交)、或者不是 main 的推送,一律照常跑 test——宁可多跑一次。
+  test-already-green:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      skip: ${{ steps.check.outputs.skip }}
+    steps:
+      - name: 同一提交在 dev 上是否已经跑绿
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -uo pipefail
+          skip=false
+          runs="$(gh run list --workflow "${{ github.workflow }}" --branch dev --event push \
+                    --limit 100 --json headSha,status,conclusion 2>/dev/null || true)"
+          if [[ -n "$runs" ]] && jq -e --arg sha "${{ github.sha }}" \
+               'any(.[]; .headSha == $sha and .status == "completed" and .conclusion == "success")' \
+               <<<"$runs" >/dev/null; then
+            skip=true
+          fi
+          echo "skip=$skip" >> "$GITHUB_OUTPUT"
+          if [[ "$skip" == true ]]; then
+            echo "dev 已对 ${{ github.sha }} 跑绿,main 的 test 跳过"
+          else
+            echo "dev 上没有 ${{ github.sha }} 的成功运行,main 照常跑 test"
+          fi
+
   # 唯一的常跑 job。dev 推送只看这个。
   # 跑在宿主机而不是 zigbuild 容器里:省掉每次拉容器、在容器里用 rustup 装工具链。
   # 测试编的是宿主目标,不需要 zig / musl 工具链。
+  # 前置 job 被跳过时(dev 推送、指向 main 的 PR)或它自己失败时,照常运行;
+  # 只有它明确给出 skip=true 才跳过。
   test:
+    needs: test-already-green
+    if: ${{ !cancelled() && needs.test-already-green.outputs.skip != 'true' }}
     runs-on: ubuntu-latest
     services:
       postgres:
