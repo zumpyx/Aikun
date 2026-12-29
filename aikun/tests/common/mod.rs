@@ -380,7 +380,7 @@ fn spawn_child(
 /// 其它用例的 MockUpstream 对任何路径都回 200 + 补全 JSON,所以就绪不能只看
 /// 状态码:端口被它抢注时「就绪」之后登录拿到的是 mock 的 200,响应里没有
 /// token(2026-12-28 CI 实录:`default_prices_seeded_when_table_empty_on_startup`)。
-fn is_app_health(body: &Value) -> bool {
+pub(super) fn is_app_health(body: &Value) -> bool {
     body["status"] == json!("ok")
 }
 
@@ -395,7 +395,7 @@ fn http_client() -> reqwest::Client {
         .expect("test http client")
 }
 
-async fn probe_ready(child: &mut Child, base: &str) -> bool {
+pub(super) async fn probe_ready(child: &mut Child, base: &str) -> bool {
     let client = http_client();
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
@@ -1026,36 +1026,69 @@ pub async fn wait_success_log(app: &TestApp, user_id: &str, timeout: Duration) -
         .unwrap()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+pub fn secs_until(ts: &Value) -> i64 {
+    let until = ts.as_str().expect("时间戳应为字符串");
+    let parsed = chrono::DateTime::parse_from_rfc3339(until).expect("RFC3339");
+    (parsed.with_timezone(&chrono::Utc) - chrono::Utc::now()).num_seconds()
+}
 
-    /// 就绪判定只认被测进程的健康答复:MockUpstream 对任何路径回的默认
-    /// 补全 JSON 不能被当成「就绪」。
-    #[test]
-    fn readiness_ignores_mock_fallback_answer() {
-        assert!(is_app_health(&json!({"status": "ok", "version": "0.10.0"})));
-        assert!(!is_app_health(&openai_completion("OK")));
-        assert!(!is_app_health(&json!({})));
-        assert!(!is_app_health(&Value::Null));
-    }
+pub async fn assert_problem(res: reqwest::Response, status: u16, code: &str) -> Value {
+    assert_eq!(res.status(), status, "{:?}", res.text().await);
+    let ct = res
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    assert!(
+        ct.starts_with("application/problem+json"),
+        "content-type 应为 problem+json,实际 {ct}"
+    );
+    let body: Value = res.json().await.unwrap();
+    assert_eq!(body["code"].as_str(), Some(code), "{body}");
+    body
+}
 
-    /// 端口被别的服务(这里是 MockUpstream)占着时,「被测进程」还活着也
-    /// 不能算就绪:旧实现只看状态码,在这里会被 mock 的 200 骗过。
-    #[tokio::test]
-    async fn probe_ready_rejects_a_mock_answering_on_the_port() {
-        let mock = MockUpstream::start().await;
-        // 占位的「被测进程」:只负责活着,不监听。probe_ready 每 100ms 问一次,
-        // 0.3s 足够它问到 mock 至少一次。
-        let mut child = Command::new("sleep").arg("0.3").spawn().unwrap();
-        assert!(!probe_ready(&mut child, &mock.base).await);
-        // 确实问到过 mock(不是子进程先退出才返回 false)
-        assert!(
-            mock.requests().iter().any(|r| r.path == "/api/health"),
-            "{:?}",
-            mock.requests()
-        );
-        let _ = child.kill();
-        let _ = child.wait();
-    }
+pub async fn seed_openai_provider(app: &TestApp, mock: &MockUpstream, name: &str) -> String {
+    app.seed_provider(&ProviderSeed {
+        name,
+        base_url: &mock.base,
+        ..ProviderSeed::default()
+    })
+    .await
+}
+
+pub async fn chat_completions(app: &TestApp, key: &str) -> reqwest::Response {
+    let req = app
+        .client()
+        .post(format!("{}/v1/chat/completions", app.base))
+        .json(&json!({
+            "model": "gpt-4",
+            "messages": [{"role": "user", "content": "hi"}]
+        }));
+    req.bearer_auth(key).send().await.unwrap()
+}
+
+pub fn completion_with_usage(prompt: i64, completion: i64) -> Value {
+    json!({
+        "id": "chatcmpl-mock",
+        "object": "chat.completion",
+        "model": "mock-model",
+        "choices": [{
+            "index": 0,
+            "message": {"role": "assistant", "content": "OK"},
+            "finish_reason": "stop"
+        }],
+        "usage": {
+            "prompt_tokens": prompt,
+            "completion_tokens": completion,
+            "total_tokens": prompt + completion
+        }
+    })
+}
+
+pub fn chat_hits(mock: &MockUpstream) -> usize {
+    mock.requests()
+        .iter()
+        .filter(|r| r.path.ends_with("/chat/completions"))
+        .count()
 }

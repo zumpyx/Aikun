@@ -1,8 +1,9 @@
+import { usePagedList, QueryFailure } from '@/lib/pagination'
 // 计费:价格 CRUD + 兑换码 + 调账流水(billing.js + redemption.js 迁移;
 // 兑换码独立成 Redemption 页,与侧栏导航一致)
 import { useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { api, errMsg, type Page } from '@/lib/api'
+import { api, errMsg, readAll } from '@/lib/api'
 import { fmtCost, fmtPrice, fmtTime, roundTo } from '@/lib/utils'
 import { onPageMuted } from '@/lib/ui'
 import { Badge } from '@/components/ui/badge'
@@ -139,18 +140,12 @@ export default function Billing() {
   const [modal, setModal] = useState<{ open: boolean; editing: PriceRow | null }>({ open: false, editing: null })
   const [txUser, setTxUser] = useState('')
 
-  const prices = useQuery({
-    queryKey: ['prices', showAll],
-    queryFn: async () => (await api<Page<PriceRow>>('GET', `/api/prices?limit=200${showAll ? '' : '&in_use=1'}`)).data.items ?? [],
-  })
+  const prices = usePagedList<PriceRow>('prices', showAll ? '/api/prices' : '/api/prices?in_use=1')
   const users = useQuery({
-    queryKey: ['users'],
-    queryFn: async () => (await api<Page<{ id: string; username: string }>>('GET', '/api/users?limit=200')).data.items ?? [],
+    queryKey: ['users', 'all'],
+    queryFn: async () => readAll<{ id: string; username: string }>('/api/users'),
   })
-  const txs = useQuery({
-    queryKey: ['transactions', txUser],
-    queryFn: async () => (await api<Page<TxRow>>('GET', `/api/balance-transactions?limit=200${txUser ? `&user_id=${encodeURIComponent(txUser)}` : ''}`)).data.items ?? [],
-  })
+  const txs = usePagedList<TxRow>('transactions', txUser ? `/api/balance-transactions?user_id=${encodeURIComponent(txUser)}` : '/api/balance-transactions')
   const del = useMutation({
     mutationFn: async (id: string) => await api('DELETE', `/api/prices/${id}`),
     onSuccess: (r) => {
@@ -173,7 +168,8 @@ export default function Billing() {
       <PricePolicyCard />
       <Card>
         <CardContent className="p-0">
-          {(prices.data ?? []).length === 0 ? (
+          <QueryFailure query={prices} />
+          {prices.isError && !prices.data ? null : (prices.data ?? []).length === 0 ? (
             <div className="py-10 text-center text-sm text-muted-foreground">
               {prices.isLoading ? '加载中...' : showAll ? '暂无价格,未计费的请求按 0 元记账' : '渠道模型暂无价格条目,可切换"显示全部价格"或添加'}
             </div>
@@ -199,6 +195,7 @@ export default function Billing() {
               </TBody>
             </Table>
           )}
+          {prices.pager}
         </CardContent>
       </Card>
 
@@ -216,7 +213,8 @@ export default function Billing() {
       </Card>
       <Card>
         <CardContent className="p-0">
-          {(txs.data ?? []).length === 0 ? (
+          <QueryFailure query={txs} />
+          {txs.isError && !txs.data ? null : (txs.data ?? []).length === 0 ? (
             <div className="py-10 text-center text-sm text-muted-foreground">{txs.isLoading ? '加载中...' : '暂无调账记录'}</div>
           ) : (
             <Table>
@@ -235,6 +233,7 @@ export default function Billing() {
               </TBody>
             </Table>
           )}
+          {txs.pager}
         </CardContent>
       </Card>
     </div>

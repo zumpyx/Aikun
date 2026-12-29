@@ -19,3 +19,10 @@ frontend/dist/
 
 # TypeScript 增量构建缓存
 *.tsbuildinfo
+
+# Local Compose state and environment overrides
+/aikun-data/
+/pgdata/
+/secrets/
+.env.*
+*.env

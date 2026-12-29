@@ -3,7 +3,6 @@
 # 多架构镜像不需要 QEMU 模拟。与 .github/workflows/release.yml 同一工具链(钉同一版本)。
 FROM --platform=$BUILDPLATFORM ghcr.io/rust-cross/cargo-zigbuild:0.23.0 AS builder
 WORKDIR /app
-COPY . .
 
 # 基础镜像只捆绑 Rust 1.93(zigbuild tag 不含 Rust 版本,0.23.0–0.24.1 全是),
 # 用镜像内 rustup 换钉版工具链:CI、发布镜像、本地三者同一个版本。独立 RUN 层,
@@ -17,6 +16,7 @@ RUN arch=$(uname -m) && \
     curl -fsSL "https://nodejs.org/dist/v22.14.0/node-v22.14.0-linux-${n}.tar.xz" | tar -xJ -C /usr/local --strip-components=1 && \
     node -v && npm -v
 
+COPY . .
 ARG TARGETPLATFORM
 RUN case "$TARGETPLATFORM" in \
       "linux/amd64")  T=x86_64-unknown-linux-musl ;; \
@@ -24,7 +24,7 @@ RUN case "$TARGETPLATFORM" in \
       *) echo "unsupported platform: $TARGETPLATFORM" >&2; exit 1 ;; \
     esac && \
     rustup target add "$T" && \
-    cargo zigbuild --release --target "$T" -p aikun -p aikun-migrate && \
+    cargo zigbuild --release --locked --target "$T" -p aikun -p aikun-migrate && \
     mkdir -p /out && \
     cp "target/$T/release/aikun" /out/aikun && \
     cp "target/$T/release/aikun-migrate" /out/aikun-migrate

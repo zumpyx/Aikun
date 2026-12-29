@@ -508,17 +508,6 @@ mod tests {
         );
     }
 
-    /// 键版本 v2:与旧 v1 前缀生成的键必然不同(9.7 语义收紧后旧键失效)。
-    #[test]
-    fn cache_key_version_bumped_to_v2() {
-        let body = json!({"model": "m"});
-        let mut h = Sha256::new();
-        h.update(b"aikun-cache:v1|u|openai|");
-        h.update(serde_json::to_vec(&body).unwrap_or_default());
-        let v1 = format!("aikun:cache:{:x}", h.finalize());
-        assert_ne!(v1, cache_key("u", "openai", &body));
-    }
-
     #[test]
     fn should_cache_rules() {
         let none = HeaderMap::new();

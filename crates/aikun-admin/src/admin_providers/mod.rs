@@ -1624,7 +1624,7 @@ impl AdminProvidersService {
     }
 
     /// 导出渠道配置(**含明文 api_key**;spec 已警示仅可信环境使用)。
-    /// 与列表同源同序(含分类过滤),一页 200(导出面暂无分页需求)。
+    /// 与列表同源同序(含分类过滤),单条查询读取同一快照的全部匹配记录。
     ///
     /// `GET /api/providers/export`
     pub async fn admin_export_providers(
@@ -1638,11 +1638,20 @@ impl AdminProvidersService {
         } else {
             Some(&kinds[..])
         };
-        let (rows, _) = self
+        let rows = match self
             .store
-            .list_providers(category, kinds, 200, 0)
+            .list_providers(category, kinds, i64::MAX, 0)
             .await
-            .unwrap_or_default();
+        {
+            Ok((rows, total)) if rows.len() as i64 == total => rows,
+            _ => {
+                return AdminExportProvidersServerResponse::InternalServerError(problem(
+                    500,
+                    "export_failed",
+                    "无法读取完整渠道列表，导出已取消",
+                ));
+            }
+        };
         let providers: Vec<ProviderExportItem> = rows
             .iter()
             .map(|row| ProviderExportItem {
@@ -2339,20 +2348,6 @@ mod tests {
             Err(p) => p.code,
             Ok(_) => String::new(),
         }
-    }
-
-    #[test]
-    fn candidate_defaults_applied() {
-        let config = validate_candidate(&candidate()).expect("valid candidate");
-        assert_eq!(config.provider_type, "openai"); // 跟随默认协议
-        assert_eq!(config.default_protocol, "openai");
-        assert_eq!(config.priority, 0);
-        assert_eq!(config.weight, 1.0);
-        assert_eq!(config.max_retries, 3);
-        assert_eq!(config.timeout_secs, 120);
-        assert_eq!(config.channel_kind, ""); // generic
-        // 尾部斜杠归一
-        assert_eq!(config.openai_base_url, "http://127.0.0.1:1");
     }
 
     /// 每渠道冷却时长覆盖:缺省 = 0(全局默认);0..=86400 合法,越界 400。

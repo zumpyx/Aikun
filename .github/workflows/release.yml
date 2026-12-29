@@ -61,7 +61,7 @@ jobs:
           echo "SDKROOT=$HOME/macos-sdks/MacOSX12.3.sdk" >> "$GITHUB_ENV"
 
       - name: Build
-        run: cargo zigbuild --release --target ${{ matrix.target }}
+        run: cargo zigbuild --locked --release --target ${{ matrix.target }} -p aikun
 
       # 原始二进制直接上传,统一在 release job 里打包(容器内无 zip)。
       - name: Upload binary (unix)
@@ -81,10 +81,11 @@ jobs:
           if-no-files-found: error
 
   release:
-    needs: build
+    needs: [build, docker]
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/')
     steps:
+      - uses: actions/checkout@v5
       - uses: actions/download-artifact@v6
         with:
           pattern: bin-*
@@ -102,6 +103,16 @@ jobs:
               tar -czf "pkg/${BIN_NAME}-${VERSION}-${target}.tar.gz" -C "$d" "${BIN_NAME}"
             fi
           done
+          sed "s/AIKUN_TAG:-latest/AIKUN_TAG:-${VERSION#v}/" docker-compose.yml > pkg/docker-compose.yml
+          cp env.example pkg/
+          docker compose -f pkg/docker-compose.yml config --quiet
+          (cd pkg && sha256sum * > SHA256SUMS)
+          awk -v heading="## [${VERSION#v}]" '
+            index($0, heading) == 1 { show=1; next }
+            /^## / && show { exit }
+            show { print }
+          ' CHANGELOG.md > release-notes.md
+          test -s release-notes.md
           ls -lh pkg/
         env:
           VERSION: ${{ github.ref_name }}
@@ -110,7 +121,8 @@ jobs:
         uses: softprops/action-gh-release@v3
         with:
           files: pkg/*
-          generate_release_notes: true
+          body_path: release-notes.md
+          fail_on_unmatched_files: true
 
   # 构建多架构镜像并推送到 GHCR(ghcr.io/zumpyx/aikun)。
   # Dockerfile 内 zigbuild 原生交叉编译,无需 QEMU。

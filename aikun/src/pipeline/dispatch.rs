@@ -10,10 +10,8 @@
 
 use std::collections::{HashMap, HashSet};
 
-use tracing::debug;
-
 use crate::AppState;
-use crate::channel::selector::select_provider_async;
+use crate::channel::selector::select_provider;
 use crate::pipeline::attempt::{AttemptOutcome, single_attempt, stream_start_failure};
 use crate::pipeline::classify::{ClientOutput, FailoverDecision, failover_allowed};
 use crate::pipeline::context::RequestCtx;
@@ -22,7 +20,7 @@ use crate::pipeline::stream::{FirstEvent, first_event_gate, stream_response};
 
 /// 候选迭代在渠道之间携带的循环状态。
 pub(crate) struct AttemptState {
-    /// 已选过的渠道(选择器排除集;耗尽后由选择器重置)。
+    /// 本请求已选过的渠道，用于亲和与冷却判断。
     pub(crate) tried: HashSet<String>,
     /// 每个渠道在本请求内的尝试次数:受渠道级 max_retries(重试次数,
     /// 0 = 不重试)约束——同一渠道最多尝试 max_retries + 1 次。
@@ -47,36 +45,30 @@ pub(crate) async fn attempt_loop(state: AppState, ctx: RequestCtx) -> axum::resp
     };
 
     for _ in 0..max_attempts {
-        let provider = match select_provider_async(
-            state.store.clone(),
-            ctx.model.clone(),
-            st.tried.clone(),
-            ctx.api_key_id.clone(),
+        let passthrough = ctx.is_passthrough();
+        let Some(provider) = select_provider(
+            &state.store,
+            &ctx.model,
+            &st.tried,
+            ctx.api_key_id.as_deref(),
+            &st.per_provider_attempts,
+            |p| {
+                !passthrough
+                    || (speaks_openai(p)
+                        && !crate::channel::oauth::TokenManager::shared().is_managed(p))
+            },
         )
         .await
-        {
-            Some(p) => p,
-            None => break,
+        else {
+            break;
         };
         st.tried.insert(provider.id.clone());
         if let Ok(mut t) = ctx.tried_order.lock() {
             t.push(provider.id.clone());
         }
-
-        // 渠道级重试上限:该渠道已尝试 max_retries + 1 次后跳过,换下一个。
-        let attempts = st
-            .per_provider_attempts
+        *st.per_provider_attempts
             .entry(provider.id.clone())
-            .or_insert(0);
-        *attempts += 1;
-        if *attempts > provider.max_retries.max(0) as u32 + 1 {
-            debug!(
-                request_id = %ctx.request_id,
-                "Provider {} reached its per-channel retry limit ({}) — skipping",
-                provider.name, provider.max_retries
-            );
-            continue;
-        }
+            .or_default() += 1;
 
         // 密钥解密失败(AIKUN_ENCRYPTION_KEY/AIKUN_JWT_SECRET 被换)的渠道
         // 直接跳过,记一次普通失败:绝不能把空凭证发给上游——上游 401 会
@@ -95,18 +87,6 @@ pub(crate) async fn attempt_loop(state: AppState, ctx: RequestCtx) -> axum::resp
                 state.config.auto_disable_threshold,
                 st.failure_counted.insert(provider.id.clone()),
             );
-            continue;
-        }
-
-        // 字节级透传只能走声明 openai 协议的渠道(protocols 为空的旧行按
-        // provider_type 兜底)。OAuth 托管的订阅渠道(Grok Build / Kimi Code)
-        // 即便声明了 openai 也不作透传候选:它们本就不提供 embeddings /
-        // images / moderations / rerank,放行只会把请求打到一个必然失败的
-        // 上游,再按「上游 401」把渠道禁掉。
-        if ctx.is_passthrough()
-            && (!speaks_openai(&provider)
-                || crate::channel::oauth::TokenManager::shared().is_managed(&provider))
-        {
             continue;
         }
 

@@ -22,15 +22,29 @@ export function ImportDialog({ onClose, onDone }: { onClose: () => void; onDone:
     } catch {
       return sonnerToast.error('不是有效的 JSON')
     }
+    const rows = Array.isArray(body) ? body : body && typeof body === 'object' && 'providers' in body ? body.providers : null
+    if (!Array.isArray(rows) || !rows.length) return sonnerToast.error('请选择包含渠道的导出文件')
     setBusy(true)
+    setResult(null)
+    let imported = 0
+    let skipped = 0
+    const failed: NonNullable<ImportResult['failed']> = []
     try {
-      const r = await api<ImportResult>('POST', '/api/providers/import', body)
-      if (r.ok) {
-        setResult(r.data)
-        sonnerToast.success(`导入完成:导入 ${r.data.imported ?? 0} / 跳过 ${r.data.skipped ?? 0}`)
-        onDone()
-      } else sonnerToast.error(errMsg(r))
+      for (let start = 0; start < rows.length; start += 200) {
+        const r = await api<ImportResult>('POST', '/api/providers/import', rows.slice(start, start + 200))
+        if (!r.ok) {
+          sonnerToast.error(`导入在第 ${start + 1} 条所在批次中断，${errMsg(r)}`)
+          return
+        }
+        imported += r.data.imported ?? 0
+        skipped += r.data.skipped ?? 0
+        failed.push(...(r.data.failed ?? []).map((f) => ({ ...f, index: start + f.index })))
+        setResult({ imported, skipped, failed: [...failed] })
+      }
+      if (failed.length) sonnerToast.warning(`有 ${failed.length} 条渠道导入失败`)
+      else sonnerToast.success(`导入 ${imported} 条，跳过 ${skipped} 条`)
     } finally {
+      if (imported) onDone()
       setBusy(false)
     }
   }
@@ -40,7 +54,7 @@ export function ImportDialog({ onClose, onDone }: { onClose: () => void; onDone:
       <DialogContent title="导入渠道">
         <p className="mb-2 text-xs leading-relaxed text-destructive">文件含明文凭证,请在可信环境操作;已存在的渠道会被跳过,不覆盖。</p>
         <div className="mb-2 flex gap-2">
-          <Button type="button" variant="outline" size="sm" onClick={() => fileRef.current?.click()}>选择导出文件</Button>
+          <Button type="button" variant="outline" size="sm" disabled={busy} onClick={() => fileRef.current?.click()}>选择导出文件</Button>
           <input ref={fileRef} type="file" accept=".json,application/json" className="hidden"
             onChange={async (e) => {
               const f = e.target.files?.[0]

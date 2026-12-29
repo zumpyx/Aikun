@@ -16,26 +16,8 @@
 
 mod common;
 
-use common::TestApp;
+use common::{TestApp, assert_problem};
 use serde_json::{Value, json};
-
-/// POST /api/auth/login 的响应断言为 problem+json 且 code 符合预期,
-/// 返回整个 body 供补充断言。
-async fn assert_problem(res: reqwest::Response, status: u16, code: &str) -> Value {
-    assert_eq!(res.status(), status, "{:?}", res.text().await);
-    let ct = res
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or_default();
-    assert!(
-        ct.starts_with("application/problem+json"),
-        "content-type 应为 problem+json,实际 {ct}"
-    );
-    let body: Value = res.json().await.unwrap();
-    assert_eq!(body["code"].as_str(), Some(code), "{body}");
-    body
-}
 
 /// 登录链路(核心行为锚点,断言强度不低于迁移前基线):
 /// 错误密码 401 invalid_credentials(problem+json)→ 正确密码 200 签发

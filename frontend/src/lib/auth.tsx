@@ -1,5 +1,6 @@
 // 登录态:token + 当前用户 + 版本号(core.js state 迁移)
 import { createContext, useCallback, useContext, useEffect, useState } from 'react'
+import { useQueryClient } from '@tanstack/react-query'
 import { api, clearToken, getToken } from './api'
 
 export interface CurrentUser {
@@ -22,6 +23,7 @@ interface AuthCtx {
 const Ctx = createContext<AuthCtx | null>(null)
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
+  const client = useQueryClient()
   const [user, setUser] = useState<CurrentUser | null>(null)
   const [version, setVersion] = useState<string | null>(null)
   const [ready, setReady] = useState(false)
@@ -69,8 +71,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const logout = useCallback(() => {
     clearToken()
+    client.clear()
     setUser(null)
-  }, [])
+  }, [client])
 
   return (
     <Ctx.Provider value={{ user, version, ready, isAdmin: user?.role === 'admin', login, logout }}>

@@ -1,7 +1,8 @@
+import { usePagedList, QueryFailure } from '@/lib/pagination'
 // 用户管理:列表/新建/编辑/启停/批量创建/调账/跨用户密钥(users.js 迁移)
 import { useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { api, errMsg, type Page } from '@/lib/api'
+import { api, errMsg, readAll } from '@/lib/api'
 import { copyText, fmtCost, fmtNum, fmtTime, roundTo } from '@/lib/utils'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -206,7 +207,7 @@ function UserKeysModal({ user, onOpenChange }: { user: UserRow; onOpenChange: (v
   const qc = useQueryClient()
   const list = useQuery({
     queryKey: ['user-keys', user.id],
-    queryFn: async () => (await api<Page<UserKey>>('GET', `/api/api-keys?user_id=${encodeURIComponent(user.id)}`)).data.items ?? [],
+    queryFn: async () => readAll<UserKey>(`/api/api-keys?user_id=${encodeURIComponent(user.id)}`),
   })
   const invalidate = () => qc.invalidateQueries({ queryKey: ['user-keys', user.id] })
   const toggle = async (k: UserKey) => {
@@ -264,10 +265,7 @@ export default function Users() {
   const [keysUser, setKeysUser] = useState<UserRow | null>(null)
   const [adjustUser, setAdjustUser] = useState<UserRow | null>(null)
 
-  const list = useQuery({
-    queryKey: ['users'],
-    queryFn: async () => (await api<Page<UserRow>>('GET', '/api/users?limit=200')).data.items ?? [],
-  })
+  const list = usePagedList<UserRow>('users', '/api/users')
   const toggle = useMutation({
     mutationFn: async (u: UserRow) => ({ r: await api('PATCH', `/api/users/${u.id}`, { is_active: !u.is_active }), active: !u.is_active }),
     onSuccess: ({ r, active }) => {
@@ -291,7 +289,8 @@ export default function Users() {
       {adjustUser && <AdjustModal user={adjustUser} onOpenChange={(v) => { if (!v) setAdjustUser(null) }} />}
       <Card>
         <CardContent className="p-0">
-          {data.length === 0 ? (
+          <QueryFailure query={list} />
+          {list.isError && !list.data ? null : data.length === 0 ? (
             <div className="py-10 text-center text-sm text-muted-foreground">{list.isLoading ? '加载中...' : '暂无用户'}</div>
           ) : (
             <Table>
@@ -318,6 +317,7 @@ export default function Users() {
               </TBody>
             </Table>
           )}
+          {list.pager}
         </CardContent>
       </Card>
     </div>

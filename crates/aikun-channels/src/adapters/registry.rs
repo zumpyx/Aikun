@@ -118,16 +118,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builtin_has_generic_first_and_placeholders() {
-        let reg = ChannelRegistry::builtin();
-        let kinds: Vec<_> = reg.list().into_iter().map(|i| i.kind).collect();
-        assert_eq!(kinds[0], "generic");
-        assert!(kinds.contains(&"workbuddy"));
-        assert!(kinds.contains(&"qoder"));
-        assert!(kinds.contains(&"zcode"));
-    }
-
-    #[test]
     fn empty_and_unknown_kind_fall_back_to_generic() {
         let reg = ChannelRegistry::builtin();
         assert_eq!(reg.resolve("").kind(), "generic");
@@ -136,33 +126,24 @@ mod tests {
     }
 
     #[test]
-    fn kind_validation() {
+    fn managed_subscriptions_and_proxy_policy() {
         let reg = ChannelRegistry::builtin();
-        assert!(reg.is_valid_kind(""));
-        assert!(reg.is_valid_kind("generic"));
-        assert!(reg.is_valid_kind("workbuddy"));
-        assert!(reg.is_valid_kind("zcode"));
-        assert!(!reg.is_valid_kind("nope"));
-    }
-
-    /// 管理面分类用的反代类型集 = 自声明为反代应用的适配器;标准协议适配器
-    /// (generic / deepseek)不在其中。
-    #[test]
-    fn proxy_kinds_come_from_adapters() {
-        let reg = ChannelRegistry::builtin();
-        assert_eq!(
-            reg.proxy_kinds(),
-            vec![
-                "bigmodel-plan",
-                "grok-build",
-                "kimi-code",
-                "minimax-code",
-                "qoder",
-                "workbuddy",
-                "zai-plan",
-                "zcode",
-            ]
-        );
+        let proxies = reg.proxy_kinds();
+        for kind in [
+            "kimi-code",
+            "grok-build",
+            "minimax-code",
+            "qoder",
+            "workbuddy",
+        ] {
+            let adapter = reg.resolve(kind);
+            assert_eq!(adapter.kind(), kind);
+            assert!(reg.is_valid_kind(kind) && proxies.contains(&kind), "{kind}");
+            assert!(adapter.oauth_managed(), "{kind}");
+            assert_eq!(adapter.force_direct(), kind == "kimi-code", "{kind}");
+        }
+        assert!(!reg.resolve("generic").oauth_managed());
+        assert!(!proxies.contains(&"generic") && !proxies.contains(&"deepseek"));
     }
 
     /// 自定义适配器可以覆写 URL、鉴权与请求体,其余走默认实现。

@@ -5,14 +5,13 @@ export default {
     extend: {
       colors: {
         border: '#e5e8ec',
-        background: '#f7f8fa',
-        foreground: '#242930',
+        background: '#f5f7fb',
+        foreground: '#17233b',
         muted: { DEFAULT: '#f2f4f6', foreground: '#4f5660' },
-        // 主按钮近黑,强调色只用于链接和当前项
-        primary: { DEFAULT: '#171b20', foreground: '#f7f8fa' },
-        cobalt: { DEFAULT: '#2b62d9', deep: '#1d4ed8' },
-        destructive: { DEFAULT: '#b4403a', foreground: '#f7f8fa' },
-        card: { DEFAULT: '#ffffff', foreground: '#242930' },
+        primary: { DEFAULT: '#4338ca', foreground: '#f5f7fb' },
+        cobalt: { DEFAULT: '#4338ca', deep: '#1d4ed8' },
+        destructive: { DEFAULT: '#b4403a', foreground: '#f5f7fb' },
+        card: { DEFAULT: '#ffffff', foreground: '#17233b' },
       },
     },
   },

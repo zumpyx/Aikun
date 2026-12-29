@@ -160,17 +160,16 @@ export function ZcodeAccountPanel({ info, loading, fetching, fetchedAt, domestic
   return (
     <section className="space-y-3">
       <SectionHeader
-        title="账号与额度"
         meta={d && <span title="后台自动更新">更新于 {fmtClock(fetchedAt ?? '') || '—'}</span>}
         actions={d && (
           <>
             {domestic && (
-              <Button size="sm" variant="outline" disabled={claiming} onClick={onClaim} title="周末窗口（周五 23:00–周一 09:00）GLM-5.4 1 亿 tokens。GLM-5.3-Flash 活动已结束。">
+              <Button size="sm" variant="outline" disabled={claiming || fetching || !!resetBusy} onClick={onClaim} title="周末窗口（周五 23:00–周一 09:00）GLM-5.4 1 亿 tokens。GLM-5.3-Flash 活动已结束。">
                 {claiming ? '领取中…' : '领取闲时额度'}
               </Button>
             )}
-            <Button size="sm" variant="outline" disabled={fetching} onClick={onRefresh}>
-              {fetching ? '获取中…' : '重新获取'}
+            <Button size="sm" variant="outline" disabled={fetching || claiming || !!resetBusy} onClick={onRefresh}>
+              {fetching ? '获取中…' : '更新账号与额度'}
             </Button>
           </>
         )}
@@ -183,8 +182,8 @@ export function ZcodeAccountPanel({ info, loading, fetching, fetchedAt, domestic
           title="还没有账号信息"
           text="后台会自动刷新;也可以现在查询,不消耗额度。"
           action={
-            <Button size="sm" disabled={fetching} onClick={onRefresh}>
-              {fetching ? '获取中…' : '获取账号信息'}
+            <Button size="sm" disabled={fetching || claiming || !!resetBusy} onClick={onRefresh}>
+              {fetching ? '获取中…' : '更新账号与额度'}
             </Button>
           }
         />
@@ -246,8 +245,11 @@ export function ZcodeAccountPanel({ info, loading, fetching, fetchedAt, domestic
             <PanelCard title="用量">
               <div className="mt-3 space-y-3.5">
                 {limits.map((l, i) => {
-                  const used = l.usage
-                  const total = used != null && l.remaining != null ? used + l.remaining : undefined
+                  // 与 capacity::quota_from_payload 一致。number 也可能代表窗口长度。
+                  const total = l.usage != null && l.remaining != null
+                    ? (l.usage < l.remaining || l.number === l.usage + l.remaining ? l.usage + l.remaining : l.usage)
+                    : undefined
+                  const used = total != null && l.remaining != null ? total - l.remaining : undefined
                   return (
                     <UsageBar
                       key={`${l.type}-${i}`} label={quotaLabel(l)} used={used} total={total} percentage={l.percentage}

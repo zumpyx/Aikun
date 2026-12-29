@@ -1,5 +1,5 @@
 // 出网代理选择:直连 / 代理池条目 / 手动填写。渠道的 proxy_url 存的是代理 URL
-// 的拷贝值(不是外键),池条目在「代理」页维护。
+// 的拷贝值(不是外键),池条目在「代理节点」页维护。
 import { useEffect, useState, type ReactNode } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { api } from '@/lib/api'

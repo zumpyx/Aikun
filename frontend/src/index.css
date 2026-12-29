@@ -6,3 +6,56 @@ body {
   @apply bg-background text-foreground antialiased;
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", "Helvetica Neue", Arial, sans-serif;
 }
+
+@layer components {
+  .surface { @apply rounded-2xl border border-slate-200 bg-white shadow-[0_2px_4px_rgba(20,34,75,.025)]; }
+  .page-title { @apply text-2xl font-bold tracking-tight text-slate-900; }
+  .subtle { @apply text-xs leading-5 text-slate-500; }
+}
+input[type=checkbox] { accent-color: #5548e5; }
+.subscriptions { container-type: inline-size; }
+.subscriptions th { height: 42px; font-weight: 500; }
+.subscriptions td { padding-block: 17px; }
+.subscriptions :is(th,td) { padding-right: 12px; }
+.subscriptions .check, .subscriptions th:first-child { padding-right: 0; }
+.subscriptions.compact :is(td,th):first-child { padding-left: 20px; }
+.subscriptions .quota { padding-right: 8%; }
+.subscriptions .mobile-label { display: none; }
+.subscriptions.compact .quota { padding-right: 4%; }
+.subscriptions.compact thead { position: sticky; top: 0; z-index: 1; background: #f8fafc; }
+@container (max-width: 805px) {
+  .subscriptions:not(.compact) .priority, .subscriptions:not(.compact) th:nth-child(6) { display: none; }
+  .subscriptions:not(.compact) th:nth-child(3) { width: 26%; }
+  .subscriptions:not(.compact) th:nth-child(5) { width: 21%; }
+  .subscriptions:not(.compact) .quota { padding-right: 4%; }
+}
+@container (max-width: 615px) {
+  .subscriptions table, .subscriptions tbody { display: block; }
+  .subscriptions tr { display: grid; align-items: center; grid-template-columns: auto minmax(0, 1.35fr) minmax(0,1fr) auto; gap: 12px; padding: 16px; }
+  .subscriptions td, .subscriptions.compact td:first-child, .subscriptions.compact .quota, .subscriptions:not(.compact) .quota { padding: 0; }
+  .subscriptions thead { display: block; }
+  .subscriptions th { display: none; }
+  .subscriptions th:has(input) { display: flex; gap: 10px; align-items: center; white-space: nowrap; height: auto; font-size: 13px; }
+  .subscriptions th:has(input)::after { content: "全选当前结果"; }
+  .subscriptions thead:not(:has(input)) { display: none; }
+  .subscriptions .identity { grid-area: 1 / 2 / 2 / 4; }
+  .subscriptions .action { grid-area: 1 / 4; }
+  .subscriptions .quota { grid-area: 2 / 1 / 3 / 3; }
+  .subscriptions .usage { grid-area: 2 / 3 / 3 / 5; }
+  .subscriptions .schedule { grid-area: 3 / 1 / 4 / 3; }
+  .subscriptions:not(.compact) .priority { display: block; grid-area: 3 / 3 / 4 / 5; }
+  .subscriptions.compact .identity { grid-column-start: 1; }
+  .subscriptions.compact .schedule { grid-column-end: 5; }
+  .subscriptions .mobile-label { display: block; margin-bottom: 3px; font-size: 12px; color: #64748b; }
+}
+@media (max-width: 639px) {
+  .channel-tools { width: 100%; gap: 6px; }
+  .channel-tools button { font-size: 13px; flex: 1; padding-inline: 5px; gap: 4px; }
+  .channel-tools button:first-child { flex: none; width: 34px; }
+  .channel-filters { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 6px; }
+  .channel-filters label { grid-column: 1/-1; }
+  .channel-filters select { width: 100%; padding-inline: 3px; font-size: 12px; }
+}
+@media (max-width: 355px) {
+  .channel-tools button:not(:first-child) svg { display: none; }
+}

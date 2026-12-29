@@ -24,26 +24,8 @@ mod common;
 
 use std::sync::{Arc, Mutex};
 
-use common::{MockUpstream, ProviderSeed, TestApp};
+use common::{MockUpstream, ProviderSeed, TestApp, assert_problem};
 use serde_json::{Value, json};
-
-/// POST /api/auth 系之外的失败响应断言为 problem+json 且 code 符合预期,
-/// 返回整个 body 供补充断言。
-async fn assert_problem(res: reqwest::Response, status: u16, code: &str) -> Value {
-    assert_eq!(res.status(), status, "{:?}", res.text().await);
-    let ct = res
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or_default();
-    assert!(
-        ct.starts_with("application/problem+json"),
-        "content-type 应为 problem+json,实际 {ct}"
-    );
-    let body: Value = res.json().await.unwrap();
-    assert_eq!(body["code"].as_str(), Some(code), "{body}");
-    body
-}
 
 fn create_body(name: &str, base_url: &str, api_key: &str) -> Value {
     json!({

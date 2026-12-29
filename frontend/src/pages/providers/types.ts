@@ -1,5 +1,4 @@
-// 渠道页共用类型(原 Providers.tsx 导出的 ProviderDetail;Dashboard / Models
-// 页各自有本地行类型,不依赖这里)。
+// 渠道页共用类型(运营总览与渠道管理共用)。
 export interface ProviderDetail {
   id: string
   name: string
@@ -51,6 +50,8 @@ export interface ChannelCapacity {
   cooldown_until?: string | null
   cooldown_kind?: string
   credit_balance?: number | null
+  credit_blocked?: boolean
+  breaker_open?: boolean
   daily_token_budget: number
   monthly_token_budget: number
   used_today: number
@@ -153,10 +154,48 @@ export function matchesStatusFilter(p: ProviderDetail, filter: ChannelStatusFilt
 export const STATUS_FILTER_LABELS: Record<ChannelStatusFilter, string> = {
   all: '全部状态',
   enabled: '启用中',
-  disabled: '已禁用',
+  disabled: '已停用',
   cooling: '冷却中',
   healthy: '健康',
   degraded: '降级',
   unhealthy: '故障',
   unknown: '未测',
+}
+
+export const scheduleLabels = { ready: '正常调度', limited: '调度受限', cooling: '冷却中', disabled: '已停用', pending: '待确认' }
+export type Schedule = keyof typeof scheduleLabels
+
+export function schedule(p: ProviderDetail, c?: ChannelCapacity): { state: Schedule; reason: string } {
+  if (!p.is_active) return { state: 'disabled', reason: p.disabled_reason || '未参与调度' }
+  if (coolingDown(p)) return { state: 'cooling', reason: cooldownLabel(p.cooldown_kind) + ' · ' + fmtClock(p.cooldown_until) + ' 恢复' }
+  if (!p.models?.length && !Object.keys(p.model_mapping ?? {}).length) return { state: 'limited', reason: '未配置模型' }
+  if (!c) return { state: 'pending', reason: '暂无容量数据' }
+  if (c.credit_blocked) return { state: 'limited', reason: '积分不足' }
+  if (c.exhausted_until || c.quota?.exhausted) return { state: 'limited', reason: c.exhausted_reason || '额度耗尽' }
+  if (c.breaker_open) return { state: 'limited', reason: '熔断中' }
+  if (['unhealthy','down'].includes(p.health_status)) return { state: 'limited', reason: '健康异常' }
+  if (c.factor < 1) return { state: 'limited', reason: '容量降权 × ' + Number(c.factor.toFixed(2)) }
+  if (p.health_status === 'degraded') return { state: 'limited', reason: '健康降级' }
+  if (p.health_status !== 'healthy') return { state: 'pending', reason: '尚未探测' }
+  return { state: 'ready', reason: '' }
+}
+
+// remaining_ratio 还包含速率限制与本地预算，不能用它代替订阅余量。
+export function balance(c?: ChannelCapacity) {
+  const q = c?.quota
+  if (q?.remaining != null) {
+    const total = q.unit === '%' ? 100 : q.total
+    return { ratio: total && total > 0 ? q.remaining / total : null,
+      note: q.unit === '%' ? (q.reset_at ? fmtClock(q.reset_at) + ' 重置' : '订阅额度')
+        : fmtAmount(q.remaining) + (total ? ' / ' + fmtAmount(total) : '') + ' ' + (q.source === 'zcode' ? '额度' : q.unit === 'credits' ? '积分' : q.unit) }
+  }
+  if (c?.credit_balance != null) return { ratio: null, note: fmtAmount(c.credit_balance) + ' 积分' }
+  if (c?.usage_updated_at) {
+    const budgets = [
+      { total: c.daily_token_budget, used: c.used_today, note: '日预算' },
+      { total: c.monthly_token_budget, used: c.used_month, note: '月预算' },
+    ].filter(b => b.total > 0).map(b => ({ ratio: Math.max(0, 1 - b.used / b.total), note: b.note }))
+    if (budgets.length) return budgets.sort((a,b) => a.ratio - b.ratio)[0]
+  }
+  return { ratio: null, note: c ? '额度未上报' : '暂无数据' }
 }

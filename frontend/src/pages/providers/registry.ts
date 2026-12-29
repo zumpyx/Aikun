@@ -180,17 +180,42 @@ export const DEEPSEEK: BuiltinDef = {
   balance_url: 'https://api.deepseek.com/user/balance',
 }
 
-/** 已支持的内置应用:每个一页区块,顺序即页面顺序。 */
 export const BUILTINS: readonly BuiltinDef[] = [ZCODE_CN, MINIMAX_CN, KIMI_CN, WORKBUDDY_CN, QODER_CN, GROK_BUILD, DEEPSEEK]
+
+// 国际 API Key 走官方协议，独立于应用登录和账号活动。OpenAI 与 Anthropic 分别使用各自的根地址。
+export const INTERNATIONAL: readonly BuiltinDef[] = [
+  {
+    id: 'zai-plan', kind: 'zai-plan', label: 'Z.ai Coding Plan', name: 'Z.ai Coding Plan · 国际',
+    website_url: 'https://z.ai', docs_url: 'https://docs.z.ai/devpack/tool/others',
+    protocols: ['openai', 'anthropic'], default_protocol: 'openai',
+    openai_base_url: 'https://api.z.ai/api/coding/paas/v4',
+    anthropic_base_url: 'https://api.z.ai/api/anthropic',
+    keyPlaceholder: 'Z.ai Coding Plan API Key',
+    hint: '使用国际站 Coding Plan 专用地址与 API Key。仅用于套餐允许的工具，额度请在 Z.ai 控制台查看。',
+  },
+  {
+    id: 'minimax-intl', kind: 'generic', label: 'MiniMax 国际 API', name: 'MiniMax · 国际',
+    website_url: 'https://platform.minimax.io', docs_url: 'https://platform.minimax.io/docs/guides/text-generation',
+    protocols: ['openai', 'anthropic', 'responses'], default_protocol: 'openai',
+    openai_base_url: 'https://api.minimax.io/v1', anthropic_base_url: 'https://api.minimax.io/anthropic',
+    keyPlaceholder: 'MiniMax API Key 或 M Plan Subscription Key',
+    hint: '国际站默认区域。按密钥类型使用 M Plan 订阅或按量计费，请确认所选模型与密钥匹配。',
+  },
+  {
+    id: 'tokenhub-intl', kind: 'generic', label: '腾讯云 TokenHub 国际', name: 'TokenHub · 新加坡',
+    website_url: 'https://www.tencentcloud.com', docs_url: 'https://www-sg.tencentcloud.com/zh/document/product/1300/79733',
+    protocols: ['openai'], default_protocol: 'openai',
+    openai_base_url: 'https://tokenhub-intl.tencentcloudmaas.com/v1', anthropic_base_url: '',
+    keyPlaceholder: 'TokenHub 标准 API Key',
+    hint: '新加坡标准 API 按量计费，独立于 WorkBuddy 个人积分。此处不支持 WorkBuddy 登录凭证或 Token Plan 密钥。',
+  },
+]
 
 /** 凭证由网关托管的订阅类型:渠道 api_key 存的是 OAuth refresh token,access token
  * 由网关按需换发。refresh token 每次换发都轮换——表单里不能拿用户粘贴的那份去
  * 换发。新建时不预填模型;建好后在详情里拉取,或手动填写。 */
 export const OAUTH_MANAGED_KINDS: readonly string[] = ['grok-build', 'kimi-code', 'minimax-code', 'workbuddy', 'qoder']
 export const isOAuthManaged = (kind?: string | null) => OAUTH_MANAGED_KINDS.includes((kind ?? '').trim())
-
-/** 待接入的内置应用。国内 WorkBuddy / Qoder 已开放，这里先留空。 */
-export const COMING_SOON: readonly { id: string; label: string }[] = []
 
 /** 通用表单的常用地址:点一下填好协议 / Base URL / 名称,字段仍可改。 */
 export interface QuickFill {
@@ -246,6 +271,18 @@ export const isCnKimi = (p: ProviderDetail) =>
 const isLegacyDeepSeek = (p: ProviderDetail) =>
   norm(p.openai_base_url) === DEEPSEEK.openai_base_url && !norm(p.anthropic_base_url)
 
+// 已接入的通用渠道只有两个根地址都匹配时才显示预设名称，避免混合地址被误标。
+function internationalApi(p: ProviderDetail) {
+  const kind = p.channel_kind || 'generic'
+  return INTERNATIONAL.find(d => d.kind === kind &&
+    norm(d.openai_base_url) === norm(p.openai_base_url) && norm(d.anthropic_base_url) === norm(p.anthropic_base_url))
+}
+
+export function channelIconKind(p: ProviderDetail) {
+  if (!p.channel_kind || p.channel_kind === 'generic') return internationalApi(p)?.id ?? (isLegacyDeepSeek(p) ? 'deepseek' : 'generic')
+  return p.channel_kind
+}
+
 export type SectionId = 'zcode-cn' | 'minimax-code-cn' | 'kimi-code-cn' | 'workbuddy' | 'qoder' | 'grok-build' | 'deepseek' | 'other' | 'custom'
 
 /** 渠道归属的区块。每个渠道必有归属——旧实现里 WorkBuddy / Qoder、未带国内
@@ -269,7 +306,7 @@ export function sectionOf(p: ProviderDetail): SectionId {
 /** 列表里的类型标签。 */
 export function typeLabel(p: ProviderDetail): string {
   const kind = (p.channel_kind ?? '').trim()
-  if (!kind || kind === 'generic') return '自定义'
+  if (!kind || kind === 'generic') return internationalApi(p)?.label ?? (isLegacyDeepSeek(p) ? 'DeepSeek' : '自定义')
   if (kind === 'deepseek') return 'DeepSeek'
   if (kind === 'zcode') return isDomestic(p) ? 'ZCode 国内' : 'ZCode 国际'
   if (kind === 'minimax-code') return isCnMiniMax(p) ? 'MiniMax Code 国内' : 'MiniMax Code 国际'
@@ -284,5 +321,5 @@ export function typeLabel(p: ProviderDetail): string {
 
 /** 编辑渠道时用哪个内置定义(没有专属定义的返回 null = 按通用表单编辑)。 */
 export function builtinDefFor(p: ProviderDetail): BuiltinDef | null {
-  return BUILTINS.find((d) => d.id === sectionOf(p)) ?? null
+  return internationalApi(p) ?? BUILTINS.find((d) => d.id === sectionOf(p)) ?? null
 }

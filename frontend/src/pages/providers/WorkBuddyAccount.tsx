@@ -596,7 +596,7 @@ function Tasks({ tasks }: { tasks: Info }) {
   )
 }
 
-export function WorkBuddyAccountPanel({ id }: { id: string }) {
+export function WorkBuddyAccountPanel({ id, onUpdated }: { id: string; onUpdated: () => void }) {
   const cached = readAccountCache('workbuddy', id)
   const [info, setInfo] = useState<Info | null>(cached)
   const [loading, setLoading] = useState(!cached)
@@ -643,15 +643,17 @@ export function WorkBuddyAccountPanel({ id }: { id: string }) {
     }
   }, [id])
 
-  const refresh = async (): Promise<boolean> => {
+  const refresh = async (afterClaim = false): Promise<boolean> => {
+    if (!afterClaim) setResult(null)
     setBusy('refresh')
     try {
       const r = await api<Info>('POST', `/api/providers/${id}/workbuddy/account-info`, undefined, 60000)
       if (r.ok && hasData(r.data)) {
         apply(r.data)
+        onUpdated()
         return true
       }
-      setResult({ title: '刷新账号信息', steps: [{ label: '账号信息', ok: false, text: errMsg(r) }] })
+      setResult(prev => ({ title: prev?.title || '更新账号与额度', steps: [...(prev?.steps ?? []), { label: '账号信息', ok: false, text: errMsg(r) }] }))
       return false
     } finally {
       setBusy(null)
@@ -675,7 +677,7 @@ export function WorkBuddyAccountPanel({ id }: { id: string }) {
         title: kind === 'benefits' ? '签到与旅行' : '成长任务',
         steps: steps.length > 0 ? steps : [{ label: '请求', ok: true, text: '上游没有返回步骤结果' }],
       })
-      await refresh()
+      await refresh(true)
     } finally {
       setBusy(null)
     }
@@ -694,7 +696,6 @@ export function WorkBuddyAccountPanel({ id }: { id: string }) {
   return (
     <section className="space-y-3">
       <SectionHeader
-        title="账号与活动"
         meta={info && (
           <>
             <span title="后台自动刷新">更新于 {fmtClock(fetchedAt) || '—'}</span>
@@ -718,19 +719,20 @@ export function WorkBuddyAccountPanel({ id }: { id: string }) {
               </>
             )}
             <Button size="sm" variant="outline" disabled={working} onClick={() => void refresh()}>
-              {busy === 'refresh' ? '刷新中…' : '刷新'}
+              {busy === 'refresh' ? '刷新中…' : '更新账号与额度'}
             </Button>
           </>
         )}
       />
 
+      {result && <OperationResult title={result.title} steps={result.steps} onClose={() => setResult(null)} />}
       {loading ? (
         <PanelSkeleton />
       ) : !info ? (
         <PanelEmpty
           title="还没有账号信息"
-          text="后台会自动拉取,也可以现在刷新。"
-          action={<Button size="sm" disabled={working} onClick={() => void refresh()}>{busy === 'refresh' ? '刷新中…' : '立即刷新'}</Button>}
+          text="后台会定期更新，也可以现在获取。"
+          action={<Button size="sm" disabled={working} onClick={() => void refresh()}>{busy === 'refresh' ? '刷新中…' : '更新账号与额度'}</Button>}
         />
       ) : !personal ? (
         <p className="rounded-lg border border-dashed p-4 text-xs leading-relaxed text-muted-foreground">
@@ -738,7 +740,6 @@ export function WorkBuddyAccountPanel({ id }: { id: string }) {
         </p>
       ) : (
         <div className="space-y-3">
-          {result && <OperationResult title={result.title} steps={result.steps} onClose={() => setResult(null)} />}
           <Credits info={info} />
           {(checkin || checkinError || streak || streakError) && (
             <div className="grid gap-3 sm:grid-cols-2">

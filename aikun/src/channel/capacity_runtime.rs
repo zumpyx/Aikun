@@ -100,7 +100,12 @@ async fn account_refresh_loop(
         if state.shutdown.is_cancelled() {
             break;
         }
-        match state.store.channels.list_providers("", None, 1000, 0).await {
+        match state
+            .store
+            .channels
+            .list_providers("", None, i64::MAX, 0)
+            .await
+        {
             Ok((_, providers)) => {
                 let seen: HashSet<String> = providers.iter().map(|p| p.id.clone()).collect();
                 book.retain(|id, _| seen.contains(id));
@@ -192,7 +197,7 @@ struct RefreshBook {
 fn is_refreshable(kind: &str) -> bool {
     matches!(
         kind.trim(),
-        "zcode" | "minimax-code" | "workbuddy" | "qoder" | "kimi-code" | "grok"
+        "zcode" | "minimax-code" | "workbuddy" | "qoder" | "kimi-code" | "grok-build" | "grok"
     )
 }
 
@@ -265,7 +270,9 @@ async fn refresh_one_account_info(
         "workbuddy" => crate::channel::workbuddy::refresh_account_info(state, &p.id).await,
         "qoder" => crate::channel::qoder::refresh_account_info(state, &p.id).await,
         "kimi-code" => crate::channel::kimi_code::refresh_account_info(state, &p.id).await,
-        "grok" => crate::channel::grok_build::refresh_account_info(state, &p.id).await,
+        "grok-build" | "grok" => {
+            crate::channel::grok_build::refresh_account_info(state, &p.id).await
+        }
         _ => false,
     }
 }
@@ -292,7 +299,14 @@ pub async fn sync_once(state: &AppState) -> Result<(), String> {
         )
         .await
         .map_err(|e| e.to_string())?;
+    let (_, providers) = state
+        .store
+        .channels
+        .list_providers("", None, i64::MAX, 0)
+        .await
+        .map_err(|e| e.to_string())?;
     capacity::sync_usage(
+        providers.iter().map(|p| p.id.as_str()),
         rows.into_iter()
             .map(|r| capacity::UsageRow {
                 provider_id: r.provider_id,
@@ -306,12 +320,6 @@ pub async fn sync_once(state: &AppState) -> Result<(), String> {
         now,
     );
 
-    let (_, providers) = state
-        .store
-        .channels
-        .list_providers("", None, 1000, 0)
-        .await
-        .map_err(|e| e.to_string())?;
     for p in &providers {
         observe_stored_snapshot(state, p).await;
     }
@@ -327,18 +335,18 @@ async fn observe_stored_snapshot(state: &AppState, p: &Provider) {
         if let Ok(Some(row)) = state.store.channels.find_zcode_account(&p.id).await
             && let Ok(v) = serde_json::from_str::<serde_json::Value>(&row.info)
         {
-            capacity::observe_account_info(&p.id, "zcode", &v);
+            capacity::restore_account_info(&p.id, "zcode", &v, &row.fetched_at);
         }
         return;
     }
     if !matches!(
         kind,
-        "minimax-code" | "workbuddy" | "qoder" | "kimi-code" | "grok"
+        "minimax-code" | "workbuddy" | "qoder" | "kimi-code" | "grok-build" | "grok"
     ) {
         return;
     }
     if let Ok(Some(row)) = state.store.channels.find_account_info(&p.id).await {
-        capacity::observe_account_info(&p.id, kind, &row.payload);
+        capacity::restore_account_info(&p.id, kind, &row.payload, &row.fetched_at);
     }
 }
 
@@ -416,6 +424,7 @@ mod tests {
             "workbuddy",
             "qoder",
             "kimi-code",
+            "grok-build",
             "grok",
         ] {
             assert!(is_refreshable(k));

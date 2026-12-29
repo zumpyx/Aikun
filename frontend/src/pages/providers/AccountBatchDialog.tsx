@@ -101,6 +101,7 @@ export function AccountBatchDialog({ def, onOpenChange, onOnlineLogin }: {
       }
       onOpenChange(false)
       void qc.invalidateQueries({ queryKey: ['channels'] })
+      void qc.invalidateQueries({ queryKey: ['channel-capacity'] })
       void qc.invalidateQueries({ queryKey: ['providers'] })
     } finally {
       setBusy(false)

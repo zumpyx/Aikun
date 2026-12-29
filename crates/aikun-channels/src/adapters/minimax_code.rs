@@ -83,24 +83,3 @@ impl ChannelAdapter for MiniMaxCodeAdapter {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// 注册表:类型合法、归入反代应用;凭证托管(行内 api_key 是 refresh token,
-    /// 管理面据此禁复制、不在表单里换发),但不是「一律直连」——走渠道代理。
-    #[test]
-    fn registry_kind_is_oauth_managed() {
-        let reg = crate::registry();
-        assert!(reg.is_valid_kind(KIND));
-        assert_eq!(reg.resolve(KIND).kind(), KIND);
-        assert!(reg.proxy_kinds().contains(&KIND));
-        assert!(reg.resolve(KIND).oauth_managed(), "凭证托管渠道");
-        assert!(
-            !reg.resolve("generic").oauth_managed(),
-            "其余类型默认不托管"
-        );
-        assert!(!reg.resolve(KIND).force_direct(), "走渠道代理");
-    }
-}

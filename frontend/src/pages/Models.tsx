@@ -1,7 +1,8 @@
+import { QueryFailure } from '@/lib/pagination'
 // 模型列表:/v1/models + admin 渠道健康矩阵(models.js 迁移)
 import { useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { api, type Page } from '@/lib/api'
+import { api, readData, readAll } from '@/lib/api'
 import { fmtPrice } from '@/lib/utils'
 import { onPageMuted } from '@/lib/ui'
 import { useAuth } from '@/lib/auth'
@@ -88,28 +89,25 @@ export default function Models() {
   const [progress, setProgress] = useState('')
   const models = useQuery({
     queryKey: ['v1-models'],
-    queryFn: async () => ((await api<{ data?: { id: string; owned_by: string }[] }>('GET', '/v1/models')).data.data ?? []),
+    queryFn: async () => ((await readData<{ data?: { id: string; owned_by: string }[] }>('/v1/models')).data ?? []),
     refetchInterval: 60_000,
   })
   const providers = useQuery({
     queryKey: ['providers'],
-    queryFn: async () => (await api<Page<ProviderRow>>('GET', '/api/providers')).data.items ?? [],
+    queryFn: async () => readAll<ProviderRow>('/api/providers'),
     enabled: isAdmin,
     refetchInterval: 30_000,
   })
   const health = useQuery({
     queryKey: ['model-health'],
-    queryFn: async () => (await api<Page<HealthRow>>('GET', '/api/model-health')).data.items ?? [],
+    queryFn: async () => readAll<HealthRow>('/api/model-health'),
     enabled: isAdmin,
     // 后台每 30 分钟实测一轮;页面打开期间定时拉取,测完不用刷新页面
     refetchInterval: 30_000,
   })
   const prices = useQuery({
     queryKey: ['model-prices'],
-    queryFn: async () => {
-      const page = await api<Page<PriceRow>>('GET', '/api/models/prices?limit=500&offset=0')
-      return page.data.items ?? []
-    },
+    queryFn: () => readAll<PriceRow>('/api/models/prices'),
     enabled: isAdmin,
   })
 
@@ -123,10 +121,10 @@ export default function Models() {
     setTesting(true)
     let done = 0
     let failed = 0
-    const queue = [...jobs]
+    let next = 0
     const worker = async () => {
       for (;;) {
-        const job = queue.shift()
+        const job = jobs[next++]
         if (!job) return
         const r = await api<{ ok?: boolean }>(
           'POST',
@@ -156,8 +154,9 @@ export default function Models() {
 
   const data = models.data ?? []
   if (models.isLoading) return <div className="py-10 text-center text-sm text-muted-foreground">加载中...</div>
-  if (!models.data) return <div className="py-10 text-center text-sm text-muted-foreground">加载失败</div>
+  if (!models.data) return <QueryFailure query={models} />
 
+  if (isAdmin && providers.error && !providers.data) return <QueryFailure query={providers} />
   if (!isAdmin || !providers.data) {
     return (
       <div className="space-y-4">
@@ -200,6 +199,9 @@ export default function Models() {
 
   return (
     <div className="space-y-4">
+      <QueryFailure query={providers} />
+      <QueryFailure query={health} />
+      <QueryFailure query={prices} />
       <div className="flex items-start justify-between gap-3">
         <h2 className="text-xl font-bold">模型列表</h2>
         <Button type="button" size="sm" disabled={testing} onClick={() => void testAll()}>

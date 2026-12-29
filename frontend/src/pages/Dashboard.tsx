@@ -1,3 +1,4 @@
+import { QueryFailure } from '@/lib/pagination'
 // 面板(管理员的运营总览):一眼回答四个问题——现在怎么样(今日关键指标,和昨日同一
 // 时刻对比)、有什么要处理(渠道异常与额度告警)、流量怎么走(今日分时、近 30 天趋势)、
 // 用在哪(各渠道表现、模型分布、失败分布)。数字来自 GET /api/usage-stats 的 overview
@@ -6,7 +7,7 @@
 import { useEffect, useState, type ReactNode } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { AlertTriangle, CheckCircle2 } from 'lucide-react'
-import { api, errMsg, type Page } from '@/lib/api'
+import { api, readData, errMsg, type Page } from '@/lib/api'
 import { cn, fmtCost, fmtNum } from '@/lib/utils'
 import { DAY_NOTE, onPageMuted, useWidth } from '@/lib/ui'
 import { Button } from '@/components/ui/button'
@@ -14,10 +15,11 @@ import { Input } from '@/components/ui/input'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { sonnerToast } from '@/lib/toast'
 import { useAuth } from '@/lib/auth'
-import {
-  type ChannelCapacity, type ProviderDetail, cooldownLabel, cooldownLeftSecs, coolingDown,
-  fmtAmount, fmtClock, fmtDuration,
-} from './providers/types'
+import { useNavigate, Link } from 'react-router-dom'
+import { ArrowRight, RefreshCw } from 'lucide-react'
+import { fmtClock, fmtAmount, schedule, scheduleLabels, type Schedule } from './providers/types'
+import { useChannels } from './providers/useChannels'
+import { ChannelTable } from './providers/ChannelTable'
 
 // ---- 数据形状(GET /api/usage-stats) ----
 
@@ -78,19 +80,6 @@ function pctChange(now: number, before: number): number | null {
 const fmtLatency = (ms: number) => (ms >= 1000 ? `${(ms / 1000).toFixed(1)} s` : `${Math.round(ms)} ms`)
 const fmtPct = (v: number, digits = 0) => `${v.toFixed(digits)}%`
 
-/** 渠道当前归到用户看得懂的状态(颜色之外也有文字)。 */
-function channelState(p: ProviderDetail): { tone: Tone; label: string } {
-  if (!p.is_active) return { tone: 'bad', label: '已禁用' }
-  if (coolingDown(p)) return { tone: 'warn', label: '冷却中' }
-  switch ((p.health_status ?? '').toLowerCase()) {
-    case 'healthy': return { tone: 'ok', label: '正常' }
-    case 'degraded': return { tone: 'warn', label: '降级' }
-    case 'down':
-    case 'unhealthy': return { tone: 'bad', label: '故障' }
-    default: return { tone: 'muted', label: '未测' }
-  }
-}
-
 function statusLabel(code: number): string {
   if (code === 429) return '限流'
   if (code === 401 || code === 403) return '鉴权失败'
@@ -122,22 +111,67 @@ function Delta({ pct, upIsGood }: { pct: number | null; upIsGood: boolean }) {
   )
 }
 
-function Kpi({ label, tip, value, delta, note }: {
+function Kpi({ label, tip, value, delta, note, series, color }: {
   label: string
-  /** 标签的悬停说明(比如日期口径),不占版面 */
   tip?: string
   value: ReactNode
   delta: ReactNode
   note?: ReactNode
+  series?: (number | null | undefined)[]
+  color?: string
 }) {
-  return (
-    <div className="min-w-0 bg-card px-3 py-3 md:px-4">
-      <div className="truncate text-xs text-muted-foreground" title={tip}>{label}</div>
-      <div className="mt-1.5 truncate text-2xl font-semibold leading-none tabular-nums" title={typeof value === 'string' ? value : undefined}>{value}</div>
-      <div className="mt-2 text-xs leading-relaxed">{delta}</div>
-      <div className="mt-1 text-xs leading-relaxed text-muted-foreground">{note}</div>
+  const points = series?.slice(-14) ?? []
+  const min = Math.min(...points.map(v => v ?? Infinity))
+  const max = Math.max(...points.map(v => v ?? -Infinity))
+  return <div className="surface min-w-0 p-4 xl:p-5">
+    <div className="text-[13px] font-medium text-slate-500" title={tip}>{label}</div>
+    <div className="my-2 flex flex-wrap items-center justify-between gap-1">
+      <strong className="text-[25px] font-semibold tracking-tight tabular-nums" title={typeof value === 'string' ? value : undefined}>{value}</strong>
+      {points.length > 1 && max >= min && <svg className="hidden w-[35%] sm:block" viewBox="0 0 94 34" role="img" aria-label={label + '近两周趋势'}>
+        <title>最近 {points.length} 天趋势</title>
+        <path fill="none" stroke={color} strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.3"
+          d={points.map((v,i) => v == null ? '' : (points[i-1] == null ? 'M' : 'L') + (2 + 90*i/(points.length-1)) + ',' + (max === min ? 17 : 30 - (v-min)*26/(max-min))).join(' ')}/>
+      </svg>}
     </div>
-  )
+    <div className="text-xs leading-5">{delta}</div>
+    <div className="subtle">{note}</div>
+  </div>
+}
+
+function ScheduleSummary({ counts }: { counts: Record<Schedule,number> }) {
+  const colors = { ready:'#10b981', limited:'#f59e0b', cooling:'#38bdf8', disabled:'#cbd5e1', pending:'#8b5cf6' }
+  const total = Object.values(counts).reduce((a,b) => a+b, 0)
+  let end = 0
+  const keys = Object.keys(colors) as Schedule[]
+  const segments = keys.filter(k => counts[k]).map(k => {
+    const start = end
+    end += 100 * counts[k] / total
+    return colors[k] + ' ' + start + '% ' + end + '%'
+  })
+  return <aside className="surface p-5">
+    <h3 className="font-semibold">调度分布</h3>
+    <div className="my-5 flex flex-wrap items-center justify-around gap-6 min-[1150px]:flex-col">
+      <div style={{ background: total ? 'conic-gradient(' + segments.join(',') + ')' : '#f1f5f9' }} className="size-40 rounded-full p-[16px]">
+        <div className="grid size-full place-content-center rounded-full bg-white text-center">
+          <b className="text-3xl font-semibold">{total}</b><span className="subtle">全部渠道</span>
+        </div>
+      </div>
+      <div className="w-full min-w-36 space-y-3 sm:w-52 min-[1150px]:w-full">
+        {keys.map(k => <div className="flex items-center gap-2.5 text-[13px] text-slate-600" key={k}>
+          <i className="size-2.5 rounded-full" style={{background:colors[k]}}/>{scheduleLabels[k]}
+          <b className="ml-auto font-semibold tabular-nums text-slate-900">{counts[k]}</b>
+          <span className="w-10 text-right tabular-nums text-slate-500">{total ? Math.round(counts[k]*100/total)+'%' : '—'}</span>
+        </div>)}
+      </div>
+    </div>
+    <p className="subtle border-t pt-3">实际选路还取决于请求模型、渠道优先级与会话亲和策略。</p>
+  </aside>
+}
+
+function localHour(hour: number, now: Date) {
+  const slot = new Date(now)
+  slot.setUTCHours(hour, 0, 0, 0)
+  return slot.toLocaleTimeString('zh-CN', {hour: '2-digit', minute: '2-digit', hourCycle: 'h23'})
 }
 
 /** 今日分时:24 根柱子,小时按浏览器本地时间标(数据是 UTC 小时),当前小时高亮。 */
@@ -151,15 +185,13 @@ function HourlyChart({ hourly, now }: { hourly: HourItem[]; now: Date }) {
   const PR = 8
   const iw = W - PL - PR
   const ih = H - PT - PB
-  const offset = Math.round(-now.getTimezoneOffset() / 60)
-  const localHour = (utcHour: number) => (utcHour + offset + 24) % 24
   const byUtc = new Map(hourly.map((h) => [h.hour, h]))
   const current = now.getUTCHours()
   const slots = Array.from({ length: 24 }, (_, h) => ({ h, ...(byUtc.get(h) ?? { requests: 0, tokens: 0, failures: 0 }) }))
   const max = Math.max(1, ...slots.map((s) => s.requests))
   const bw = iw / slots.length
   if (hourly.length === 0) return <div className="py-10 text-center text-sm text-muted-foreground">今天还没有请求</div>
-  const labelEvery = W < 480 ? 6 : 3
+  const labelEvery = W < 400 ? 8 : W < 600 ? 6 : 3
   return (
     <div ref={ref}>
     <svg viewBox={`0 0 ${W} ${H}`} className="block w-full" role="img" aria-label="今日分时请求量">
@@ -185,14 +217,14 @@ function HourlyChart({ hourly, now }: { hourly: HourItem[]; now: Date }) {
             rx={2}
             fill={s.h === current ? '#4f46e5' : '#a5b4fc'}
           >
-            <title>{`${String(localHour(s.h)).padStart(2, '0')}:00 · 请求 ${fmtNum(s.requests)} · Token ${fmtAmount(s.tokens)} · 失败 ${fmtNum(s.failures)}`}</title>
+            <title>{`${localHour(s.h, now)} · 请求 ${fmtNum(s.requests)} · Token ${fmtAmount(s.tokens)} · 失败 ${fmtNum(s.failures)}`}</title>
           </rect>
         )
       })}
       {slots.map((s, i) => (
         i % labelEvery === 0 ? (
           <text key={s.h} x={(PL + i * bw + bw / 2).toFixed(1)} y={H - 6} textAnchor="middle" fontSize={12} fill="#475569">
-            {String(localHour(s.h)).padStart(2, '0')}
+            {localHour(s.h, now)}
           </text>
         ) : null
       ))}
@@ -360,7 +392,7 @@ function CacheCard() {
   const qc = useQueryClient()
   const q = useQuery({
     queryKey: ['cache'],
-    queryFn: async () => (await api<CacheStatus>('GET', '/api/cache')).data,
+    queryFn: async () => await readData<CacheStatus>('/api/cache'),
     refetchInterval: 5000,
   })
   const [mode, setMode] = useState('off')
@@ -437,62 +469,36 @@ function AdminOverview() {
     return () => window.clearInterval(t)
   }, [])
 
-  const providers = useQuery({
-    queryKey: ['dashboard', 'providers'],
-    queryFn: async () => (await api<Page<ProviderDetail>>('GET', '/api/providers')).data.items ?? [],
-    refetchInterval: 15_000,
-  })
-  const capacity = useQuery({
-    queryKey: ['channel-capacity'],
-    queryFn: async () => (await api<{ items: ChannelCapacity[] }>('GET', '/api/channels/capacity')).data.items ?? [],
-    refetchInterval: 15_000,
-  })
+  const { list: providers, capacity, capMap, counts: scheduleCounts, allRows: pData } = useChannels()
+  const navigate = useNavigate()
+  const [analysis, setAnalysis] = useState(false)
   const counts = useQuery({
     queryKey: ['dashboard', 'global-stats'],
-    queryFn: async () => (await api<GlobalStats>('GET', '/api/system/stats')).data,
+    queryFn: async () => await readData<GlobalStats>('/api/system/stats'),
     refetchInterval: 60_000,
   })
   const usage = useQuery({
     queryKey: ['dashboard', 'usage'],
-    queryFn: async () => (await api<UsageStats>('GET', '/api/usage-stats')).data,
+    queryFn: async () => await readData<UsageStats>('/api/usage-stats'),
     refetchInterval: 30_000,
   })
   const refreshAll = () => {
+    void counts.refetch()
     void usage.refetch()
     void providers.refetch()
     void capacity.refetch()
   }
 
-  const pData = providers.data ?? []
-  const capData = capacity.data ?? []
   const u = usage.data
   const o = u?.overview ?? null
   const byId = new Map(pData.map((p) => [p.id, p]))
-  const nameOf = (id: string) => byId.get(id)?.name ?? '已删除的渠道'
-  const states = pData.map((p) => channelState(p))
-  const count = (label: string) => states.filter((s) => s.label === label).length
-
-  // 需要关注:渠道状态异常 → 额度 / 积分告警 → 近 24 小时失败率偏高
+  const nameOf = (id: string) => byId.get(id)?.name ?? '未知渠道 · ' + id.slice(0, 8)
   const alerts: AlertItem[] = []
   for (const p of pData) {
-    const s = channelState(p)
-    if (s.label === '已禁用') {
-      alerts.push({ key: `off-${p.id}`, tone: 'bad', title: `${p.name} 已禁用`, detail: p.disabled_reason ?? '' })
-    } else if (s.label === '冷却中') {
-      alerts.push({ key: `cool-${p.id}`, tone: 'warn', title: `${p.name} 冷却中`, detail: `${cooldownLabel(p.cooldown_kind)} · 剩余 ${fmtDuration(cooldownLeftSecs(p, now.getTime()))}` })
-    } else if (s.label !== '正常' && s.label !== '未测') {
-      alerts.push({ key: `health-${p.id}`, tone: s.tone, title: `${p.name} ${s.label}`, detail: p.consecutive_failures ? `连续失败 ${p.consecutive_failures} 次` : '' })
-    }
-  }
-  for (const c of capData) {
-    if (!c.is_active) continue
-    const name = c.name || nameOf(c.provider_id)
-    if (c.exhausted_until) {
-      alerts.push({ key: `exh-${c.provider_id}`, tone: 'warn', title: `${name} 额度已耗尽`, detail: `预计 ${fmtClock(c.exhausted_until)} 恢复` })
-    } else if (c.remaining_ratio != null && c.remaining_ratio < 0.15) {
-      alerts.push({ key: `low-${c.provider_id}`, tone: 'warn', title: `${name} 额度只余 ${fmtPct(c.remaining_ratio * 100)}`, detail: c.eta_secs != null ? `按当前用量约 ${fmtDuration(c.eta_secs)}耗尽` : '' })
-    } else if (c.credit_balance != null && c.credit_balance < 100) {
-      alerts.push({ key: `credit-${c.provider_id}`, tone: 'bad', title: `${name} 积分余额 ${fmtNum(Math.floor(c.credit_balance))}`, detail: '低于 100,已停止选路' })
+    const c = capMap.get(p.id)
+    const { state, reason } = schedule(p,c)
+    if (state === 'limited' || state === 'cooling' || (state === 'disabled' && p.disabled_reason)) {
+      alerts.push({ key: p.id, tone: state === 'limited' ? 'bad' : 'warn', title: p.name + ' · ' + scheduleLabels[state], detail: reason })
     }
   }
   for (const ch of o?.channels ?? []) {
@@ -514,23 +520,32 @@ function AdminOverview() {
 
   return (
     <div className="space-y-5">
-      <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
-        <h2 className="text-xl font-bold">运营总览</h2>
-        <div className={cn('flex items-center gap-3 text-xs', onPageMuted)}>
-          {u && <span>更新于 {fmtClock(new Date(usage.dataUpdatedAt).toISOString())}</span>}
-          <Button size="sm" variant="outline" disabled={usage.isFetching} onClick={refreshAll}>{usage.isFetching ? '刷新中…' : '刷新'}</Button>
+      <QueryFailure query={providers} />
+      <QueryFailure query={usage} />
+      <QueryFailure query={capacity} />
+      <QueryFailure query={counts} />
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div><h2 className="page-title">运营总览</h2>
+          <p className="mt-1.5 text-[13px] text-slate-500">今日用量按 UTC 统计 {u && ' · 更新于 ' + fmtClock(new Date(usage.dataUpdatedAt).toISOString())}</p>
+        </div>
+        <div className="flex items-center gap-2">
+          <div className="flex rounded-xl border bg-white p-1 text-[13px]">
+            {['订阅概览','流量分析'].map((t,i) => <button key={t} aria-pressed={analysis === !!i} onClick={() => setAnalysis(!!i)}
+              className="rounded-lg px-4 py-1.5 font-medium text-slate-500 aria-pressed:bg-indigo-50 aria-pressed:text-indigo-700">{t}</button>)}
+          </div>
+          <Button variant="outline" size="icon" title="重新读取总览数据" aria-label="重新读取总览数据" disabled={usage.isFetching} onClick={refreshAll}><RefreshCw className={usage.isFetching ? 'animate-spin' : ''}/></Button>
         </div>
       </div>
 
-      <div className="grid grid-cols-2 gap-px overflow-hidden rounded-lg border border-border bg-border md:grid-cols-3 xl:grid-cols-6">
+      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4 xl:gap-4">
         <Kpi
-          label="今日请求" tip={DAY_NOTE}
+          label="今日请求" series={u?.daily.map(d => d.requests)} color="#6254ef" tip={DAY_NOTE}
           value={t ? fmtNum(t.requests) : '…'}
           delta={t && y ? <Delta pct={pctChange(t.requests, y.requests)} upIsGood /> : '…'}
           note={u ? `近 7 天 ${fmtAmount(u.week.requests)}` : '…'}
         />
         <Kpi
-          label="成功率" tip={DAY_NOTE}
+          label="请求成功率" series={u?.daily.map(d => d.success_rate)} color="#10b981" tip={DAY_NOTE}
           value={t && hasToday ? fmtPct(t.success_rate, 1) : '—'}
           delta={
             t && y ? (
@@ -549,11 +564,35 @@ function AdminOverview() {
           note={t ? `失败 ${fmtNum(t.failures)} 次` : '…'}
         />
         <Kpi
-          label="Tokens" tip={DAY_NOTE}
+          label="今日 Token" series={u?.daily.map(d => d.tokens)} color="#3182ee" tip={DAY_NOTE}
           value={t ? fmtAmount(t.tokens) : '…'}
           delta={t && y ? <Delta pct={pctChange(t.tokens, y.tokens)} upIsGood /> : '…'}
           note={cachePct == null ? '还没有缓存命中数据' : `缓存命中 ${fmtPct(cachePct, 1)}`}
         />
+        <Kpi
+          label="平均延迟" series={u?.daily.map(d => d.avg_latency_ms)} color="#f59e0b" tip={`${DAY_NOTE};只算成功的请求`}
+          value={t && hasToday && t.requests > t.failures ? fmtLatency(t.avg_latency_ms) : '—'}
+          delta={t && y && y.requests > y.failures && t.requests > t.failures ? <Delta pct={pctChange(t.avg_latency_ms, y.avg_latency_ms)} upIsGood={false} /> : <span className="text-muted-foreground">—</span>}
+          note={o ? `峰值 ${fmtNum(o.peak_rpm)} 次/分` : '…'}
+        />
+      </div>
+
+      {!analysis ? <>
+        <div className="grid items-start gap-4 min-[1150px]:grid-cols-[minmax(0,1fr)_250px] 2xl:grid-cols-[minmax(0,1fr)_285px]">
+          <section className="surface min-w-0 overflow-hidden">
+            <div className="flex items-center justify-between gap-2 px-5 py-4">
+              <h3 className="font-semibold">订阅与用量</h3>
+              <Link to="/providers" className="flex items-center gap-1 text-[13px] font-medium text-indigo-600">管理渠道 <ArrowRight size={14}/></Link>
+            </div>
+            {pData.length ? <div className="max-h-[490px] overflow-y-auto sm:max-h-[570px]">
+              <ChannelTable rows={pData} capMap={capMap} onDetail={p => navigate('/providers?channel=' + encodeURIComponent(p.id))}/>
+            </div> : <p className="p-10 text-center text-sm text-slate-500">{providers.isLoading ? '读取中…' : '暂无渠道'}</p>}
+          </section>
+          <ScheduleSummary counts={scheduleCounts}/>
+        </div>
+        {alerts.length > 0 && <NeedAttention items={alerts} summary="调度异常与近期高失败率"/>}
+      </> : <>
+      <div className="grid grid-cols-2 gap-4">
         <Kpi
           label="消费" tip={DAY_NOTE}
           value={t ? `¥${fmtCost(t.cost)}` : '…'}
@@ -566,24 +605,12 @@ function AdminOverview() {
           delta={t && y ? <Delta pct={pctChange(t.active_users, y.active_users)} upIsGood /> : '…'}
           note={counts.data ? `共 ${fmtNum(counts.data.users)} 个用户` : '…'}
         />
-        <Kpi
-          label="平均延迟" tip={`${DAY_NOTE};只算成功的请求`}
-          value={t && hasToday && t.requests > t.failures ? fmtLatency(t.avg_latency_ms) : '—'}
-          delta={t && y && y.requests > y.failures && t.requests > t.failures ? <Delta pct={pctChange(t.avg_latency_ms, y.avg_latency_ms)} upIsGood={false} /> : <span className="text-muted-foreground">—</span>}
-          note={o ? `峰值 ${fmtNum(o.peak_rpm)} 次/分` : '…'}
-        />
       </div>
-
-      <NeedAttention
-        items={alerts}
-        summary={pData.length > 0 ? `渠道 ${pData.length} 条:${count('正常')} 正常 · ${count('冷却中')} 冷却 · ${count('降级') + count('故障')} 异常 · ${count('已禁用')} 禁用 · ${count('未测')} 未测` : undefined}
-      />
-
       <Card>
         <CardHeader className="flex-row flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
           <CardTitle>今日分时</CardTitle>
           <span className="text-xs text-muted-foreground">
-            {peakHour ? `最忙 ${String((peakHour.hour + Math.round(-now.getTimezoneOffset() / 60) + 24) % 24).padStart(2, '0')}:00 · ${fmtNum(peakHour.requests)} 次` : '按小时'}
+            {peakHour ? `最忙 ${localHour(peakHour.hour, now)} · ${fmtNum(peakHour.requests)} 次` : '按小时'}
           </span>
         </CardHeader>
         <CardContent>
@@ -615,14 +642,14 @@ function AdminOverview() {
                   <tbody>
                     {o.channels.map((ch) => {
                       const p = byId.get(ch.provider_id)
-                      const st = p ? channelState(p) : null
+                      const st = p ? schedule(p,capMap.get(p.id)).state : null
                       const share = total24 > 0 ? (ch.requests / total24) * 100 : 0
                       const failPct = ch.requests > 0 ? (ch.failures / ch.requests) * 100 : 0
                       return (
                         <tr key={ch.provider_id} className="border-t border-border align-middle">
                           <td className="py-2 pr-3 md:max-w-56">
                             <div className="flex items-center gap-2">
-                              {st && <span className={cn('size-2 shrink-0 rounded-full', DOT[st.tone])} title={st.label} aria-hidden="true" />}
+                              {st && <span className={cn('size-2 shrink-0 rounded-full', DOT[st === 'ready' ? 'ok' : st === 'disabled' ? 'muted' : 'warn'])} title={scheduleLabels[st]} aria-hidden="true" />}
                               <span className="truncate font-medium" title={nameOf(ch.provider_id)}>{nameOf(ch.provider_id)}</span>
                             </div>
                           </td>
@@ -732,6 +759,7 @@ function AdminOverview() {
       </div>
 
       <CacheCard />
+      </>}
       {usage.isError && <p className="text-sm text-red-700">用量数据读取失败:{usage.error instanceof Error ? usage.error.message : '请稍后重试'}</p>}
     </div>
   )
@@ -749,7 +777,7 @@ interface WalletData {
 function PersonalOverview() {
   const wallet = useQuery({
     queryKey: ['dashboard', 'wallet'],
-    queryFn: async () => (await api<WalletData>('GET', '/api/users/me/wallet')).data,
+    queryFn: async () => await readData<WalletData>('/api/users/me/wallet'),
     refetchInterval: 30_000,
   })
   const keys = useQuery({

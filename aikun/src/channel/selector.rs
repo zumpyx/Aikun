@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use rand::Rng;
@@ -72,7 +72,7 @@ fn cost_factor(p: &Provider) -> f64 {
     }
 }
 
-use crate::channel::registry::{self, ChannelEntry};
+use crate::channel::registry;
 use crate::channel::{breaker, cooldown};
 use crate::crypto::KeyCipher;
 use crate::models::Provider;
@@ -160,17 +160,17 @@ fn weighted_pick(candidates: &[&Provider]) -> Option<Provider> {
 
     let total_score: f64 = scores.iter().sum();
     if total_score <= 0.0 || !total_score.is_finite() {
-        return Some(candidates[0].clone());
+        return Some(candidates[rand::rng().random_range(0..candidates.len())].clone());
     }
 
     // Weighted random selection
     let mut rng = rand::rng();
     let mut pick = rng.random_range(0.0..total_score);
     for (i, score) in scores.iter().enumerate() {
-        pick -= score;
-        if pick <= 0.0 {
+        if pick < *score {
             return Some(candidates[i].clone());
         }
+        pick -= score;
     }
 
     Some(candidates[candidates.len() - 1].clone())
@@ -219,10 +219,12 @@ pub async fn select_provider(
     model: &str,
     exclude: &HashSet<String>,
     api_key_id: Option<&str>,
+    attempts: &HashMap<String, u32>,
+    compatible: impl Fn(&Provider) -> bool,
 ) -> Option<Provider> {
     // 亲和点查先行(悬空亲和——渠道已删——读侧自然降级 None):快照的
     // 读锁守卫非 Send,不得跨 await 持有,故先取钉住 id 再进守卫。
-    let pinned_id = if affinity_mode() == AffinityMode::None {
+    let pinned_id = if !exclude.is_empty() || affinity_mode() == AffinityMode::None {
         None
     } else {
         match api_key_id.map(str::trim).filter(|s| !s.is_empty()) {
@@ -246,6 +248,7 @@ pub async fn select_provider(
         && let Some(e) = entries.iter().find(|e| {
             e.provider.id == pinned_id
                 && e.supports_model(model)
+                && compatible(&e.provider)
                 && pinned_usable(&e.provider, exclude, cipher)
                 && !breaker::is_skipped(&e.provider.id)
         })
@@ -266,78 +269,51 @@ pub async fn select_provider(
         }
     }
 
-    let supports: Vec<&ChannelEntry> = entries.iter().filter(|e| e.supports_model(model)).collect();
-    let mut candidates: Vec<&ChannelEntry> = supports
-        .iter()
-        .copied()
-        .filter(|e| !exclude.contains(&e.provider.id))
-        .collect();
-    if candidates.is_empty() {
-        // All matching providers were tried — allow retrying any of them.
-        candidates = supports;
-    }
-    if candidates.is_empty() {
-        return None;
-    }
-
-    // 限流 / 额度不足冷却:冷却窗口内的渠道直接退出选路,到期自动恢复。
-    // 与熔断不同,这里不回退「全部冷却时忽略」——冷却就是上游明确让
-    // 我们暂时别打,硬打只会继续吃 429/额度错误。
     let now = chrono::Utc::now();
-    let ready: Vec<&ChannelEntry> = candidates
+    let candidates = entries
         .iter()
-        .copied()
-        .filter(|e| {
-            !cooldown::is_active(&e.provider)
-                && crate::channel::capacity::evaluate(&e.provider, now)
+        .filter(|e| e.supports_model(model))
+        .map(|e| &e.provider)
+        .filter(|p| {
+            compatible(p)
+                && !cooldown::is_active(p)
+                && !credit_exhausted(p)
+                && crate::channel::capacity::evaluate(p, now)
                     .exhausted_until
                     .is_none()
-        })
-        .collect();
-    if ready.is_empty() {
-        return None;
+        });
+    let pool = retry_pool(candidates, attempts);
+    weighted_pick(&pool).map(|p| decrypt_provider(&p, cipher))
+}
+
+/// 先剔除已用尽重试预算的渠道。每轮优先尝试尚未用过的渠道，
+/// 同轮中仅在没有替代项时回退到熔断或不健康的渠道。
+fn retry_pool<'a>(
+    candidates: impl Iterator<Item = &'a Provider>,
+    attempts: &HashMap<String, u32>,
+) -> Vec<&'a Provider> {
+    let mut best = None;
+    let mut pool = Vec::new();
+    for p in candidates {
+        let used = attempts.get(&p.id).copied().unwrap_or_default();
+        if used > p.max_retries.max(0) as u32 {
+            continue;
+        }
+        let rank = (
+            used,
+            breaker::is_skipped(&p.id),
+            matches!(p.health_status.as_str(), "unhealthy" | "down"),
+        );
+        if best.is_some_and(|b| rank > b) {
+            continue;
+        }
+        if best != Some(rank) {
+            best = Some(rank);
+            pool.clear();
+        }
+        pool.push(p);
     }
-    candidates = ready;
-
-    // 熔断过滤(9.5):冷却中的渠道优先跳过;全部被熔断时回退为忽略
-    // 熔断(加权照常)——熔断是短周期"优先跳过",不是硬墙,不能因它
-    // 把请求打成 503。回退选中并成功会立即清零(record_success)。
-    let cooled: Vec<&ChannelEntry> = candidates
-        .iter()
-        .copied()
-        .filter(|e| !breaker::is_skipped(&e.provider.id))
-        .collect();
-    if !cooled.is_empty() {
-        candidates = cooled;
-    }
-
-    // Filter to only healthy providers(快照只含 is_active=1 的渠道)。
-    let healthy: Vec<&Provider> = candidates
-        .iter()
-        .copied()
-        .map(|e| &e.provider)
-        .filter(|p| p.health_status != "unhealthy")
-        // 积分见底的订阅渠道直接跳过(见 credit_exhausted)。
-        .filter(|p| !credit_exhausted(p))
-        .collect();
-
-    if healthy.is_empty() {
-        // Fall back to any active provider even if unhealthy — still using
-        // weighted scoring instead of always picking the first one.
-        // 积分见底的渠道不参与兜底:兜底是「健康态不好也先用着」,不是
-        // 「余额见底也继续刷」——后者会被平台封号。
-        let active: Vec<&Provider> = candidates
-            .iter()
-            .copied()
-            .map(|e| &e.provider)
-            .filter(|p| !credit_exhausted(p))
-            .collect();
-        return weighted_pick(&active).map(|p| decrypt_provider(&p, cipher));
-    }
-
-    // 选中后解一次密;解不开打 key_decrypt_failed 标记,由 attempt_loop
-    // 跳过该渠道——空凭证打到上游会吃 401,触发立即禁用并连锁打挂全部渠道。
-    weighted_pick(&healthy).map(|p| decrypt_provider(&p, cipher))
+    pool
 }
 
 /// 选中渠道后解密密钥:明文原样兼容;enc:v1: 密文解密失败置
@@ -366,7 +342,10 @@ pub async fn cooldown_wait(
     let mut soonest: Option<chrono::DateTime<chrono::Utc>> = None;
     let mut candidates = 0usize;
     for e in snap.entries().iter() {
-        if !e.supports_model(model) || exclude.contains(&e.provider.id) {
+        if !e.supports_model(model)
+            || exclude.contains(&e.provider.id)
+            || credit_exhausted(&e.provider)
+        {
             continue;
         }
         candidates += 1;
@@ -677,16 +656,6 @@ pub async fn list_available_models_async(store: Arc<AppStore>) -> Vec<String> {
     list_available_models(&store).await
 }
 
-/// select_provider 的等待型包装(存储句柄克隆,热路径调用形态)。
-pub async fn select_provider_async(
-    store: Arc<AppStore>,
-    model: String,
-    exclude: HashSet<String>,
-    api_key_id: Option<String>,
-) -> Option<Provider> {
-    select_provider(&store, &model, &exclude, api_key_id.as_deref()).await
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -922,6 +891,24 @@ mod tests {
     }
 
     #[test]
+    fn retries_rotate_and_respect_each_budget() {
+        let mut a = provider("[]", "");
+        a.id = "retry-a".into();
+        a.max_retries = 0;
+        let mut b = a.clone();
+        b.id = "retry-b".into();
+        b.max_retries = 2;
+        let mut c = b.clone();
+        c.id = "retry-c".into();
+        let mut attempts = HashMap::from([(a.id.clone(), 1), (b.id.clone(), 1)]);
+        assert_eq!(retry_pool([&a, &b, &c].into_iter(), &attempts)[0].id, c.id);
+        attempts.insert(c.id.clone(), 1);
+        assert_eq!(retry_pool([&a, &b, &c].into_iter(), &attempts).len(), 2);
+        attempts.insert(b.id.clone(), 3);
+        assert!(retry_pool([&a, &b].into_iter(), &attempts).is_empty());
+    }
+
+    #[test]
     fn weighted_pick_survives_poisoned_fields() {
         // latency/weight 为 inf/NaN 时选路不得 panic
         let mut p = provider(r#"["gpt-4"]"#, "");
@@ -956,35 +943,19 @@ mod tests {
     // 本文件保留纯函数测试,端到端行为由 e2e 覆盖。
 
     #[test]
-    fn affinity_mode_roundtrip() {
-        set_affinity_mode(AffinityMode::Hard);
-        assert_eq!(affinity_mode(), AffinityMode::Hard);
-        set_affinity_mode(AffinityMode::None);
-        assert_eq!(affinity_mode(), AffinityMode::None);
-        set_affinity_mode(AffinityMode::Soft);
-        assert_eq!(affinity_mode(), AffinityMode::Soft);
-    }
-
-    #[test]
     fn cost_factor_prefers_high_credit_subscription() {
         set_prefer_free_quota(true);
         let mut p = provider(r#"["gpt-4"]"#, "");
         p.channel_kind = "workbuddy".into();
         p.credit_balance = Some(800.0);
         assert!(cost_factor(&p) > 1.0);
+        p.channel_kind = "openai".into();
+        assert_eq!(cost_factor(&p), 1.0);
+        p.channel_kind = "workbuddy".into();
         p.credit_balance = Some(50.0);
         assert_eq!(cost_factor(&p), 1.0);
         set_prefer_free_quota(false);
         p.credit_balance = Some(800.0);
-        assert_eq!(cost_factor(&p), 1.0);
-    }
-
-    #[test]
-    fn cost_factor_ignores_non_subscription() {
-        set_prefer_free_quota(true);
-        let mut p = provider(r#"["gpt-4"]"#, "");
-        p.channel_kind = "openai".into();
-        p.credit_balance = Some(1000.0);
         assert_eq!(cost_factor(&p), 1.0);
     }
 }

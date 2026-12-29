@@ -1,7 +1,8 @@
+import { QueryFailure } from '@/lib/pagination'
 // 日志审计:筛选 + 关键词搜索 + 统计 chips + 翻页列表 + 详情对话框(logs.js 迁移)
 import { useEffect, useState, type ReactNode } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import { api, type Page } from '@/lib/api'
+import { api, readData, readAll, type Page } from '@/lib/api'
 import { copyText, fmtCost, fmtNum, fmtTime } from '@/lib/utils'
 import { sonnerToast } from '@/lib/toast'
 import { useAuth } from '@/lib/auth'
@@ -125,13 +126,13 @@ export default function Logs() {
     staleTime: 5 * 60_000,
   })
   const users = useQuery({
-    queryKey: ['users'],
-    queryFn: async () => (await api<Page<{ id: string; username: string }>>('GET', '/api/users')).data.items ?? [],
+    queryKey: ['users', 'all'],
+    queryFn: async () => readAll<{ id: string; username: string }>('/api/users'),
     enabled: isAdmin,
   })
   const providers = useQuery({
     queryKey: ['providers', 'logs'],
-    queryFn: async () => (await api<Page<{ id: string; name: string }>>('GET', '/api/providers?limit=200')).data.items ?? [],
+    queryFn: async () => readAll<{ id: string; name: string }>('/api/providers'),
     enabled: isAdmin,
     staleTime: 60_000,
   })
@@ -145,17 +146,17 @@ export default function Logs() {
       const path = isAdmin && user
         ? `/api/api-keys?limit=200&user_id=${encodeURIComponent(user)}`
         : '/api/api-keys?limit=200'
-      return (await api<Page<{ id: string; name: string; key: string }>>('GET', path)).data.items ?? []
+      return readAll<{ id: string; name: string; key: string }>(path)
     },
     enabled: !isAdmin || Boolean(user),
   })
   const stats = useQuery({
     queryKey: ['log-stats', fq],
-    queryFn: async () => (await api<LogStats>('GET', `/api/logs/stats?${fq}`)).data,
+    queryFn: async () => await readData<LogStats>(`/api/logs/stats?${fq}`),
   })
   const logs = useQuery({
     queryKey: ['logs', fq, page, size],
-    queryFn: async () => (await api<Page<LogRow>>('GET', `/api/logs?limit=${size}&offset=${page * size}&${fq}`)).data,
+    queryFn: async () => readData<Page<LogRow>>(`/api/logs?limit=${size}&offset=${page * size}&${fq}`),
   })
 
   const total = logs.data?.total ?? 0
@@ -174,6 +175,11 @@ export default function Logs() {
 
   return (
     <div className="space-y-3.5">
+      <QueryFailure query={logs} />
+      <QueryFailure query={stats} />
+      <QueryFailure query={users} />
+      <QueryFailure query={providers} />
+      <QueryFailure query={keys} />
       <div className="flex items-center justify-between">
         <h2 className="text-xl font-bold">日志审计</h2>
         <Button variant="outline" size="sm" onClick={apply}>刷新</Button>

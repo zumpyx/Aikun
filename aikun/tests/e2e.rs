@@ -2,31 +2,13 @@ mod common;
 
 use std::time::Duration;
 
-use common::{KeyLimits, MockUpstream, ProviderSeed, TestApp, wait_success_log};
+use common::{
+    KeyLimits, MockUpstream, ProviderSeed, TestApp, chat_completions, completion_with_usage,
+    seed_openai_provider, wait_success_log,
+};
 use serde_json::{Value, json};
 
 const WAIT: Duration = Duration::from_secs(10);
-
-/// OpenAI 渠道种子(经管理面 API;health 起始 unknown,选路可用)。
-async fn seed_openai_provider(app: &TestApp, mock: &MockUpstream, name: &str) -> String {
-    app.seed_provider(&ProviderSeed {
-        name,
-        base_url: &mock.base,
-        ..ProviderSeed::default()
-    })
-    .await
-}
-
-async fn chat_completions(app: &TestApp, key: &str) -> reqwest::Response {
-    let req = app
-        .client()
-        .post(format!("{}/v1/chat/completions", app.base))
-        .json(&json!({
-            "model": "gpt-4",
-            "messages": [{"role": "user", "content": "hi"}]
-        }));
-    req.bearer_auth(key).send().await.unwrap()
-}
 
 /// 某用户日志页里存在 status_code == 给定值的行(failover/失败类断言)。
 fn has_log_with_status(page: &Value, status: i64) -> bool {
@@ -86,25 +68,6 @@ fn count_chat_requests(mock: &MockUpstream) -> usize {
         .iter()
         .filter(|r| r.path == "/v1/chat/completions")
         .count()
-}
-
-/// 自定义 usage 的 OpenAI 补全(仪表盘用例需要受控 token 数)。
-fn completion_with_usage(prompt: i64, completion: i64) -> Value {
-    json!({
-        "id": "chatcmpl-mock",
-        "object": "chat.completion",
-        "model": "mock-model",
-        "choices": [{
-            "index": 0,
-            "message": {"role": "assistant", "content": "OK"},
-            "finish_reason": "stop"
-        }],
-        "usage": {
-            "prompt_tokens": prompt,
-            "completion_tokens": completion,
-            "total_tokens": prompt + completion
-        }
-    })
 }
 
 #[tokio::test]
@@ -4071,4 +4034,100 @@ async fn zcode_plan_subscription_and_reset() {
         "bm-token-2",
         "重复登录回填了新业务 token"
     );
+}
+
+#[tokio::test]
+async fn export_includes_channels_beyond_first_page() {
+    let app = TestApp::spawn().await;
+    let admin = app.admin_token().await;
+    let mock = MockUpstream::start().await;
+    app.seed_provider(&ProviderSeed {
+        name: "export-seed",
+        protocol: "openai",
+        base_url: &mock.base,
+        models: &["example"],
+        api_key: "export-seed-key",
+        ..ProviderSeed::default()
+    })
+    .await;
+    let url = format!("{}/api/providers/export", app.base);
+    let seed: Value = app
+        .client()
+        .get(&url)
+        .bearer_auth(&admin)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let entries: Vec<_> = (0..200)
+        .map(|i| {
+            let mut row = seed["providers"][0].clone();
+            row["name"] = json!(format!("account-{i:03}"));
+            row["api_key"] = json!(format!("example-key-{i:03}"));
+            row
+        })
+        .collect();
+    let result: Value = app
+        .client()
+        .post(format!("{}/api/providers/import", app.base))
+        .bearer_auth(&admin)
+        .json(&entries)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(result["imported"], 200, "{result}");
+    let backup: Value = app
+        .client()
+        .get(&url)
+        .bearer_auth(&admin)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rows = backup["providers"].as_array().unwrap();
+    assert_eq!(rows.len(), 201);
+    assert!(rows.iter().any(|r| r["name"] == "export-seed"));
+}
+
+// 共用模块会被每个集成目标编译，启动检查只在此注册一次。
+mod readiness {
+    use super::common::{MockUpstream, is_app_health, openai_completion, probe_ready};
+    use serde_json::{Value, json};
+    use std::process::Command;
+
+    /// 就绪判定只认被测进程的健康答复:MockUpstream 对任何路径回的默认
+    /// 补全 JSON 不能被当成「就绪」。
+    #[test]
+    fn readiness_ignores_mock_fallback_answer() {
+        assert!(is_app_health(&json!({"status": "ok", "version": "0.10.0"})));
+        assert!(!is_app_health(&openai_completion("OK")));
+        assert!(!is_app_health(&json!({})));
+        assert!(!is_app_health(&Value::Null));
+    }
+
+    /// 端口被别的服务(这里是 MockUpstream)占着时,「被测进程」还活着也
+    /// 不能算就绪:旧实现只看状态码,在这里会被 mock 的 200 骗过。
+    #[tokio::test]
+    async fn probe_ready_rejects_a_mock_answering_on_the_port() {
+        let mock = MockUpstream::start().await;
+        // 占位的「被测进程」:只负责活着,不监听。probe_ready 每 100ms 问一次,
+        // 0.3s 足够它问到 mock 至少一次。
+        let mut child = Command::new("sleep").arg("0.3").spawn().unwrap();
+        assert!(!probe_ready(&mut child, &mock.base).await);
+        // 确实问到过 mock(不是子进程先退出才返回 false)
+        assert!(
+            mock.requests().iter().any(|r| r.path == "/api/health"),
+            "{:?}",
+            mock.requests()
+        );
+        let _ = child.kill();
+        let _ = child.wait();
+    }
 }

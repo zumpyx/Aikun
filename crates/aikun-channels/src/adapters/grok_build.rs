@@ -439,18 +439,4 @@ mod tests {
             512
         );
     }
-
-    /// 注册表:类型合法、归入反代应用。
-    #[test]
-    fn registry_and_default_models() {
-        let reg = crate::registry();
-        assert!(reg.is_valid_kind(KIND));
-        assert_eq!(reg.resolve(KIND).kind(), KIND);
-        assert!(reg.proxy_kinds().contains(&KIND));
-        assert!(reg.resolve(KIND).oauth_managed(), "凭证托管渠道");
-        assert!(
-            !reg.resolve("generic").oauth_managed(),
-            "其余类型默认不托管"
-        );
-    }
 }

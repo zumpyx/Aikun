@@ -6,7 +6,7 @@
 mod common;
 
 use chrono::{DateTime, Utc};
-use common::{MockUpstream, ProviderSeed, TestApp};
+use common::{MockUpstream, ProviderSeed, TestApp, chat_hits};
 use serde_json::{Value, json};
 use std::time::Duration;
 
@@ -42,13 +42,6 @@ async fn patch_provider(app: &TestApp, id: &str, body: Value) -> Value {
         resp.text().await.unwrap_or_default()
     );
     resp.json::<Value>().await.unwrap()
-}
-
-fn chat_hits(mock: &MockUpstream) -> usize {
-    mock.requests()
-        .iter()
-        .filter(|r| r.path.ends_with("/chat/completions"))
-        .count()
 }
 
 fn cooldown_secs_left(p: &Value) -> i64 {

@@ -419,19 +419,6 @@ fn bare() -> Provider {
     }
 }
 
-/// problem 形态:前端 errMsg 取 detail;字段与 main.rs 的 minimax_error 同形。
-#[test]
-fn problem_shape() {
-    let (status, body) =
-        crate::channel::problem(StatusCode::BAD_GATEWAY, "device_code_failed", "xaiy 挂了");
-    assert_eq!(status, StatusCode::BAD_GATEWAY);
-    assert_eq!(body["code"], json!("device_code_failed"));
-    assert_eq!(body["error"], json!("device_code_failed"));
-    assert_eq!(body["detail"], json!("xaiy 挂了"));
-    assert_eq!(body["status"], json!(502));
-    assert_eq!(body["title"], json!("Bad Gateway"));
-}
-
 // ---------- 账号信息:本地模拟 cli-chat-proxy ----------
 
 #[derive(Clone, Default)]

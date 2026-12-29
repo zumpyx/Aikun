@@ -11,7 +11,7 @@ export function Table({ className, ...props }: React.TableHTMLAttributes<HTMLTab
   )
 }
 export const THead = ({ className, ...p }: React.HTMLAttributes<HTMLTableSectionElement>) => (
-  <thead className={cn('[&_tr]:border-b [&_tr]:border-border', className)} {...p} />
+  <thead className={cn('bg-slate-50/80 [&_tr]:border-b [&_tr]:border-border', className)} {...p} />
 )
 export const TBody = ({ className, ...p }: React.HTMLAttributes<HTMLTableSectionElement>) => (
   <tbody className={cn('[&_tr:last-child]:border-0', className)} {...p} />

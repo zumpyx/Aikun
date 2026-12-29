@@ -45,7 +45,6 @@
 //! | adminDisableRedemptionCode | internal_error / update_failed | 403 Forbidden |
 //! | adminCreateRedemptionCodes | code_collision / create_failed / internal_error | 500(枚举有) |
 
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use aikun_openapi::openapi::server::api::AdminListRedemptionCodesStatus;
@@ -156,13 +155,13 @@ pub enum DisableOutcome {
 /// (generate_code / hash_code)保持 sync,其余都是 async。
 #[async_trait::async_trait]
 pub trait BillingStore: Send + Sync + 'static {
-    /// 全量价格条目,ORDER BY model(旧 list_prices 的 SQL 序)。
-    async fn all_prices(&self) -> Result<Vec<PriceRecord>, BillingStoreError>;
-
-    /// 全部渠道(含禁用,只看"已添加")的模型名集合。查询失败按旧行为
-    /// **静默吞掉、返回空集**(旧 channel_models 的 `if let Ok` 语义:
-    /// in_use=1 在 providers 表读不出时给出空结果,而不是 5xx)。
-    async fn all_channel_models(&self) -> HashSet<String>;
+    /// 按模型排序，返回总数与当前页。
+    async fn prices(
+        &self,
+        only_used: bool,
+        limit: i64,
+        offset: i64,
+    ) -> Result<(i64, Vec<PriceRecord>), BillingStoreError>;
 
     /// 插入价格行(id 生成、created_at/updated_at 缺省、写后回读整行;
     /// model 撞唯一键 → `Constraint`)。
@@ -324,15 +323,6 @@ impl AdminBillingService {
             }
         }
         Ok(())
-    }
-
-    /// 价格条目是否会被某个渠道模型命中(与 find_price 的匹配口径一致,
-    /// 含忽略大小写):末尾 * 按前缀覆盖判断,单独的 * 恒命中,否则精确
-    /// 按名匹配。
-    fn price_in_use(entry_model: &str, models: &HashSet<String>) -> bool {
-        models
-            .iter()
-            .any(|m| aikun_store::pricing::rule_covers_model(entry_model, m))
     }
 
     /// 规范化过期时间(迁自旧 normalize_expires_at):只收
@@ -650,7 +640,8 @@ impl AdminBillingService {
     ) -> AdminListPricesResponse {
         let limit = Self::page_limit(limit);
         let offset = Self::page_offset(offset);
-        let records = match self.store.all_prices().await {
+        let only_used = in_use.as_deref() == Some("1");
+        let (total, records) = match self.store.prices(only_used, limit, offset).await {
             Ok(r) => r,
             Err(e) => {
                 let code = match &e {
@@ -661,18 +652,7 @@ impl AdminBillingService {
                 return AdminListPricesResponse::Forbidden(problem(403, code, "查询价格失败"));
             }
         };
-        let mut filtered: Vec<&PriceRecord> = records.iter().collect();
-        if in_use.as_deref() == Some("1") {
-            let models = self.store.all_channel_models().await;
-            filtered.retain(|p| Self::price_in_use(&p.model, &models));
-        }
-        let total = filtered.len() as i64;
-        let items = filtered
-            .into_iter()
-            .skip(offset as usize)
-            .take(limit as usize)
-            .map(Self::to_api_price)
-            .collect();
+        let items = records.iter().map(Self::to_api_price).collect();
         AdminListPricesResponse::Ok(PricePage { items, total })
     }
 

@@ -1,9 +1,7 @@
-# Aikun 生产部署:发布镜像 + PostgreSQL
-#   1. docker compose pull && docker compose up -d   # 首次启动自动生成随机的 JWT 密钥与库口令,存进 ./secrets
-#   2. docker logs aikun        # 首次启动打印随机 admin 密码
-# 需要 Docker Compose 2.24+。可选配置(AIKUN_*)写进同目录的 .env 即生效,没有也行,模板见 env.example。
-# 数据在 ./pgdata,口令与密钥在 ./secrets:备份时两者一起备,想彻底重置就删掉这两个目录再起。
-# 目录不存在会自动创建,属主由容器处理。库未启用 TLS,只在 compose 网络内可达。
+# Aikun · Docker Compose 2.24+
+# 首次部署 docker compose up -d --wait，然后 docker compose logs aikun 查看初始管理员密码。
+# 升级旧项目先在 .env 中设置 AIKUN_DB_DIR=./pgdata，保留原密钥和口令。
+# 数据在 ./aikun-data，启动所需的凭据在 ./secrets，备份时请一并保存。
 name: aikun
 
 x-image: &image ghcr.io/zumpyx/aikun:${AIKUN_TAG:-latest}
@@ -14,53 +12,79 @@ x-logging: &logging
     max-file: "3"
 
 services:
-  # 一次性任务:生成口令与密钥文件,已存在则跳过
   init:
     image: *image
-    container_name: aikun-init
+    container_name: ${COMPOSE_PROJECT_NAME:-aikun}-init
     user: "0:0"
+    network_mode: none
+    read_only: true
+    logging: *logging
     security_opt:
       - no-new-privileges:true
     entrypoint: [/bin/sh, -ec]
     command:
       - |
-        hex() { head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n'; }
+        set -o pipefail
+        fail() { echo "$$1" >&2; exit 1; }
+        hex() { head -c 32 /dev/urandom | od -An -v -tx1 | tr -d ' \n'; }
+        encode() { printf '%s' "$$1" | od -An -v -tx1 | tr -d ' \n' | sed 's/../%&/g'; }
         pw_file=/secrets/postgres/password
         env_file=/secrets/aikun/.env
-        if [ -s "$$pw_file" ] && [ -s "$$env_file" ]; then exit 0; fi
+        has_db=no
+        for f in /db/PG_VERSION /db/*/docker/PG_VERSION; do
+          [ -f "$$f" ] || continue
+          [ "$$f" = /db/18/docker/PG_VERSION ] && [ "$$(cat "$$f")" = 18 ] ||
+            fail "请检查 PostgreSQL 主版本与目录布局。此配置使用 PostgreSQL 18。"
+          has_db=yes
+        done
         if [ -e "$$pw_file" ] || [ -e "$$env_file" ]; then
-          echo "./secrets 不完整(postgres/password 与 aikun/.env 必须同时存在):请把原来的 secrets 目录恢复回来" >&2; exit 1
+          [ -s "$$pw_file" ] && [ -s "$$env_file" ] && grep -q '^AIKUN_DATABASE_URL=postgres://' "$$env_file" ||
+            fail "启动凭据不完整，请从备份恢复 ./secrets。"
+          [ -n "$$LEGACY_JWT" ] || grep -q '^AIKUN_JWT_SECRET=.' "$$env_file" ||
+            fail "缺失签名密钥，请恢复原 AIKUN_JWT_SECRET 或 ./secrets。"
+          [ "$$has_db" = yes ] ||
+            fail "已有启动凭据但未找到数据库。旧部署请设置 AIKUN_DB_DIR=./pgdata，或恢复原数据库。"
+          exit 0
         fi
-        if [ -n "$$POSTGRES_PASSWORD" ]; then
-          pw="$$POSTGRES_PASSWORD"; echo "沿用 .env 里的 POSTGRES_PASSWORD 作为库口令"
-        elif ls /pgdata/*/docker/PG_VERSION >/dev/null 2>&1; then
-          echo "数据库已有数据,但 ./secrets 里没有口令:请把原来的 secrets 目录恢复回来" >&2; exit 1
-        else
-          pw="$$(hex)"
+        if [ "$$has_db" = yes ]; then
+          [ -n "$$POSTGRES_PASSWORD" ] && [ -n "$$LEGACY_JWT" ] ||
+            fail "已有数据库，请恢复 ./secrets。旧版首次升级需保留原 POSTGRES_PASSWORD 和 AIKUN_JWT_SECRET。"
+        elif [ -n "$$POSTGRES_PASSWORD" ] && [ -z "$$EXPLICIT_DIR" ]; then
+          fail "检测到手填库口令，请明确设置 AIKUN_DB_DIR。旧部署用 ./pgdata，新部署用 ./aikun-data。"
         fi
-        mkdir -p /secrets/postgres /secrets/aikun
         umask 077
-        printf '%s\n' "$$pw" > "$$pw_file"
-        chown 999:999 "$$pw_file"
-        printf 'AIKUN_JWT_SECRET=%s\nAIKUN_DATABASE_URL=postgres://%s:%s@postgres:5432/%s\n' \
-          "$$(hex)" "$$POSTGRES_USER" "$$pw" "$$POSTGRES_DB" > "$$env_file"
-        chown 10001:10001 "$$env_file"
-        echo "已生成随机的 JWT 密钥与库口令: ./secrets/aikun/.env、./secrets/postgres/password"
+        mkdir -p /secrets/postgres /secrets/aikun
+        pw=$${POSTGRES_PASSWORD:-$$(hex)}
+        printf '%s\n' "$$pw" > "$$pw_file.tmp"
+        {
+          # 旧版使用外部 JWT，不能在缺失时用新的随机值替换它。
+          if [ -z "$$LEGACY_JWT" ]; then printf 'AIKUN_JWT_SECRET=%s\n' "$$(hex)"; fi
+          printf 'AIKUN_DATABASE_URL=postgres://%s:%s@postgres:5432/%s\n' \
+            "$$(encode "$$POSTGRES_USER")" "$$(encode "$$pw")" "$$(encode "$$POSTGRES_DB")"
+        } > "$$env_file.tmp"
+        chown 999:999 /secrets/postgres "$$pw_file.tmp"
+        chown 10001:10001 /secrets/aikun "$$env_file.tmp"
+        chmod 700 /secrets/postgres /secrets/aikun
+        chmod 600 "$$pw_file.tmp" "$$env_file.tmp"
+        mv "$$pw_file.tmp" "$$pw_file"
+        mv "$$env_file.tmp" "$$env_file"
+        echo "启动凭据已写入 ./secrets，请单独备份。"
     environment:
-      # .env 里的 POSTGRES_PASSWORD 只在首次生成时沿用(给旧版手填口令的部署升级用)
       POSTGRES_USER: ${POSTGRES_USER:-aikun}
       POSTGRES_DB: ${POSTGRES_DB:-aikun}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
+      LEGACY_JWT: ${AIKUN_JWT_SECRET:+configured}
+      EXPLICIT_DIR: ${AIKUN_DB_DIR:-}
     volumes:
       - ./secrets:/secrets
-      - ./pgdata:/pgdata:ro
+      - ${AIKUN_DB_DIR:-./aikun-data}:/db:ro
 
   postgres:
-    # latest 换主版本后容器会拒绝启动(旧主版本的数据目录还在):先把 tag 钉回原主版本,再用 pg_upgrade 升级
-    image: postgres:latest
-    container_name: aikun-postgres
+    image: postgres:18
+    container_name: ${COMPOSE_PROJECT_NAME:-aikun}-db
     restart: unless-stopped
-    shm_size: 128mb
+    shm_size: 256mb
+    stop_grace_period: 1m
     logging: *logging
     security_opt:
       - no-new-privileges:true
@@ -72,24 +96,20 @@ services:
       POSTGRES_PASSWORD_FILE: /run/secrets/password
       POSTGRES_DB: ${POSTGRES_DB:-aikun}
     volumes:
-      # PG 18 起数据目录是 /var/lib/postgresql/<主版本>/docker,所以要挂父目录
-      - ./pgdata:/var/lib/postgresql
+      - ${AIKUN_DB_DIR:-./aikun-data}:/var/lib/postgresql
       - ./secrets/postgres:/run/secrets:ro
     healthcheck:
-      # 走 TCP:初始化期间的临时实例只监听 unix socket,这样健康检查通过时库才真正可用
-      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      test: ["CMD-SHELL", 'pg_isready -h 127.0.0.1 -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"']
       interval: 10s
       timeout: 5s
       retries: 10
       start_period: 30s
-    # 需要从宿主机连库时放开,且只绑回环
-    # ports:
-    #   - "127.0.0.1:5432:5432"
 
   aikun:
     image: *image
-    container_name: aikun
+    container_name: ${COMPOSE_PROJECT_NAME:-aikun}
     restart: unless-stopped
+    stop_grace_period: 40s
     logging: *logging
     security_opt:
       - no-new-privileges:true
@@ -97,19 +117,56 @@ services:
       postgres:
         condition: service_healthy
     ports:
-      - "${AIKUN_PORT:-3001}:3000"
-    env_file:
-      - path: .env
-        required: false
-    # environment 同名项优先于 .env
+      - "${AIKUN_BIND_IP:-0.0.0.0}:${AIKUN_PORT:-3001}:3000"
+    # 仅传入应用选项。裸机的 AIKUN_DATABASE_URL 和其它本机变量不进入容器。
     environment:
-      AIKUN_HOST: 0.0.0.0:3000
-    # JWT 密钥与数据库连接串来自工作目录里的 secrets/aikun/.env
+      - AIKUN_HOST=0.0.0.0:3000
+      - AIKUN_JWT_SECRET
+      - AIKUN_ENCRYPTION_KEY
+      - AIKUN_DB_SCHEMA
+      - AIKUN_DB_POOL_SIZE
+      - AIKUN_CORS_ALLOWED_ORIGINS
+      - AIKUN_TRUST_X_FORWARDED_FOR
+      - AIKUN_REQUEST_TIMEOUT_SECS
+      - AIKUN_CONNECT_TIMEOUT_SECS
+      - AIKUN_TTFB_TIMEOUT_SECS
+      - AIKUN_IDLE_TIMEOUT_SECS
+      - AIKUN_MAX_RETRIES
+      - AIKUN_HEALTH_CHECK_INTERVAL
+      - AIKUN_MODEL_TEST_INTERVAL_SECS
+      - AIKUN_AUTO_DISABLE_THRESHOLD
+      - AIKUN_BREAKER_FAILURE_THRESHOLD
+      - AIKUN_BREAKER_COOLDOWN_SECS
+      - AIKUN_RATE_LIMIT_COOLDOWN_SECS
+      - AIKUN_QUOTA_COOLDOWN_SECS
+      - AIKUN_CAPACITY_USAGE_REFRESH_SECS
+      - AIKUN_ACCOUNT_INFO_REFRESH_SECS
+      - AIKUN_ACCOUNT_INFO_MIN_GAP_MS
+      - AIKUN_ZCODE_OFFPEAK_WAIT_SECS
+      - AIKUN_LOG_FILE
+      - AIKUN_LOG_MAX_MB
+      - AIKUN_LOG_KEEP
+      - AIKUN_LOG_RETENTION_DAYS
+      - RUST_LOG
+      - AIKUN_CACHE_MODE
+      - AIKUN_CACHE_TTL_SECS
+      - AIKUN_CACHE_MAX_ENTRIES
+      - AIKUN_CACHE_MAX_ENTRY_BYTES
+      - AIKUN_CACHE_SCOPE
+      - AIKUN_CACHE_HIT_BILLING
+      - AIKUN_ZCODE_AUTO_CLAIM
+      - AIKUN_ZCODE_CLAIM_HOUR
+      - AIKUN_MINIMAX_AUTO_CHECKIN
+      - AIKUN_MINIMAX_CHECKIN_HOUR
+      - AIKUN_MINIMAX_CHECKIN_MINUTE
+      - AIKUN_MINIMAX_CHECKIN_JITTER_SECS
+      - AIKUN_JWT_EXPIRES_IN
+      - AIKUN_RESET_ADMIN_PASSWORD
     volumes:
       - ./secrets/aikun:/data:ro
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:3000/api/health"]
-      interval: 30s
+      interval: 15s
       timeout: 5s
-      retries: 3
-      start_period: 10s
+      retries: 5
+      start_period: 15s

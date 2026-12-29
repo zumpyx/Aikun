@@ -1,7 +1,8 @@
+import { QueryFailure } from '@/lib/pagination'
 // API 密钥:列表/创建/编辑/启停/删除(keys.js 迁移)
 import { useEffect, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { api, errMsg, type Page } from '@/lib/api'
+import { api, errMsg, readAll } from '@/lib/api'
 import { copyText, fmtNum, fmtTime } from '@/lib/utils'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -101,7 +102,7 @@ export default function Keys() {
   const [createdKey, setCreatedKey] = useState<string | null>(null)
   const list = useQuery({
     queryKey: ['api-keys'],
-    queryFn: async () => (await api<Page<ApiKey>>('GET', '/api/api-keys')).data.items ?? [],
+    queryFn: async () => readAll<ApiKey>('/api/api-keys'),
   })
   const invalidate = () => qc.invalidateQueries({ queryKey: ['api-keys'] })
 
@@ -122,15 +123,16 @@ export default function Keys() {
   return (
     <div className="space-y-4">
       <div className="flex items-center justify-between">
-        <h2 className="text-xl font-bold">API 密钥</h2>
+        <h2 className="page-title">密钥管理</h2>
         <Button onClick={() => setModal({ open: true, editing: null })}>+ 创建密钥</Button>
       </div>
       {modal.open && <KeyModal open={modal.open} onOpenChange={(v) => setModal({ open: v, editing: null })} editing={modal.editing} onCreated={setCreatedKey} />}
       {createdKey && <CreatedKeyModal apiKey={createdKey} onClose={() => setCreatedKey(null)} />}
       <Card>
         <CardContent className="p-0">
-          {data.length === 0 ? (
-            <div className="py-10 text-center text-sm text-muted-foreground">暂无密钥,点「创建密钥」添加</div>
+          <QueryFailure query={list} />
+          {list.error && !list.data ? null : data.length === 0 ? (
+            <div className="py-10 text-center text-sm text-muted-foreground">暂无密钥，点击「创建密钥」添加</div>
           ) : (
             <Table>
               <THead><TR><TH>名称</TH><TH>密钥</TH><TH>状态</TH><TH>模型限制</TH><TH>限额</TH><TH>过期时间</TH><TH>最后使用</TH><TH>操作</TH></TR></THead>

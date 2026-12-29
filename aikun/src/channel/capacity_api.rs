@@ -81,7 +81,7 @@ pub async fn capacity_list(
     let (_, providers) = state
         .store
         .channels
-        .list_providers("", None, 1000, 0)
+        .list_providers("", None, i64::MAX, 0)
         .await
         .map_err(|e| {
             problem(

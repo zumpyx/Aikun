@@ -4,8 +4,7 @@
 
 mod common;
 
-use chrono::{DateTime, Utc};
-use common::{MockUpstream, ProviderSeed, TestApp, TestUser};
+use common::{MockUpstream, ProviderSeed, TestApp, TestUser, secs_until};
 use serde_json::{Value, json};
 use std::time::Duration;
 
@@ -72,12 +71,6 @@ async fn seed(app: &TestApp, mock: &MockUpstream, name: &str) -> String {
         ..ProviderSeed::default()
     })
     .await
-}
-
-fn secs_until(ts: &Value) -> i64 {
-    let until = ts.as_str().expect("时间戳应为字符串");
-    let parsed = DateTime::parse_from_rfc3339(until).expect("RFC3339");
-    (parsed.with_timezone(&Utc) - Utc::now()).num_seconds()
 }
 
 /// 自动禁用(连续失败达阈值)的渠道,健康探测通过后自动重新启用。

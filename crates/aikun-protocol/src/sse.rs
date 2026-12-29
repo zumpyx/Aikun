@@ -85,31 +85,15 @@ mod tests {
     // ---- SSE parsing ----
 
     #[test]
-    fn sse_lf_boundary() {
-        let mut buf = b"data: one\n\ndata: two\n\npartial".to_vec();
-        let events = parse_sse_events(&mut buf);
-        assert_eq!(events.len(), 2);
-        assert_eq!(events[0].data, "one");
-        assert_eq!(events[1].data, "two");
-        assert_eq!(buf, b"partial");
-    }
-
-    #[test]
-    fn sse_crlf_boundary() {
-        let mut buf = b"data: one\r\n\r\ndata: two\r\n\r\n".to_vec();
-        let events = parse_sse_events(&mut buf);
-        assert_eq!(events.len(), 2);
-        assert!(buf.is_empty());
-    }
-
-    #[test]
-    fn sse_bare_cr_boundary() {
-        let mut buf = b"data: one\r\rdata: two\r\rpartial".to_vec();
-        let events = parse_sse_events(&mut buf);
-        assert_eq!(events.len(), 2);
-        assert_eq!(events[0].data, "one");
-        assert_eq!(events[1].data, "two");
-        assert_eq!(buf, b"partial");
+    fn sse_boundaries_preserve_the_unfinished_tail() {
+        for newline in ["\n", "\r\n", "\r"] {
+            let end = newline.repeat(2);
+            let mut buf = format!("data: one{end}data: two{end}partial").into_bytes();
+            let events = parse_sse_events(&mut buf);
+            let payloads: Vec<_> = events.iter().map(|e| e.data.as_str()).collect();
+            assert_eq!(payloads, ["one", "two"], "{newline:?}");
+            assert_eq!(buf, b"partial");
+        }
     }
 
     #[test]

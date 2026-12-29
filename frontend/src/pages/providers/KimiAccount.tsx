@@ -93,11 +93,10 @@ export function KimiAccountPanel({ info, loading, error, busy, onRefresh }: {
   return (
     <section className="space-y-3">
       <SectionHeader
-        title="账号与额度"
         meta={info && <span title="后台自动刷新">更新于 {fmtClock(str(info.fetched_at)) || '—'}</span>}
-        actions={info && (
+        actions={(info || error) && (
           <Button size="sm" variant="outline" disabled={busy} onClick={onRefresh}>
-            {busy ? '获取中…' : '刷新'}
+            {busy ? '获取中…' : '更新账号与额度'}
           </Button>
         )}
       />
@@ -107,8 +106,8 @@ export function KimiAccountPanel({ info, loading, error, busy, onRefresh }: {
       ) : !info && !error ? (
         <PanelEmpty
           title="还没有账号信息"
-          text="后台会自动拉取,也可以现在拉取。"
-          action={<Button size="sm" disabled={busy} onClick={onRefresh}>{busy ? '获取中…' : '获取账号信息'}</Button>}
+          text="后台会定期更新，也可以现在获取。"
+          action={<Button size="sm" disabled={busy} onClick={onRefresh}>{busy ? '获取中…' : '更新账号与额度'}</Button>}
         />
       ) : (
         <div className="space-y-3">

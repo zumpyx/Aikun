@@ -741,81 +741,29 @@ mod tests {
     }
 
     #[test]
-    fn api_url_appends_v1_when_missing() {
-        assert_eq!(
-            build_api_url("https://api.openai.com", "/chat/completions"),
-            "https://api.openai.com/v1/chat/completions"
-        );
-        // Trailing slash on the base is trimmed.
-        assert_eq!(
-            build_api_url("https://api.openai.com/", "/models"),
-            "https://api.openai.com/v1/models"
-        );
-    }
-
-    #[test]
-    fn api_url_keeps_existing_v1() {
-        assert_eq!(
-            build_api_url("https://api.openai.com/v1", "/models"),
-            "https://api.openai.com/v1/models"
-        );
-        assert_eq!(
-            build_api_url("https://x.com/v1/", "/messages"),
-            "https://x.com/v1/messages"
-        );
-    }
-
-    #[test]
-    fn api_url_keeps_other_version_segments() {
-        assert_eq!(
-            build_api_url("https://x.com/v1beta", "/messages"),
-            "https://x.com/v1beta/messages"
-        );
-        assert_eq!(
-            build_api_url("https://x.com/v2", "/models"),
-            "https://x.com/v2/models"
-        );
-        // 非版本段（如网关前缀）仍追加 /v1
-        assert_eq!(
-            build_api_url("https://x.com/gateway", "/models"),
-            "https://x.com/gateway/v1/models"
-        );
-    }
-
-    #[test]
-    fn api_url_full_endpoint_not_appended() {
-        // base 已含完整端点路径时原样使用（如 Azure 部署 URL）
-        assert_eq!(
-            build_api_url(
-                "https://x.com/openai/deployments/d/chat/completions",
-                "/chat/completions"
+    fn api_url_respects_version_endpoint_and_query() {
+        for (base, path, expected) in [
+            ("", "/chat/completions", "/v1/chat/completions"),
+            ("/", "/models", "/v1/models"),
+            ("/gateway", "/models", "/gateway/v1/models"),
+            ("/v1/", "/messages", "/v1/messages"),
+            ("/v2", "/models", "/v2/models"),
+            ("/v1beta?key=abc", "/messages", "/v1beta/messages?key=abc"),
+            ("?api-version=1", "/models", "/v1/models?api-version=1"),
+            ("/v1/messages", "/messages", "/v1/messages"),
+            (
+                "/d/chat/completions?x=1&y=2",
+                "/chat/completions",
+                "/d/chat/completions?x=1&y=2",
             ),
-            "https://x.com/openai/deployments/d/chat/completions"
-        );
-        assert_eq!(
-            build_api_url("https://x.com/v1/messages", "/messages"),
-            "https://x.com/v1/messages"
-        );
-    }
-
-    #[test]
-    fn api_url_preserves_query() {
-        assert_eq!(
-            build_api_url("https://x.com/v1beta?key=abc", "/messages"),
-            "https://x.com/v1beta/messages?key=abc"
-        );
-        assert_eq!(
-            build_api_url("https://x.com?api-version=2024-01-01", "/chat/completions"),
-            "https://x.com/v1/chat/completions?api-version=2024-01-01"
-        );
-        // 完整端点 + query：不追加，query 原样保留
-        assert_eq!(
-            build_api_url(
-                "https://x.com/d/chat/completions?api-version=1&x=2",
-                "/chat/completions"
-            ),
-            "https://x.com/d/chat/completions?api-version=1&x=2"
-        );
+        ] {
+            let url = format!("https://example.com{base}");
+            assert_eq!(
+                build_api_url(&url, path),
+                format!("https://example.com{expected}"),
+                "{url}"
+            );
+        }
     }
 
     #[test]

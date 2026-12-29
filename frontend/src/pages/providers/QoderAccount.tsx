@@ -89,7 +89,7 @@ function CreditsCard({ credits, total }: { credits: number; total: unknown }) {
   )
 }
 
-export function QoderAccountPanel({ id }: { id: string }) {
+export function QoderAccountPanel({ id, onUpdated }: { id: string; onUpdated: () => void }) {
   const cached = readAccountCache('qoder', id)
   const [info, setInfo] = useState<Info | null>(cached)
   const [loading, setLoading] = useState(!cached)
@@ -139,6 +139,7 @@ export function QoderAccountPanel({ id }: { id: string }) {
       const r = await api<Info>('POST', `/api/providers/${id}/qoder/account-info`, undefined, 60000)
       if (r.ok && hasData(r.data)) {
         apply(r.data)
+        onUpdated()
         setResult(null)
       } else {
         setResult({ title: '账号信息', steps: [{ label: '账号信息', ok: false, text: errMsg(r) }] })
@@ -157,10 +158,12 @@ export function QoderAccountPanel({ id }: { id: string }) {
         setResult({ title, steps: [{ label: '请求', ok: false, text: errMsg(r) }] })
         return
       }
+      await refresh()
       const all = claimSteps(r.data)
       const want = mode === 'pro' ? 'Pro 包' : mode === 'daily' ? '积分' : ''
       const steps = all.filter((s) => !want || s.label === want)
-      setResult({ title, steps: steps.length > 0 ? steps : all.length > 0 ? all : [{ label: '请求', ok: true, text: '上游没有返回结果' }] })
+      const reported = steps.length ? steps : all.length ? all : [{ label: '请求', ok: true, text: '上游没有返回结果' }]
+      setResult(previous => ({ title, steps: [...reported, ...(previous?.steps ?? [])] }))
     } finally {
       setBusy(false)
     }
@@ -173,7 +176,6 @@ export function QoderAccountPanel({ id }: { id: string }) {
   return (
     <section className="space-y-3">
       <SectionHeader
-        title="账号与活动"
         meta={info && <span title="后台自动刷新">更新于 {fmtClock(fetchedAt) || '—'}</span>}
         actions={info && (
           <>
@@ -181,19 +183,20 @@ export function QoderAccountPanel({ id }: { id: string }) {
             <Button size="sm" variant="outline" disabled={busy} onClick={() => void claim('all')}>全部可领</Button>
             <Button size="sm" variant="outline" disabled={busy} onClick={() => void claim('pro')}>Pro 包</Button>
             <Button size="sm" variant="outline" disabled={busy} onClick={() => void refresh()}>
-              {busy ? '处理中…' : '刷新'}
+              {busy ? '处理中…' : '更新账号与额度'}
             </Button>
           </>
         )}
       />
 
+      {result && <OperationResult title={result.title} steps={result.steps} onClose={() => setResult(null)} />}
       {loading ? (
         <PanelSkeleton blocks="cards" />
       ) : !info ? (
         <PanelEmpty
           title="还没有账号信息"
-          text="后台会自动拉取,也可以现在刷新。"
-          action={<Button size="sm" disabled={busy} onClick={() => void refresh()}>{busy ? '刷新中…' : '立即刷新'}</Button>}
+          text="后台会定期更新，也可以现在获取。"
+          action={<Button size="sm" disabled={busy} onClick={() => void refresh()}>{busy ? '刷新中…' : '更新账号与额度'}</Button>}
         />
       ) : quotaError ? (
         <Missing title="可用积分" reason={quotaError} />
@@ -201,7 +204,6 @@ export function QoderAccountPanel({ id }: { id: string }) {
         <PanelCard><p className="text-xs text-muted-foreground">没有读到可用积分。</p></PanelCard>
       ) : (
         <div className="space-y-3">
-          {result && <OperationResult title={result.title} steps={result.steps} onClose={() => setResult(null)} />}
           <CreditsCard credits={credits} total={total} />
         </div>
       )}

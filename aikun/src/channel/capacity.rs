@@ -396,36 +396,41 @@ pub fn quota_from_payload(kind: &str, payload: &Value) -> Option<QuotaInfo> {
     match kind.trim() {
         "zcode" => {
             let limits = payload.pointer("/quota/limits")?.as_array()?;
-            let mut best: Option<(f64, f64, Option<DateTime<Utc>>)> = None;
-            for l in limits {
-                let remaining = l.get("remaining").and_then(num);
-                let total = l.get("usage").and_then(num);
-                let reset = l.get("nextResetTime").and_then(parse_time_value);
-                let Some(remaining) = remaining else { continue };
-                let ratio = match total {
-                    Some(t) if t > 0.0 => remaining / t,
-                    _ => 1.0,
-                };
-                let reset_future = reset.filter(|r| *r > now);
-                match &best {
-                    None => best = Some((ratio, remaining, reset_future)),
-                    Some((prev_ratio, prev_rem, prev_reset)) => {
-                        if ratio < *prev_ratio || (ratio == *prev_ratio && remaining < *prev_rem) {
-                            best = Some((ratio, remaining, reset_future.or(*prev_reset)));
-                        } else if prev_reset.is_none() && reset_future.is_some() {
-                            best = Some((*prev_ratio, *prev_rem, reset_future));
-                        }
-                    }
-                }
-            }
-            let (_, remaining, reset_at) = best?;
-            let total = limits
+            // 分子、分母与重置时间必须来自同一个窗口。
+            limits
                 .iter()
-                .filter_map(|l| l.get("usage").and_then(num))
-                .reduce(f64::max);
-            // 总量取与剩余匹配的最大窗口值只用于展示比例;真正限制来自最小剩余。
-            let total = total.filter(|t| *t >= remaining);
-            mk("zcode", Some(remaining), total, "credits", reset_at)
+                .filter_map(|l| {
+                    let remaining = l.get("remaining").and_then(num)?;
+                    // 新旧响应的 usage 分别可能是总额、已用。number 也可能是窗口长度，
+                    // 只有与已用 + 剩余相符时才能作为总额（详情页同步此规则）。
+                    let total = l
+                        .get("usage")
+                        .and_then(num)
+                        .filter(|u| *u >= 0.0)
+                        .map(|usage| {
+                            let sum = usage + remaining;
+                            if usage < remaining || l.get("number").and_then(num) == Some(sum) {
+                                sum
+                            } else {
+                                usage
+                            }
+                        })
+                        .filter(|t| *t > 0.0);
+                    let reset = l
+                        .get("nextResetTime")
+                        .and_then(parse_time_value)
+                        .filter(|r| *r > now);
+                    let ratio = if remaining <= 0.0 {
+                        0.0
+                    } else {
+                        total.map_or(1.0, |t| remaining / t)
+                    };
+                    Some((ratio, remaining, total, reset))
+                })
+                .min_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)))
+                .and_then(|(_, remaining, total, reset)| {
+                    mk("zcode", Some(remaining), total, "credits", reset)
+                })
         }
         "minimax-code" => {
             let remains = payload.pointer("/quota/model_remains")?.as_array()?;
@@ -435,11 +440,21 @@ pub fn quota_from_payload(kind: &str, payload: &Value) -> Option<QuotaInfo> {
                 if name == "video" {
                     continue;
                 }
-                for (pct_key, end_key) in [
-                    ("current_interval_remaining_percent", "end_time"),
-                    ("current_weekly_remaining_percent", "weekly_end_time"),
+                for (prefix, end_key) in [
+                    ("current_interval", "end_time"),
+                    ("current_weekly", "weekly_end_time"),
                 ] {
-                    let Some(pct) = m.get(pct_key).and_then(num) else {
+                    let field = |suffix: &str| m.get(format!("{prefix}_{suffix}")).and_then(num);
+                    if field("status") == Some(3.0) {
+                        continue;
+                    }
+                    let Some(pct) = field("remaining_percent")
+                        .or_else(|| {
+                            let total = field("total_count").filter(|t| *t > 0.0)?;
+                            Some(field("usage_count")? / total * 100.0)
+                        })
+                        .map(|p| p.clamp(0.0, 100.0))
+                    else {
                         continue;
                     };
                     let reset = m
@@ -450,7 +465,7 @@ pub fn quota_from_payload(kind: &str, payload: &Value) -> Option<QuotaInfo> {
                         None => min_pct = Some((pct, reset)),
                         Some((p, r)) => {
                             if pct < p || (pct == p && r.is_none() && reset.is_some()) {
-                                min_pct = Some((pct, reset.or(r)));
+                                min_pct = Some((pct, reset));
                             }
                         }
                     }
@@ -534,9 +549,9 @@ pub fn quota_from_payload(kind: &str, payload: &Value) -> Option<QuotaInfo> {
                     .filter(|r| *r > now);
                 match best {
                     None => best = Some((pct, reset)),
-                    Some((p, r)) => {
+                    Some((p, _)) => {
                         if pct < p {
-                            best = Some((pct, reset.or(r)));
+                            best = Some((pct, reset));
                         }
                     }
                 }
@@ -546,7 +561,7 @@ pub fn quota_from_payload(kind: &str, payload: &Value) -> Option<QuotaInfo> {
             q.exhausted = pct <= 0.0;
             Some(q)
         }
-        "grok" => {
+        "grok-build" | "grok" => {
             let billing = payload.get("billing")?;
             let reset = billing
                 .get("period_end")
@@ -584,6 +599,21 @@ pub fn observe_account_info(provider_id: &str, kind: &str, payload: &Value) {
     });
 }
 
+// 重读落库快照不能把旧额度标成刚刚获取，也不能覆盖刚完成的手动刷新。
+pub fn restore_account_info(provider_id: &str, kind: &str, payload: &Value, fetched_at: &str) {
+    let Some(mut quota) = quota_from_payload(kind, payload) else {
+        return;
+    };
+    quota.updated_at = DateTime::parse_from_rfc3339(fetched_at)
+        .ok()
+        .map(|t| t.with_timezone(&Utc));
+    with_state(provider_id, |st| {
+        if st.quota.as_ref().and_then(|q| q.updated_at) <= quota.updated_at {
+            st.quota = Some(quota);
+        }
+    });
+}
+
 // ---------- 用量聚合 ----------
 
 /// 一次 DB 聚合的结果(per-provider)。
@@ -597,25 +627,33 @@ pub struct UsageRow {
     pub requests_10m: u64,
 }
 
-pub fn sync_usage(rows: Vec<UsageRow>, now: DateTime<Utc>) {
-    // 先清零:本轮聚合窗口里没有出现的渠道(本月无用量)不能保留旧值。
-    {
-        let mut map = states().lock().unwrap_or_else(|e| e.into_inner());
-        for st in map.values_mut() {
-            st.usage = UsageInfo::default();
-        }
-    }
-    for r in rows {
-        with_state(&r.provider_id, |st| {
-            st.usage = UsageInfo {
-                tokens_10m: r.tokens_10m,
-                tokens_1h: r.tokens_1h,
-                tokens_today: r.tokens_today,
-                tokens_month: r.tokens_month,
-                requests_10m: r.requests_10m,
+pub fn sync_usage<'a>(ids: impl Iterator<Item = &'a str>, rows: Vec<UsageRow>, now: DateTime<Utc>) {
+    // 聚合没有返回的渠道本月用量为零。整批发布，避免选路短暂读到清零的预算。
+    let mut usage: HashMap<_, _> = rows
+        .into_iter()
+        .map(|r| {
+            (
+                r.provider_id,
+                UsageInfo {
+                    tokens_10m: r.tokens_10m,
+                    tokens_1h: r.tokens_1h,
+                    tokens_today: r.tokens_today,
+                    tokens_month: r.tokens_month,
+                    requests_10m: r.requests_10m,
+                    updated_at: Some(now),
+                },
+            )
+        })
+        .collect();
+    let mut map = states().lock().unwrap_or_else(|e| e.into_inner());
+    for id in ids {
+        let st = map.entry(id.to_owned()).or_default();
+        if st.usage.updated_at.is_none_or(|last| last <= now) {
+            st.usage = usage.remove(id).unwrap_or(UsageInfo {
                 updated_at: Some(now),
-            };
-        });
+                ..Default::default()
+            });
+        }
     }
 }
 
@@ -826,6 +864,8 @@ pub fn view(provider: &Provider) -> Value {
         "cooldown_until": provider.cooldown_until,
         "cooldown_kind": provider.cooldown_kind,
         "credit_balance": provider.credit_balance,
+        "credit_blocked": super::selector::credit_exhausted(provider),
+        "breaker_open": super::breaker::is_skipped(&provider.id),
         "daily_token_budget": provider.daily_token_budget,
         "monthly_token_budget": provider.monthly_token_budget,
         "used_today": st.usage.tokens_today,
@@ -910,10 +950,25 @@ mod tests {
         assert_eq!(q.total, Some(10000.0));
         assert_eq!(q.source, "zcode");
         assert!(!q.exhausted);
+        let legacy = json!({"quota":{"limits":[
+            {"remaining":90,"usage":30,"number":120,"percentage":25},
+            {"remaining":40,"usage":80,"number":120,"percentage":66}
+        ]}});
+        let q = quota_from_payload("zcode", &legacy).unwrap();
+        assert_eq!((q.remaining, q.total), (Some(40.0), Some(120.0)));
+        let payload = json!({"quota":{"limits":[
+            {"remaining":50,"usage":200},
+            {"remaining":800,"usage":1000,"nextResetTime":4102444800000i64}
+        ]}});
+        let q = quota_from_payload("zcode", &payload).unwrap();
+        assert_eq!(
+            (q.remaining, q.total, q.reset_at),
+            (Some(50.0), Some(200.0), None)
+        );
     }
 
     #[test]
-    fn kimi_minimax_workbuddy_qoder_quota() {
+    fn subscription_quota_windows() {
         let kimi = json!({"usage": {"limit_5h": {"used_ratio": 0.2, "reset_time": "2030-01-01T00:00:00Z"}, "limit_7d": {"used_ratio": 0.9, "reset_time": "2030-01-02T00:00:00Z"}}});
         let q = quota_from_payload("kimi-code", &kimi).unwrap();
         assert!(q.remaining.unwrap() < 11.0 && q.remaining.unwrap() > 9.0);
@@ -923,6 +978,16 @@ mod tests {
         ]}});
         let q = quota_from_payload("minimax-code", &mm).unwrap();
         assert_eq!(q.remaining, Some(51.0));
+        let mm = json!({"quota":{"model_remains":[{"current_interval_remaining_percent":0,"current_interval_status":3,"current_weekly_total_count":80,"current_weekly_usage_count":20}]}});
+        assert_eq!(
+            quota_from_payload("minimax-code", &mm).unwrap().remaining,
+            Some(25.0)
+        );
+        let grok = json!({"billing":{"usage_percent":32}});
+        assert_eq!(
+            quota_from_payload("grok-build", &grok).unwrap().remaining,
+            Some(68.0)
+        );
         let wb = json!({"quota": {"Response": {"Data": {"Accounts": [
             {"CycleCapacityRemainPrecise": "0.68", "CycleCapacitySizePrecise": "5", "CycleEndTime": "2030-01-01 00:00:00"},
             {"CycleCapacityRemainPrecise": "1.5", "CycleCapacitySizePrecise": "10"}

@@ -7,13 +7,23 @@
 
 ## [Unreleased]
 
-### 部署:compose 拿来即起,不再需要手写配置
+## [0.12.0] - 2026-12-29
 
-- **`docker-compose.yml` 不需要预先准备 `.env`**:新增一次性任务 `init`,首次启动生成随机的 JWT 密钥与库口令,写进 `./secrets/aikun/.env` 与 `./secrets/postgres/password`(权限 600,属主为各镜像的运行用户),之后每次启动发现文件已在就跳过。密钥不写在 compose 里、也不进容器的环境变量;`.env` 变为可选,只用来放可选项。库有数据而口令文件丢失、或 `./secrets` 只剩一半时,`init` 拒绝启动并提示恢复,不会悄悄换一套新密钥。需要 Docker Compose 2.24+。
-- **PostgreSQL 服务改为官方 compose 示例的写法,镜像换成 `postgres:latest`**:去掉写死的 `user: "999:999"`、初始化参数与启动参数,口令经官方镜像的 `POSTGRES_PASSWORD_FILE` 从文件读取。此前 `./pgdata` 的属主不是容器内的 postgres(999)时服务起不来(`mkdir: cannot create directory '/var/lib/postgresql/18': Permission denied`),首次部署得先手动 `chown`;现在由官方入口脚本处理属主,目录不存在也会自动创建。`latest` 换到新的主版本后容器会拒绝启动、不会静默新建空库:届时把镜像钉回原主版本,再用 `pg_upgrade` 升级。
-- **其它**:两个常驻容器的日志由 Docker 滚动(单文件 10MB、保留 3 份),三个容器都带 `no-new-privileges`;网关镜像版本可用 `AIKUN_TAG` 钉住(默认 `latest`);删掉讲解性注释,只留几步用法。
-- **从旧版 compose 升级**:`.env` 里的 `AIKUN_JWT_SECRET` 与 `POSTGRES_PASSWORD` 可以保留(自动生成的值让位于 / 沿用它们),但要删掉 `AIKUN_DATABASE_URL` 这一行,否则它会盖掉自动生成的连接串;数据库已经在 PostgreSQL 18 上初始化过的,把镜像钉成 `postgres:18`。
-- **`env.example` 改为全注释的模板**:必填项不再带占位值——裸机运行时取消注释并填写(不填会被拒绝启动),复制成 `.env` 也不会盖掉自动生成的密钥。去掉只在上游指向模拟服务 / 私有化时才用的 12 个端点覆盖项(代码里仍可读到),修正 `AIKUN_IDLE_TIMEOUT_SECS` 的默认值说明(不设则沿用渠道超时,并非固定 300 秒);新增 `AIKUN_TAG`。
+### 升级前请先检查数据目录
+
+- 新部署使用 `./aikun-data` 和 PostgreSQL 18。**已有 `./pgdata` 的用户请先备份，在原 `.env` 加上 `AIKUN_DB_DIR=./pgdata`，保留原口令、签名密钥、加密密钥及已有的 `./secrets`。** 本次升级不会自动搬移数据。
+- 可直接使用本页的 `docker-compose.yml`，默认镜像为 `ghcr.io/zumpyx/aikun:0.12.0`。新部署运行 `docker compose up -d --wait` 即可，首次自建凭据保存在 `./secrets`。请与数据库分开备份。
+
+### 订阅与调度
+
+- 重做运营总览和渠道管理，集中展示订阅余量、Token 消耗、重置时间和调度状态。统一列表操作，将账号专属功能放入详情，合并重复刷新入口。
+- 更新渠道图标和窄屏布局，导航改为「代理节点」和「密钥管理」。新增 Z.ai Coding Plan、MiniMax 国际 API、腾讯云 TokenHub 国际的 API Key 预设。
+- 修正额度识别、容量降权和多渠道重试选择，减少无效重试。修复渠道导出遗漏、价格分页与前端请求状态处理问题。
+
+### 部署和发布
+
+- 默认容器名为 `aikun`、`aikun-db`、`aikun-init`。增加目录与凭据一致性检查，支持按项目名隔离实例、设置监听地址及处理数据库口令中的特殊字符。
+- 发布附件包含六个平台的程序包、对应版本的 Compose、配置模板和 SHA256SUMS。精简重复测试，在持续集成中检查前端核心行为和 Compose 配置。
 
 ## [0.11.0] - 2026-12-29
 

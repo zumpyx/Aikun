@@ -353,29 +353,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn password_hash_roundtrip() {
-        let hash = hash_password("correct horse").unwrap();
-        assert!(verify_password("correct horse", &hash).unwrap());
-        assert!(!verify_password("wrong", &hash).unwrap());
-    }
-
-    #[test]
-    fn verify_rejects_malformed_hash() {
-        assert!(verify_password("x", "not-a-hash").is_err());
-    }
-
-    #[test]
-    fn random_password_shape_and_uniqueness() {
-        let p1 = generate_random_password();
-        let p2 = generate_random_password();
-        assert_eq!(p1.len(), 16);
-        assert!(p1.chars().all(|c| c.is_ascii_alphanumeric()));
-        // Ambiguous characters are excluded by the charset.
-        assert!(!p1.contains(['0', 'O', '1', 'l', 'I']));
-        assert_ne!(p1, p2);
-    }
-
-    #[test]
     fn expiry_parsing_formats() {
         assert!(parse_expiry("2030-01-02T03:04:05Z").is_some());
         assert!(parse_expiry("2030-01-02T03:04").is_some());
@@ -385,15 +362,6 @@ mod tests {
         assert_eq!(d.to_rfc3339(), "2030-01-02T00:00:00+00:00");
         assert!(parse_expiry("").is_none());
         assert!(parse_expiry("not a date").is_none());
-    }
-
-    #[test]
-    fn api_key_hash_shape() {
-        let h = hash_api_key("sk-test");
-        assert_eq!(h.len(), 64);
-        assert!(h.chars().all(|c| c.is_ascii_hexdigit()));
-        assert_eq!(h, hash_api_key("sk-test"));
-        assert_ne!(h, hash_api_key("sk-other"));
     }
 
     #[test]

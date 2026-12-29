@@ -16,20 +16,10 @@ mod common;
 
 use std::time::Duration;
 
-use common::{KeyLimits, MockUpstream, ProviderSeed, TestApp};
+use common::{KeyLimits, MockUpstream, ProviderSeed, TestApp, chat_completions as chat};
 use serde_json::{Value, json};
 
 const WAIT: Duration = Duration::from_secs(5);
-
-async fn chat(app: &TestApp, key: &str) -> reqwest::Response {
-    app.client()
-        .post(format!("{}/v1/chat/completions", app.base))
-        .bearer_auth(key)
-        .json(&json!({"model": "gpt-4", "messages": [{"role": "user", "content": "hi"}]}))
-        .send()
-        .await
-        .unwrap()
-}
 
 /// 管理端 PATCH 渠道(换上游地址)→ 下一请求必须走新地址。
 /// 这是对「缓存与 DB 不一致」的核心防御(roadmap §四.5):若快照未在

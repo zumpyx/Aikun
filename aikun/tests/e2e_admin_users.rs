@@ -21,25 +21,8 @@
 
 mod common;
 
-use common::TestApp;
+use common::{TestApp, assert_problem};
 use serde_json::{Value, json};
-
-/// 断言 problem+json 错误体:状态 + content-type + code,返回整个 body。
-async fn assert_problem(res: reqwest::Response, status: u16, code: &str) -> Value {
-    assert_eq!(res.status(), status, "{:?}", res.text().await);
-    let ct = res
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or_default();
-    assert!(
-        ct.starts_with("application/problem+json"),
-        "content-type 应为 problem+json,实际 {ct}"
-    );
-    let body: Value = res.json().await.unwrap();
-    assert_eq!(body["code"].as_str(), Some(code), "{body}");
-    body
-}
 
 /// 经新路径创建一个用户,返回 (id, username)。
 async fn create_user(
@@ -709,6 +692,25 @@ async fn balance_adjust_records_transaction_atomically() {
         .await
         .unwrap();
     assert_problem(missing, 404, "not_found").await;
+
+    // 金额按 4 位小数落地:12.345678 元 → 12.3457 元(70 + 12.3457 = 82.3457)
+    let resp = client
+        .post(format!(
+            "{}/api/users/{}/balance-transactions",
+            app.base, user.id
+        ))
+        .bearer_auth(&jwt)
+        .json(&json!({"amount": 12.345678}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 201);
+    let body: Value = resp.json().await.unwrap();
+    let balance = body["balance"].as_f64().unwrap();
+    assert!(
+        (balance - 82.3457).abs() < 1e-9,
+        "12.345678 应落成 12.3457,余额 {balance}"
+    );
 }
 
 /// 流水查询的过滤/分页/limit clamp(默认 50、clamp 1..=200,语义 #3;
@@ -767,6 +769,7 @@ async fn transactions_list_filter_and_pagination() {
         .await
         .unwrap();
     assert_eq!(mine["total"], 2);
+    assert_eq!(mine["items"].as_array().unwrap().len(), 2);
     assert!(
         mine["items"]
             .as_array()

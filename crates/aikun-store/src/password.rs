@@ -64,6 +64,7 @@ mod tests {
         let p1 = generate_random_password();
         let p2 = generate_random_password();
         assert_eq!(p1.len(), 16);
+        assert!(!p1.contains(['0', 'O', '1', 'l', 'I']));
         assert_ne!(p1, p2);
         assert!(p1.chars().all(|c| c.is_ascii_alphanumeric()));
     }
@@ -72,6 +73,7 @@ mod tests {
     fn api_key_hash_stable_and_distinct() {
         let h = hash_api_key("sk-test");
         assert_eq!(h.len(), 64); // sha256 hex
+        assert!(h.chars().all(|c| c.is_ascii_hexdigit()));
         assert_eq!(h, hash_api_key("sk-test"));
         assert_ne!(h, hash_api_key("sk-other"));
     }

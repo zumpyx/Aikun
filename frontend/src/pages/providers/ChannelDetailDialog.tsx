@@ -4,7 +4,7 @@
 // ZCode / MiniMax / Grok Build / Kimi Code / WorkBuddy / Qoder,其余类型没有账号区。
 import { useEffect, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { api, errMsg } from '@/lib/api'
+import { api, errMsg, readData } from '@/lib/api'
 import { Badge } from '@/components/ui/badge'
 import { Dialog } from '@/components/ui/dialog'
 import { sonnerToast } from '@/lib/toast'
@@ -53,11 +53,13 @@ const canonMapping = (v: unknown): string => {
 
 // ---- 详情 ----
 
-export function ChannelDetailDialog({ target, onClose, onDone, onClaim, claiming }: {
+export function ChannelDetailDialog({ target, cap, management, onClose, onDone, onClaim, claiming }: {
+  cap?: ChannelCapacity
+  management: React.ReactNode
   target: ProviderDetail
   onClose: () => void
   onDone: () => void
-  onClaim: (id: string, name: string) => Promise<void>
+  onClaim: (id: string, name: string) => Promise<boolean>
   claiming: Set<string>
 }) {
   const qc = useQueryClient()
@@ -100,28 +102,6 @@ export function ChannelDetailDialog({ target, onClose, onDone, onClaim, claiming
     const t = window.setInterval(() => setNow(Date.now()), 1000)
     return () => window.clearInterval(t)
   }, [])
-  const [capBusy, setCapBusy] = useState(false)
-  const capacityQuery = useQuery({
-    queryKey: ['channel-capacity'],
-    queryFn: async () => (await api<{ items: ChannelCapacity[] }>('GET', '/api/channels/capacity')).data.items ?? [],
-    refetchInterval: 15000,
-  })
-  const cap = capacityQuery.data?.find((c) => c.provider_id === target.id)
-  const refreshCapacity = async () => {
-    setCapBusy(true)
-    try {
-      const r = await api('POST', '/api/channels/capacity')
-      if (!r.ok) {
-        sonnerToast.error(errMsg(r))
-        return
-      }
-      await capacityQuery.refetch()
-    } catch (e) {
-      sonnerToast.error(e instanceof Error ? e.message : '容量同步失败')
-    } finally {
-      setCapBusy(false)
-    }
-  }
   const [testingModel, setTestingModel] = useState<string | null>(null)
   const [modelResult, setModelResult] = useState<Record<string, string>>({})
 
@@ -138,10 +118,7 @@ export function ChannelDetailDialog({ target, onClose, onDone, onClaim, claiming
     setMapping(toMapping(target.model_mapping))
   }, [target.model_mapping])
 
-  const invalidate = () => {
-    void qc.invalidateQueries({ queryKey: ['channels'] })
-    onDone()
-  }
+  const invalidate = onDone
 
   // silent:签到后紧接着的静默刷新(结果已经由签到本身的 toast 报告)。拉之前可能
   // 先换一次 access token(refresh token 续期),再串行打三个上游接口:给 60s。
@@ -200,8 +177,8 @@ export function ChannelDetailDialog({ target, onClose, onDone, onClaim, claiming
   // 缓存读(GET 零上游调用);「获取/重新获取」走 POST 拉新并刷新缓存
   const cached = useQuery({
     queryKey: ['zcode-account-cached', target.id],
-    queryFn: async () => (await api<{ fetched_at?: string | null; info?: ZcodeAccountInfo | null }>(
-      'GET', `/api/providers/${target.id}/zcode/account-info`)).data,
+    queryFn: () => readData<{ fetched_at?: string | null; info?: ZcodeAccountInfo | null }>(
+      `/api/providers/${target.id}/zcode/account-info`),
     enabled: isZcode, retry: false,
     // 后台自动刷新完成后,开着的详情页自动跟着更新(只读缓存,零上游调用);
     // 关闭详情后保留缓存一小时,重开先显示上次结果再静默校准。
@@ -437,9 +414,9 @@ export function ChannelDetailDialog({ target, onClose, onDone, onClaim, claiming
 
   const info = cached.data?.info
   const models = target.models ?? []
-  const offPeak = isZcode && beijingOffPeakNow()
+  const offPeak = domestic && beijingOffPeakNow()
   // GLM-5.4 在周末窗口走 1 亿额度,其余模型(含已结束的 GLM-5.3-Flash)不标。
-  const laneBadge = isZcode ? (m: string) => {
+  const laneBadge = domestic ? (m: string) => {
     if (!isGlm54(m)) return null
     return offPeak ? (
       <Badge tone="success" title="周五 23:00–周一 09:00 优先走 1 亿额度">周末额度</Badge>
@@ -453,7 +430,7 @@ export function ChannelDetailDialog({ target, onClose, onDone, onClaim, claiming
       info={info} loading={cached.isLoading} fetching={fetching} fetchedAt={cached.data?.fetched_at}
       domestic={domestic} claiming={claiming.has(target.id)} resetBusy={resetBusy}
       onRefresh={() => void refreshInfo()}
-      onClaim={() => void onClaim(target.id, target.name)}
+      onClaim={async () => { if (await onClaim(target.id, target.name)) await refreshInfo(true) }}
       onReset={(t) => void useReset(t)}
     />
   ) : isMiniMax ? (
@@ -467,22 +444,20 @@ export function ChannelDetailDialog({ target, onClose, onDone, onClaim, claiming
   ) : isKimi ? (
     <KimiAccountPanel info={oauthInfo} loading={!accountLoaded} error={oauthError} busy={oauthBusy} onRefresh={() => void refreshOAuthAccount()} />
   ) : isWorkBuddy ? (
-    <WorkBuddyAccountPanel id={target.id} />
+    <WorkBuddyAccountPanel id={target.id} onUpdated={invalidate} />
   ) : isQoder ? (
-    <QoderAccountPanel id={target.id} />
+    <QoderAccountPanel id={target.id} onUpdated={invalidate} />
   ) : null
 
   return (
     <Dialog open onOpenChange={onClose}>
       <DetailLayout
         target={target} now={now}
-        cap={cap} capLoading={capacityQuery.isLoading} capBusy={capBusy}
+        cap={cap} account={account} management={management}
         resetting={resetting} clearingCooldown={clearingCooldown}
         onResetState={() => void resetState()}
-        onRefreshCapacity={() => void refreshCapacity()}
         onClearCooldown={() => void clearCooldown()}
       >
-        {account}
         <ModelsSection
           models={models}
           testingKey={testingModel}
@@ -499,7 +474,7 @@ export function ChannelDetailDialog({ target, onClose, onDone, onClaim, claiming
           onSaveMapping={(next) => void saveMapping(next)}
           savingMapping={savingMapping}
           badgeOf={laneBadge}
-          note={isZcode ? '周末窗口（周五 23:00–周一 09:00）GLM-5.4 优先用 1 亿额度' : undefined}
+          note={domestic ? '周末窗口（周五 23:00–周一 09:00）GLM-5.4 优先用 1 亿额度' : undefined}
         />
       </DetailLayout>
       {modelPicker && (

@@ -60,14 +60,14 @@ function initialForm(def: BuiltinDef | null, editing: ProviderDetail | null): Fo
   // OAuth 托管类型不能在表单里用粘贴的 refresh token 换发,所以新建时不预填模型。
   return {
     name: editing?.name ?? def?.name ?? '',
-    note: editing?.note ?? '',
+    note: editing?.note ?? def?.note ?? '',
     website: editing?.website_url ?? def?.website_url ?? '',
     // 新建内置渠道落库为该内置类型;编辑态保持库存值不动
     kind: editing
-      ? (editing.channel_kind && editing.channel_kind !== 'generic' ? editing.channel_kind : '')
+      ? (editing.channel_kind ?? '')
       : (def?.kind ?? ''),
     protocols,
-    defaultProtocol: editing?.default_protocol || protocols[0],
+    defaultProtocol: editing?.default_protocol || def?.default_protocol || protocols[0],
     urlOpenai: editing?.openai_base_url ?? def?.openai_base_url ?? '',
     urlAnthropic: editing?.anthropic_base_url ?? def?.anthropic_base_url ?? '',
     balanceUrl: editing?.balance_url ?? def?.balance_url ?? '',
@@ -160,6 +160,7 @@ export function ChannelFormDialog({ def, batch = false, editing = null, onOpenCh
   const noteLocked = !!def?.note
   const invalidate = () => {
     void qc.invalidateQueries({ queryKey: ['channels'] })
+    void qc.invalidateQueries({ queryKey: ['channel-capacity'] })
     void qc.invalidateQueries({ queryKey: ['providers'] })
   }
 
@@ -312,7 +313,7 @@ function ChannelFormFields({ form, setForm, batch, def, editing, noteLocked }: {
     setForm((f) => ({ ...f, modelsStatus: '正在获取最新模型…', fetching: true }))
     try {
       const r = await api<{ models?: string[] }>('POST', '/api/providers/fetch-models', {
-        base_url: def ? (def.anthropic_base_url || def.openai_base_url) : urlFor(proto),
+        base_url: urlFor(proto),
         api_key: apiKey,
         protocol: proto,
         proxy_url: form.proxy === PROXY_KEEP ? '' : form.proxy.trim(),
@@ -386,6 +387,12 @@ function ChannelFormFields({ form, setForm, batch, def, editing, noteLocked }: {
           {def.hint}
           {def.docs_url && <> · <a className="text-primary hover:underline" href={def.docs_url} target="_blank" rel="noopener">文档</a></>}
         </p>
+      )}
+      {def && !def.batchKeys && (
+        <div className="space-y-1 rounded-lg bg-slate-50 px-3 py-2 text-xs">
+          {form.urlOpenai && <p className="break-all">OpenAI · {form.urlOpenai}</p>}
+          {form.urlAnthropic && <p className="break-all">Anthropic · {form.urlAnthropic}</p>}
+        </div>
       )}
       {!def && !editing && (
         <div className="space-y-1.5">

@@ -1006,20 +1006,4 @@ mod tests {
         let dangling = json!({"type": "object", "properties": {"default": {"$ref": "#/$defs/Missing"}}, "$defs": {"X": {"type": "string"}}});
         assert_eq!(normalize_tool_schema(&dangling), dangling);
     }
-
-    /// 注册表:类型合法、归入反代应用、凭证托管、一律直连。
-    #[test]
-    fn registry_and_default_models() {
-        let reg = crate::registry();
-        assert!(reg.is_valid_kind(KIND));
-        assert_eq!(reg.resolve(KIND).kind(), KIND);
-        assert!(reg.proxy_kinds().contains(&KIND));
-        assert!(reg.resolve(KIND).oauth_managed(), "凭证托管渠道");
-        assert!(reg.resolve(KIND).force_direct(), "一律直连");
-        assert!(
-            !reg.resolve("grok-build").force_direct(),
-            "其余类型默认走渠道代理"
-        );
-        assert_eq!(OAUTH_CLIENT_ID.len(), 36);
-    }
 }

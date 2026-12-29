@@ -29,49 +29,13 @@ mod common;
 
 use std::time::Duration;
 
-use common::{ProviderSeed, TestApp};
+use common::{ProviderSeed, TestApp, assert_problem, completion_with_usage};
 use serde_json::{Value, json};
 
 const WAIT: Duration = Duration::from_secs(10);
 
 /// 日志搜索用例里「已删除渠道」的 id(providers 表里没有这一行)。
 const GONE_PROVIDER: &str = "01GONEPROVIDER0000000000000";
-
-/// 断言响应为 problem+json 且 code 符合预期,返回整个 body 供补充断言。
-async fn assert_problem(res: reqwest::Response, status: u16, code: &str) -> Value {
-    assert_eq!(res.status(), status, "{:?}", res.text().await);
-    let ct = res
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or_default();
-    assert!(
-        ct.starts_with("application/problem+json"),
-        "content-type 应为 problem+json,实际 {ct}"
-    );
-    let body: Value = res.json().await.unwrap();
-    assert_eq!(body["code"].as_str(), Some(code), "{body}");
-    body
-}
-
-/// 受控 usage 的 OpenAI 补全(日志用例需要精确 token 数)。
-fn completion_with_usage(prompt: i64, completion: i64) -> Value {
-    json!({
-        "id": "chatcmpl-mock",
-        "object": "chat.completion",
-        "model": "mock-model",
-        "choices": [{
-            "index": 0,
-            "message": {"role": "assistant", "content": "OK"},
-            "finish_reason": "stop"
-        }],
-        "usage": {
-            "prompt_tokens": prompt,
-            "completion_tokens": completion,
-            "total_tokens": prompt + completion
-        }
-    })
-}
 
 /// GET /api/users/me + GET /api/system/version 新路径:
 /// 200 形状(balance 元、时间 RFC3339、无 password_hash)、匿名 401、

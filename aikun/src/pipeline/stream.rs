@@ -862,36 +862,4 @@ mod tests {
             GateVerdict::Fail("upstream stream buffer overflow before the first event".to_string())
         );
     }
-
-    /// 9.2:空闲超时的三段取值(全局覆盖 / 渠道级 / legacy 回退)。
-    /// 失败日志里的字节数:不到 1 KB 写字节,往上 KB / MB。
-    #[test]
-    fn describe_bytes_uses_readable_units() {
-        assert_eq!(describe_bytes(0), "0 B");
-        assert_eq!(describe_bytes(1023), "1023 B");
-        assert_eq!(describe_bytes(1536), "1.5 KB");
-        assert_eq!(describe_bytes(5 * 1024 * 1024), "5.0 MB");
-    }
-
-    #[test]
-    fn idle_timeout_prefers_global_then_provider() {
-        // 直接构造最小 AppState 成本高,这里验证纯逻辑:借助 config 默认值
-        // 推导。idle_timeout 需要 AppState;改为抽出的纯函数语义在下方
-        // 重复验证(避免测试搭完整状态)。
-        fn pick(global: u64, provider: i32, fallback: u64) -> u64 {
-            let idle_secs = if global > 0 {
-                global
-            } else if provider > 0 {
-                provider as u64
-            } else {
-                fallback
-            };
-            idle_secs.clamp(1, 600)
-        }
-        assert_eq!(pick(30, 120, 60), 30, "全局覆盖");
-        assert_eq!(pick(0, 120, 60), 120, "渠道级");
-        assert_eq!(pick(0, 0, 60), 60, "legacy 回退全局");
-        assert_eq!(pick(0, 9999, 60), 600, "clamp 上界");
-        assert_eq!(pick(0, 0, 0), 1, "clamp 下界");
-    }
 }

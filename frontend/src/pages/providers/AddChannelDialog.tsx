@@ -3,7 +3,8 @@
 // batchKeys 的走「添加账号」弹窗,其余走单条表单。
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent } from '@/components/ui/dialog'
-import { BUILTINS, COMING_SOON, type BuiltinDef } from './registry'
+import { ChannelIcon } from './ChannelIcon'
+import { BUILTINS, INTERNATIONAL, type BuiltinDef } from './registry'
 
 export type AddPick =
   | { kind: 'account'; def: BuiltinDef }
@@ -20,24 +21,25 @@ function builtinSummary(def: BuiltinDef): string {
 export function AddChannelDialog({ onPick, onClose }: { onPick: (p: AddPick) => void; onClose: () => void }) {
   return (
     <Dialog open onOpenChange={(v) => { if (!v) onClose() }}>
-      <DialogContent title="添加渠道">
+      <DialogContent title="添加渠道" className="w-[min(94vw,680px)] rounded-2xl">
         <div className="space-y-4">
-          <div className="space-y-2">
-            <h4 className="text-xs font-medium text-muted-foreground">内置支持</h4>
-            <div className="grid gap-2 sm:grid-cols-2">
-              {BUILTINS.map((def) => (
-                <button key={def.id} type="button" className={`${CARD} hover:bg-muted`} onClick={() => onPick(def.batchKeys ? { kind: 'account', def } : { kind: 'form', def, batch: false })}>
-                  <div className="text-sm font-semibold leading-relaxed">{def.label}</div>
-                  <div className="mt-0.5 text-xs leading-relaxed text-muted-foreground">{builtinSummary(def)}</div>
-                </button>
-              ))}
-              {COMING_SOON.map((c) => (
-                <button key={c.id} type="button" className={CARD} disabled>
-                  <div className="text-sm font-semibold text-muted-foreground">{c.label} <span className="text-xs font-normal">待接入</span></div>
-                </button>
-              ))}
-            </div>
-          </div>
+          {([['内置应用', BUILTINS], ['国际 API · 独立密钥', INTERNATIONAL]] as const).map(([title,defs]) => (
+            <section key={title} className="space-y-2">
+              <h4 className="text-xs font-medium text-muted-foreground">{title}</h4>
+              <div className="grid gap-2 sm:grid-cols-2">
+                {defs.map(def => (
+                  <button key={def.id} type="button" className={`${CARD} flex items-center gap-3 hover:border-indigo-300 hover:bg-indigo-50/50`}
+                    onClick={() => onPick(def.batchKeys ? { kind: 'account', def } : { kind: 'form', def, batch: false })}>
+                    <ChannelIcon kind={def.kind === 'generic' ? def.id : def.kind}/>
+                    <span>
+                      <span className="block text-sm font-semibold">{def.label}</span>
+                      <span className="subtle block">{def.id === 'tokenhub-intl' ? '标准 API Key · 按量计费' : builtinSummary(def)}</span>
+                    </span>
+                  </button>
+                ))}
+              </div>
+            </section>
+          ))}
           <div className="space-y-2">
             <h4 className="text-xs font-medium text-muted-foreground">自定义</h4>
             <button type="button" className={`${CARD} block w-full hover:bg-muted`} onClick={() => onPick({ kind: 'form', def: null, batch: false })}>

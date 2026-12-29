@@ -15,14 +15,15 @@
 ## 特性
 
 - **多协议接入**:同时暴露 OpenAI(`/v1/chat/completions`)、OpenAI Responses(`/v1/responses`,可用于 codex)与 Anthropic(`/v1/messages`)兼容端点。请求在网关内部自动转换为渠道的原生协议,双向转换覆盖流式、工具调用与图片;embeddings / moderations / images / rerank 端点按模型选路字节级透传(仅 openai 协议渠道,无协议转换)
-- **多渠道聚合**:同一模型可挂多个渠道。第一次按延迟、优先级、权重、健康度加权选路,之后同一把 API Key 请求同一个模型会固定走这个渠道(上游提示缓存按渠道分开,中途换渠道等于缓存作废);这个渠道失败、不健康或解不开密钥时才切换,切换成功后改钉到新渠道。连续失败或凭证失效(401/403)自动禁用渠道;上游限流或额度不足时渠道**临时冷却**(默认限流 5 分钟、额度不足 10 分钟,上游 `Retry-After` 优先,每渠道可覆盖),到期自动恢复,期间的请求直接走其它渠道;同一渠道连续冷却失败超过 5 次后等待时间逐次翻倍、最长 24 小时,成功请求或手动启用/解除冷却/重置状态会重新计时;连续失败自动禁用的渠道在健康探测通过后自动重新启用;支持按 API Key 批量添加(每行一个 key 各建一个渠道,保留 key↔账号 1:1 对应,重复 key 按哈希自动拒绝)
+- **多渠道聚合**：同一模型可以关联多个渠道。系统根据优先级、权重、延迟、健康度和可用额度选路，支持软亲和、硬亲和或关闭亲和。限流或额度不足时临时冷却，到期后恢复。请求失败时按重试预算切换可用渠道。
+- **订阅凭证续期**：OAuth 托管渠道在使用前检查临时令牌，临近过期时自动换发。请求收到上游 401 时会尝试换发并重试一次。ZCode 的临时 PAT 被拒时也会尝试重新签发一次。长期授权被撤销后需重新授权，固定 API Key 失效需手动更换。
 - **渠道级代理**:每个渠道可单独配置 Socks5 / HTTP 代理,并可一键创建渠道副本,方便管理同渠道的多个账号
 - **模型映射**:每个渠道可配「请求的模型名 → 发往上游的模型名」:给长名字起别名(请求 `deepseek-flash`、发往上游 `deepseek-v4.1-flash`)、让多个渠道以同一个名字对外提供服务,或把某个模型重定向到同渠道的另一个模型。别名参与选路并出现在 `/v1/models`,响应里回显请求名,计价与密钥白名单按别名算;渠道表单与详情里逐行编辑,详情里可按别名实测
 - **计费与兑换码**:按模型价格表实时计费(整数微元记账,无浮点漂移);余额不足即 402 拒绝请求;管理员可批量生成兑换码,用户在钱包页自助充值,并查看当前在售模型的只读价格
 - **Key 限额**:每把 API Key 可独立配置每分钟请求数、每日 Token 额度与并发请求上限
 - **健康观测**:渠道健康检查(默认每 30 秒 ping 一次)+ 模型级测试矩阵(每 30 分钟自动探测,绿/红/灰小方格一目了然),也可手动单点测试或一键全测
 - **渠道适配器**:每种上游是一个渠道适配器(`ChannelAdapter`),URL、鉴权、请求/响应修补都在适配器里;兼容 OpenAI/Anthropic 的上游直接用「通用」类型,特殊上游(如 Grok Build、Kimi Code、MiniMax Code、WorkBuddy、Qoder)新增一个适配器即可接入,详见 [docs/refactor-plan.md](docs/refactor-plan.md)
-- **响应缓存**:非流式请求的网关侧响应缓存,默认关闭;进程内内存后端(零外部依赖),按用户隔离、命中照常计费;管理端「数据总览」卡可运行时切换 `off` / `deterministic` / `always` 与 TTL,实时查看命中 / 未命中 / 写入 / 缓存条目与命中率(`GET/PATCH /api/cache`)
+- **响应缓存**:非流式请求的网关侧响应缓存,默认关闭;进程内内存后端(零外部依赖),按用户隔离、命中照常计费;管理端「运营总览 → 流量分析」可运行时切换 `off` / `deterministic` / `always` 与 TTL,实时查看命中 / 未命中 / 写入 / 缓存条目与命中率(`GET/PATCH /api/cache`)
 - **容量感知调度**:每次上游响应记录 `rate-limit` 剩余量(remaining=0 冷却到 reset 时间);订阅渠道从账号额度快照(ZCode 限额窗口 / MiniMax 百分比 / WorkBuddy·Qoder credits / Kimi·Grok 额度)取剩余量并由后台定时刷新;通用渠道可设每日 / 每月 Token 预算。后台按 `request_logs` 聚合消耗速率与已用量,剩余偏低或预计很快耗尽时自动降权换渠道,明确耗尽则冷却到重置时间(`GET /api/channels/capacity`,渠道详情可看今日 / 本月消耗、速率、预计耗尽与余量)
 - **限流 / 排队不重试**:429、额度不足(402 / 额度类 403)与平台排队不再等待或重试同一渠道;Qoder 排队与 ZCode 闲时免费通道排队立即置冷却并切换渠道,ZCode「限额将在 … 重置」等错误体里的重置时间直接作为冷却截止;全部渠道都耗尽时回 429 + `Retry-After`
 - **渠道信息自动更新(限速)**:订阅渠道(ZCode / MiniMax / WorkBuddy / Qoder / Kimi / Grok)的账号信息与额度快照由后台自动刷新,默认每渠道 300s 一次、按渠道 id 确定性错峰(≤ 间隔的 1/4)、任意两次上游刷新至少间隔 1500ms、失败指数退避(最长 1 小时)、全局单并发;详情页打开自动读取缓存并每 20~30s 轮询(只读缓存,零上游调用),不用每次点「重新获取」;没有缓存/过期的渠道由后台调度自动拉取。后台自动刷新**不会覆盖渠道模型清单**:上游目录里未加入渠道的模型在详情页以提醒展示,点「查看并同步」由你勾选确认;手动「获取模型 / 重新获取」仍按原行为同步模型目录。
@@ -73,39 +74,37 @@ export AIKUN_DATABASE_URL='postgres://用户:口令@127.0.0.1:5432/aikun'
 
 浏览器打开 `http://localhost:3000` 即为管理端。首次启动会创建管理员账号 `admin`,**随机密码只在启动日志中打印一次**,请立即登录并修改。注意:Docker 部署下 `docker logs aikun` 在容器存活期内可随时回捞该密码,改密后按需清理/滚动容器日志。
 
-### 3. Docker 部署(可选)
+### 3. Docker 部署
 
-镜像发布在 GHCR(`ghcr.io/zumpyx/aikun`),多架构(linux/amd64、linux/arm64),约 20MB。`docker-compose.yml` 就是生产部署配置(需要 Docker Compose 2.24+):**网关用发布的轻量镜像,数据库用官方 `postgres:latest` 镜像**,不需要预先准备配置文件——JWT 密钥与库口令在首次启动时自动生成。
+使用 Docker Compose 2.24+。从 [发布页](https://github.com/zumpyx/Aikun/releases) 下载 `docker-compose.yml`，在独立目录执行以下命令。新部署无需预先创建 `.env`。已有数据请先阅读下方升级说明。
 
 ```bash
-# 方式一:docker compose(推荐)
-docker compose pull && docker compose up -d
-docker logs aikun   # 首次启动查看随机 admin 密码
-
-# 方式二:纯 docker(数据库自备)
-docker run -d --name aikun --restart unless-stopped \
-  -p 3001:3000 \
-  -e AIKUN_JWT_SECRET=$(openssl rand -hex 32) \
-  -e 'AIKUN_DATABASE_URL=postgres://user:password@host:5432/aikun' \
-  ghcr.io/zumpyx/aikun:latest
+docker compose pull
+docker compose up -d --wait
+curl -fsS http://127.0.0.1:3001/api/health
+docker compose logs aikun   # 首次启动查看初始管理员密码，登录后请修改
 ```
 
-compose 里的三个服务:
+| 默认容器名 | Compose 服务 | 用途 |
+| --- | --- | --- |
+| `aikun` | `aikun` | 网关与管理端，宿主机端口默认 3001 |
+| `aikun-db` | `postgres` | PostgreSQL 18，数据在 `./aikun-data`，不对宿主机发布 5432 |
+| `aikun-init` | `init` | 首次生成凭据，后续检查数据目录与凭据，正常退出码为 0 |
 
-- `init`:一次性任务。首次启动生成随机的 JWT 密钥与库口令,写进 `./secrets/aikun/.env`(网关的密钥与连接串)和 `./secrets/postgres/password`(PostgreSQL 读取的口令文件),权限 600、属主分别是两个镜像里的运行用户;之后每次启动发现文件已在就跳过。密钥不写在 compose 里,也不进容器的环境变量。
-- `postgres`:官方 `postgres:latest`,按官方 compose 示例的写法,不带自定义启动参数;口令经官方镜像的 `POSTGRES_PASSWORD_FILE` 从文件读取;数据 bind 挂到 `./pgdata`(备份用 `pg_dump`),目录不存在会自动创建,属主由镜像入口脚本处理;健康检查通过后网关才启动;默认不对宿主机开 5432,需要外部客户端时在 compose 里放开并只绑 `127.0.0.1`。`latest` 换到新的主版本后,容器会因为旧主版本的数据目录还在而拒绝启动(日志里有说明,不会静默新建空库):把镜像钉回原主版本即可恢复,要升级数据库再用 `pg_upgrade`。
-- `aikun`:GHCR 上的发布镜像,不在服务器上编译;`./secrets/aikun/.env` 挂在工作目录,密钥与连接串由程序启动时读取。宿主机端口改 `AIKUN_PORT`,镜像版本用 `AIKUN_TAG` 钉住(默认 `latest`)。
+同机多套实例请分别使用独立目录、不同的 `COMPOSE_PROJECT_NAME` 和 `AIKUN_PORT`。仅本机或同机反向代理访问时，在 `.env` 设置 `AIKUN_BIND_IP=127.0.0.1`。发布附件默认使用对应版本，仓库中的 Compose 默认跟踪 `latest`，均可通过 `AIKUN_TAG=0.12.0` 指定版本。镜像 `ghcr.io/zumpyx/aikun` 支持 linux/amd64 和 linux/arm64，内置 `aikun-migrate`。
 
-数据与密钥都在当前目录:库在 `./pgdata`,口令与密钥在 `./secrets`。备份时两者一起备——库有数据而口令文件丢失时 `init` 会拒绝启动并提示;想彻底重置就删掉这两个目录再 `docker compose up -d`(`docker compose down` 不会动它们)。
+**备份与恢复**
 
-可选配置(超时、缓存、自动任务等)写进同目录的 `.env` 即对容器生效(模板见 `env.example`;没有这个文件也行)。**从旧版 compose 升级**:`.env` 里的 `AIKUN_JWT_SECRET` 与 `POSTGRES_PASSWORD` 可以保留(自动生成的值会沿用 / 让位于它们),但要删掉 `AIKUN_DATABASE_URL` 这一行——它会被原样注入容器,盖掉自动生成的连接串;数据库已经在 PostgreSQL 18 上初始化过的,把镜像改成 `postgres:18`。
+- 数据库保存渠道配置、加密后的上游凭证和用量。使用 `pg_dump` 备份，或停库后备份整个数据目录。
+- `./secrets/postgres/password` 保存数据库口令。`./secrets/aikun/.env` 保存内网连接串和自动生成的 JWT 签名密钥。连接数据库时需要口令，解密渠道凭证默认也需要原 JWT 密钥。请将 `./secrets` 和手动配置的 `.env` 与数据库分开安全备份，恢复时使用同一套配置。
+- 若使用外部 `AIKUN_JWT_SECRET`，请始终保留原值。已配置独立 `AIKUN_ENCRYPTION_KEY` 的部署必须保留该密钥。凭据缺失时请恢复备份，重新生成无法解密存量数据。Compose 不使用本地 `.secret` 文件。
+- 可选参数见 [env.example](env.example)。Compose 只传入配置中列出的应用选项，忽略裸机的 `AIKUN_DATABASE_URL` 与 `AIKUN_HOST`。自备数据库可直接用 `docker run` 配合 `--env-file` 提供连接串和签名密钥。
 
-三个容器都带 `no-new-privileges`,两个常驻容器的日志由 Docker 滚动(单文件 10MB、保留 3 份)。
+**从旧版 Compose 升级**
 
-容器内配置通过 `AIKUN_*` 环境变量注入(见下方配置表)。数据库不在镜像里,纯 `docker run` 时连接串指向你自己的实例。容器默认监听 `0.0.0.0:3000`。compose 里没有 `build`(服务器上不编译);要自己构建镜像用 `docker build -t ghcr.io/zumpyx/aikun:latest .`,产物同样内置 `aikun-migrate`(从 SurrealDB 升级时搬迁存量数据用)。
-
-
-配置加载口径:**裸机启动自动加载工作目录的 `.env`;Docker 部署经 compose 的 `env_file: .env` 注入容器**(这个文件可省略;也可直接写在 compose 的 `environment` 里,同名项 `environment` 优先)。自动生成的密钥与连接串来自挂进工作目录的 `secrets/aikun/.env`,优先级最低。
+1. 备份数据库、`.env` 和已有的 `./secrets`。确认数据库是 PostgreSQL 18，其他主版本需先按 PostgreSQL 的升级流程迁移。
+2. 在原部署目录保留原来的库名、用户名、口令、签名和加密密钥，在 `.env` 添加 `AIKUN_DB_DIR=./pgdata` 即可继续用旧目录。若想改名，先停库，确认目标目录不存在，再把原目录改名为 `aikun-data` 并同步修改配置。不要直接指向一个空目录。
+3. 替换 Compose 文件，检查原有 `AIKUN_TAG` 是否仍固定在旧版本。执行 `docker compose config --quiet`，再按上面的命令启动。用原管理员账号确认渠道和历史用量。若启动检查失败，可查看 `docker compose logs init`。
 
 ### 4. 从源码构建(可选)
 
@@ -218,7 +217,7 @@ curl http://localhost:3000/v1/responses \
 
 API Key 的 `expires_at` 建议传带时区的 RFC3339;无时区的输入(如 `2026-08-01 12:00`)按 **UTC** 解释。
 
-管理端功能:渠道管理(预设渠道点选名称、只填 Key，模型列表向官方实时拉取；也可自定义 Base URL；一键获取模型列表后勾选要开放的模型、逐个增删模型(详情页也能直接加/删),给同一上游的不同账号只开部分模型;创建副本、按 key 批量添加;渠道冷却状态与每渠道冷却时长、自动禁用后的自动恢复、状态筛选与批量清冷却 / 重置状态;账号信息后台自动刷新、详情页自动加载并轮询、上游新模型只提醒不自动改清单);渠道列表有「用量 / 余量」概览列与自动刷新;模型页按模型级实测显示健康矩阵(不再被渠道级 healthy 掩盖);账号信息、容量、冷却、模型实测结果在打开/重开的详情里自动显示,无需每次手动获取、模型健康矩阵、请求测试(流式/非流式)、API Key 管理(每分钟限流 / 每日额度 / 并发上限)、日志审计(关键词搜索、渠道筛选、翻页,点一行看单条详情与完整错误信息)、用户管理(仅管理员创建,支持批量)、计费(价格表、余额调账)、兑换码批量生成。
+**管理端**：在「运营总览」查看订阅余量、用量与调度状态，在「渠道管理」按状态和类型筛选，进入详情查看额度窗口、模型、账号与渠道专属操作。国际 API Key 预设包括 Z.ai Coding Plan、MiniMax 国际 API 和腾讯云 TokenHub 国际，凭证、计费和可用模型以相应服务为准。模型管理提供健康矩阵和流式、非流式测试。密钥管理可设置限流、每日额度与并发上限。请求日志支持筛选和查看错误详情。
 
 ## 架构与扩展
 
@@ -250,7 +249,7 @@ crates/
 
 **订阅型账号渠道**(在线登录、refresh token 托管、账号活动,如 ZCode / Grok Build / Kimi Code / MiniMax Code / WorkBuddy / Qoder)在适配器之外,还要在 `aikun/src/channel/` 下各有一个模块:`init(…)` 在启动时注入上游根并把本应用登记进凭证管理器,外加登录 / 账号信息 / 活动接口与每日定时任务。上游根必须留成配置项(`AIKUN_<渠道>_*`)——端到端测试靠它把全部上游流量指向模拟服务,写死的话测试会带着假凭证去敲真实上游。
 
-**响应缓存**:设置 `AIKUN_CACHE_MODE=deterministic` 开启,或在管理端「数据总览 → 响应缓存」卡里切换模式与 TTL(保存到 settings,重启后仍生效;界面实时显示命中 / 未命中 / 写入 / 条目数与命中率)。只缓存非流式成功响应;准入检查先于缓存(余额/限额不会被绕过);未命中且可缓存时响应头带 `x-aikun-cache: MISS`,命中时带 `x-aikun-cache: HIT` 且不再请求上游,请求日志照常记录(`provider_id` 为空);请求头 `Cache-Control: no-cache` / `no-store`、带 tools 或多模态图片的请求会跳过。`GET/PATCH /api/cache` 是对应的管理接口。
+**响应缓存**:设置 `AIKUN_CACHE_MODE=deterministic` 开启,或在管理端「运营总览 → 流量分析 → 响应缓存」卡里切换模式与 TTL(保存到 settings,重启后仍生效;界面实时显示命中 / 未命中 / 写入 / 条目数与命中率)。只缓存非流式成功响应;准入检查先于缓存(余额/限额不会被绕过);未命中且可缓存时响应头带 `x-aikun-cache: MISS`,命中时带 `x-aikun-cache: HIT` 且不再请求上游,请求日志照常记录(`provider_id` 为空);请求头 `Cache-Control: no-cache` / `no-store`、带 tools 或多模态图片的请求会跳过。`GET/PATCH /api/cache` 是对应的管理接口。
 
 **容量与调度**:容量状态是进程内、可重建的调度缓存,事实(用量、冷却、账号额度快照)仍在库里。三个剩余量来源:上游响应的 `x-ratelimit-*` / `anthropic-ratelimit-*` 头;订阅渠道已落库的账号额度快照(ZCode 5h/周窗口、MiniMax 额度百分比、WorkBuddy / Qoder credits、Kimi / Grok 额度),后台按 `AIKUN_ACCOUNT_INFO_REFRESH_SECS`(默认 300s)错峰限速刷新;渠道表单里的「每日 / 每月 Token 预算」(0 = 不限制),用量按 `request_logs` 的 `provider_id` 每 `AIKUN_CAPACITY_USAGE_REFRESH_SECS` 秒聚合。剩余比例低于阈值、或按近 10 分钟 / 1 小时速率预计很快耗尽时该渠道降权(其它渠道优先),明确耗尽(rate-limit remaining=0、额度 0、预算用尽)则冷却到 reset / 日界 / 月界。`GET /api/channels/capacity` 返回每个渠道的剩余量、今日 / 本月用量、消耗速率、预计耗尽时间与冷却/耗尽时间;`POST /api/channels/capacity` 手动触发一次同步;渠道详情里直接展示这些数据并带「刷新容量」按钮。限流 / 额度不足 / 平台排队时不再等待或重试同一渠道:立即冷却并切换,Qoder 与 ZCode 闲时排队都按上游给的等待/重置时间冷却。
 

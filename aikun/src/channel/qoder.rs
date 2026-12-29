@@ -1425,14 +1425,6 @@ mod tests {
     }
 
     #[test]
-    fn encode_round_shape() {
-        let s = qoder_encode(b"{}");
-        assert!(!s.is_empty());
-        assert!(!s.contains('='));
-        assert!(s.contains('$') || s.chars().all(|c| ALPHABET.contains(c) || c == '$'));
-    }
-
-    #[test]
     fn encode_round_trips() {
         for plain in [
             "{}".to_string(),
@@ -1444,12 +1436,6 @@ mod tests {
             assert!(encoded.is_ascii() && !encoded.contains('='), "{encoded}");
             assert_eq!(qoder_decode(&encoded), plain.as_bytes(), "{encoded}");
         }
-    }
-
-    #[test]
-    fn display_name_resolves_to_key() {
-        assert_eq!(resolve_model("Qwen3.8-Max").0, "qmodel_38max");
-        assert_eq!(resolve_model("qmodel").0, "qmodel");
     }
 
     /// 平台限流时会回 200 + 排队信封:要认出来并按里面的等待时间处理,
@@ -1491,8 +1477,9 @@ mod tests {
     /// 目录里的展示名都能按名字解析回自己。
     #[test]
     fn catalog_display_names_resolve() {
-        for (_, name, ..) in CATALOG {
-            assert_eq!(resolve_model(name).1, *name, "{name}");
+        for (key, name, ..) in CATALOG {
+            let resolved = resolve_model(name);
+            assert_eq!((resolved.0, resolved.1), (*key, *name), "{name}");
         }
     }
 

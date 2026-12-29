@@ -21,7 +21,7 @@ export default function Docs() {
       <h2 className="text-xl font-bold">接口文档</h2>
       <p className={P}>
         接口地址: <code className="rounded bg-muted px-2 py-0.5 text-slate-700">{baseUrl}</code>
-        — 使用 API 密钥调用,请求头携带 <code className="rounded bg-muted px-2 py-0.5 text-slate-700">Authorization: Bearer sk-...</code>(密钥在「密钥」页创建)
+        — 使用 API 密钥调用,请求头携带 <code className="rounded bg-muted px-2 py-0.5 text-slate-700">Authorization: Bearer sk-...</code>(密钥在「密钥管理」页创建)
       </p>
 
       <Card>
@@ -162,7 +162,7 @@ Content-Type: application/json
               <TR><TD>401</TD><TD><code className="text-slate-700">unauthorized</code></TD><TD>API Key 缺失、无效、已过期或被删除</TD></TR>
               <TR><TD>402</TD><TD><code className="text-slate-700">insufficient_quota</code></TD><TD>账户余额 ≤ 0,充值后自动恢复</TD></TR>
               <TR><TD>403</TD><TD><code className="text-slate-700">model_not_allowed</code></TD><TD>该 API Key 的模型白名单不含请求的模型</TD></TR>
-              <TR><TD>429</TD><TD><code className="text-slate-700">rate_limit_error</code></TD><TD>触发 API Key 限额:每分钟请求数 / 每日 Token 额度 / 并发在途上限(均可在「密钥」页配置)</TD></TR>
+              <TR><TD>429</TD><TD><code className="text-slate-700">rate_limit_error</code></TD><TD>触发 API Key 限额:每分钟请求数 / 每日 Token 额度 / 并发在途上限(均可在「密钥管理」页配置)</TD></TR>
               <TR><TD>502</TD><TD><code className="text-slate-700">upstream_error</code></TD><TD>所有可用渠道均失败(已达最大重试次数)</TD></TR>
               <TR><TD>503</TD><TD><code className="text-slate-700">provider_unavailable</code></TD><TD>没有任何已启用渠道声明支持该模型</TD></TR>
             </TBody>

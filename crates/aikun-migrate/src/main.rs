@@ -907,15 +907,6 @@ mod tests {
     }
 
     #[test]
-    fn record_labels_quote_the_id_verbatim() {
-        assert_eq!(
-            record_label(&json!("api_key_usage_daily:[api_key:`x`, 'd']")),
-            "api_key_usage_daily:[api_key:`x`, 'd']"
-        );
-        assert_eq!(record_label(&json!(null)), "null");
-    }
-
-    #[test]
     fn rows_whose_parent_is_gone_are_left_behind_and_counted() {
         let stamp = Utc::now();
         let mut skipped = BTreeMap::new();

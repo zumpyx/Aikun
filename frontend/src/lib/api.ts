@@ -68,3 +68,31 @@ export function errMsg(r: { data: { message?: string; detail?: string; error?: s
 
 // 查询列表信封
 export interface Page<T> { items: T[]; total: number }
+
+/** React Query 必须收到 rejected promise，刷新出错时才能保留上一次成功结果。 */
+export async function readData<T>(path: string): Promise<T> {
+  const result = await api<T>('GET', path)
+  if (!result.ok) throw new Error(errMsg(result))
+  return result.data
+}
+
+export async function readPage<T>(path: string, offset: number, limit = 200) {
+  const url = new URL(path, location.origin)
+  url.searchParams.set('offset', String(offset))
+  url.searchParams.set('limit', String(limit))
+  const page = await readData<Page<T>>(url.pathname + url.search)
+  if (!Array.isArray(page.items) || !Number.isSafeInteger(page.total) || page.total < 0)
+    throw new Error('列表响应格式异常')
+  return page
+}
+
+// 用于跨页汇总、筛选器和批量操作。以首屏总数为界，避免持续写入时无限追页。
+export async function readAll<T>(path: string): Promise<T[]> {
+  const { items, total } = await readPage<T>(path, 0)
+  while (items.length < total) {
+    const next = await readPage<T>(path, items.length)
+    if (next.total !== total || !next.items.length) throw new Error('列表已变化，请刷新重试')
+    items.push(...next.items)
+  }
+  return items
+}

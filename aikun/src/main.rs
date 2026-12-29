@@ -1143,24 +1143,29 @@ fn price_record(r: &sbilling::PriceRecordRow) -> billing_port::PriceRecord {
 
 #[async_trait::async_trait]
 impl billing_port::BillingStore for PgBillingStore {
-    async fn all_prices(
+    async fn prices(
         &self,
-    ) -> Result<Vec<billing_port::PriceRecord>, billing_port::BillingStoreError> {
+        only_used: bool,
+        limit: i64,
+        offset: i64,
+    ) -> Result<(i64, Vec<billing_port::PriceRecord>), billing_port::BillingStoreError> {
+        let models = if only_used {
+            Some(
+                self.store
+                    .channels
+                    .all_channel_models()
+                    .await
+                    .map_err(price_err)?,
+            )
+        } else {
+            None
+        };
         self.store
             .billing
-            .list_price_records()
+            .list_price_records(models.as_ref(), limit, offset)
             .await
-            .map(|rows| rows.iter().map(price_record).collect())
+            .map(|(total, rows)| (total, rows.iter().map(price_record).collect()))
             .map_err(price_err)
-    }
-
-    async fn all_channel_models(&self) -> std::collections::HashSet<String> {
-        // 查询失败静默返回空集(旧 channel_models 的 if let Ok 语义)。
-        self.store
-            .channels
-            .all_channel_models()
-            .await
-            .unwrap_or_default()
     }
 
     async fn insert_price(

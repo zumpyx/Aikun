@@ -1,4 +1,4 @@
-// 代理池管理:渠道出网代理(socks5/http)的统一目录。
+// 代理节点管理:渠道出网代理(socks5/http)的统一目录。
 // 渠道的 proxy_url 是拷贝值——渠道页添加 / 编辑渠道时从池中选用;
 // 删除池条目不影响存量渠道。传输层已支持 socks5/socks5h/http/https。
 import { useState } from 'react'
@@ -54,15 +54,15 @@ export default function ProxyPool() {
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <h2 className="text-xl font-bold">代理</h2>
-        <Button onClick={() => setAddOpen(true)}>+ 添加代理</Button>
+        <h2 className="page-title">代理节点</h2>
+        <Button onClick={() => setAddOpen(true)}>+ 添加节点</Button>
       </div>
 
       <Card>
         <CardContent className="p-0">
           {items.length === 0 ? (
             <div className="py-10 text-center text-sm text-muted-foreground">
-              {list.isLoading ? '加载中...' : '暂无代理,点「添加代理」接入'}
+              {list.isLoading ? '加载中...' : '暂无代理节点，点击「添加节点」接入'}
             </div>
           ) : (
             <Table>
@@ -82,7 +82,7 @@ export default function ProxyPool() {
                         </Button>
                         <Button size="sm" variant="outline" onClick={() => setEditing(p)}>编辑</Button>
                         <Button size="sm" variant="outline"
-                          onClick={() => { if (confirm(`确定删除代理「${p.name}」吗?(存量渠道不受影响)`)) del.mutate(p.id) }}>
+                          onClick={() => { if (confirm(`确定删除代理节点「${p.name}」吗?(存量渠道不受影响)`)) del.mutate(p.id) }}>
                           删除
                         </Button>
                       </div>
@@ -135,7 +135,7 @@ function ProxyModal({ initial, onOpenChange }: { initial?: PoolItem; onOpenChang
 
   return (
     <Dialog open onOpenChange={onOpenChange}>
-      <DialogContent title={editing ? '编辑代理' : '添加代理'}>
+      <DialogContent title={editing ? '编辑节点' : '添加节点'}>
         <form className="space-y-3.5" onSubmit={(e) => { e.preventDefault(); void submit() }}>
           <div className="space-y-1.5">
             <label className="text-xs font-medium text-muted-foreground">名称</label>

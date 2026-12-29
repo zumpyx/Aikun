@@ -1,8 +1,9 @@
 // 兑换码管理区块:批量生成/筛选/分页/禁用(redemption.js 迁移)。
 // 2026-11-18 起不设独立页面,由钱包页在 admin 视角嵌入渲染。
-import { useState } from 'react'
+import { QueryFailure } from '@/lib/pagination'
+import { useState, useEffect } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { api, errMsg, type Page } from '@/lib/api'
+import { api, errMsg, readData, type Page } from '@/lib/api'
 import { copyText, fmtCost, fmtTime, roundTo } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
@@ -109,7 +110,7 @@ export function RedemptionSection() {
 
   const list = useQuery({
     queryKey: ['codes', applied, page],
-    queryFn: async () => await api<Page<CodeRow>>('GET', `/api/redemption-codes?${qs}`),
+    queryFn: async () => readData<Page<CodeRow>>(`/api/redemption-codes?${qs}`),
   })
   const disable = useMutation({
     mutationFn: async (id: string) => await api('DELETE', `/api/redemption-codes/${id}`),
@@ -118,9 +119,12 @@ export function RedemptionSection() {
     },
   })
 
-  const data = list.data?.data.items ?? []
-  const total = list.data?.data.total ?? 0
+  const data = list.data?.items ?? []
+  const total = list.data?.total ?? 0
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE))
+  useEffect(() => {
+    if (list.data && page >= totalPages) setPage(totalPages - 1)
+  }, [list.data, page, totalPages])
 
   return (
     <div className="space-y-4">
@@ -150,7 +154,8 @@ export function RedemptionSection() {
       </Card>
       <Card>
         <CardContent className="p-0">
-          {data.length === 0 && page === 0 ? (
+          <QueryFailure query={list} />
+          {list.isError && !list.data ? null : data.length === 0 && page === 0 ? (
             <div className="py-10 text-center text-sm text-muted-foreground">{list.isLoading ? '加载中...' : '暂无兑换码,点「批量生成」添加'}</div>
           ) : (
             <Table>

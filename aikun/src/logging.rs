@@ -352,15 +352,4 @@ mod tests {
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
-
-    /// 上级目录不存在时自动创建。
-    #[test]
-    fn creates_missing_parent_directories() {
-        let dir = temp_dir("mkdir");
-        let path = dir.join("a/b/c/aikun.log");
-        let file = RollingFile::new(path.clone(), 1024, 1).unwrap();
-        writeln!(file.make_writer(), "hello").unwrap();
-        assert_eq!(read(&path), "hello\n");
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
 }

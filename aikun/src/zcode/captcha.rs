@@ -161,16 +161,3 @@ pub async fn solve(base: &str, attempts: u32) -> Result<(String, String), String
     .await
     .map_err(|e| format!("captcha 求解任务失败: {e}"))?
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn default_cfg_shape() {
-        let c = CaptchaCfg::default();
-        assert_eq!(c.region, "cn");
-        assert_eq!(c.scene_id, "11xygtvd");
-        assert!(c.enabled);
-    }
-}

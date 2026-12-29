@@ -10,7 +10,7 @@ mod common;
 use std::time::Duration;
 
 use chrono::{DateTime, FixedOffset, Utc};
-use common::{MockUpstream, ProviderSeed, TestApp, TestUser};
+use common::{MockUpstream, ProviderSeed, TestApp, TestUser, chat_hits, secs_until};
 use serde_json::{Value, json};
 
 const MODEL: &str = "gpt-4";
@@ -46,19 +46,6 @@ async fn patch_json(app: &TestApp, path: &str, body: Value) -> (reqwest::StatusC
     let status = resp.status();
     let value = resp.json::<Value>().await.unwrap_or(Value::Null);
     (status, value)
-}
-
-fn chat_hits(mock: &MockUpstream) -> usize {
-    mock.requests()
-        .iter()
-        .filter(|r| r.path.ends_with("/chat/completions"))
-        .count()
-}
-
-fn secs_until(ts: &Value) -> i64 {
-    let until = ts.as_str().expect("时间戳应为字符串");
-    let parsed = DateTime::parse_from_rfc3339(until).expect("RFC3339");
-    (parsed.with_timezone(&Utc) - Utc::now()).num_seconds()
 }
 
 fn capacity_item<'a>(list: &'a Value, provider_id: &str) -> &'a Value {

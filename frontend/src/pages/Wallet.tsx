@@ -1,10 +1,11 @@
+import { QueryFailure } from '@/lib/pagination'
 // 钱包:余额/消费统计 + 兑换码充值 + 消费趋势/分布 + 在售价格 +
 // admin 专属的兑换码生成/管理(redemption 页并入,2026-11-18)
 import { useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useAuth } from '@/lib/auth'
 import { RedemptionSection } from './Redemption'
-import { api, errMsg, type Page } from '@/lib/api'
+import { api, readData, errMsg, readAll } from '@/lib/api'
 import { fmtNum, fmtCost, fmtPrice } from '@/lib/utils'
 import { DAY_NOTE, useWidth } from '@/lib/ui'
 import { Button } from '@/components/ui/button'
@@ -93,13 +94,10 @@ export default function Wallet() {
   const { isAdmin } = useAuth()
   const qc = useQueryClient()
   const [code, setCode] = useState('')
-  const wallet = useQuery({ queryKey: ['wallet'], queryFn: async () => (await api<WalletData>('GET', '/api/users/me/wallet')).data })
+  const wallet = useQuery({ queryKey: ['wallet'], queryFn: async () => await readData<WalletData>('/api/users/me/wallet') })
   const prices = useQuery({
     queryKey: ['public-prices'],
-    queryFn: async () => {
-      const r = await api<Page<PublicPrice>>('GET', '/api/models/prices')
-      return r.ok ? r.data.items ?? [] : null
-    },
+    queryFn: () => readAll<PublicPrice>('/api/models/prices'),
   })
   const redeem = useMutation({
     mutationFn: async (c: string) => await api<{ amount?: number; balance?: number }>('POST', '/api/users/me/redemptions', { code: c }),
@@ -115,6 +113,8 @@ export default function Wallet() {
   const w = wallet.data
   return (
     <div className="space-y-4">
+      <QueryFailure query={wallet} />
+      <QueryFailure query={prices} />
       <h2 className="text-xl font-bold">钱包</h2>
       {w && (
         <>

@@ -130,9 +130,11 @@ mod tests {
     #[test]
     fn request_type_follows_conversion_mode() {
         // 标准端点:协议名
-        let c = test_ctx(Conversion::Standard);
+        let mut c = test_ctx(Conversion::Standard);
         assert_eq!(c.request_type(), "openai");
         assert!(!c.is_passthrough());
+        c.client_protocol = Protocol::Anthropic;
+        assert_eq!(c.request_type(), "anthropic");
         // 透传:路径名
         let c = test_ctx(Conversion::Passthrough {
             path: "embeddings".into(),
@@ -140,12 +142,5 @@ mod tests {
         assert_eq!(c.request_type(), "embeddings");
         assert_eq!(c.passthrough_path(), Some("embeddings"));
         assert!(c.is_passthrough());
-    }
-
-    #[test]
-    fn anthropic_client_reports_anthropic_request_type() {
-        let mut c = test_ctx(Conversion::Standard);
-        c.client_protocol = Protocol::Anthropic;
-        assert_eq!(c.request_type(), "anthropic");
     }
 }

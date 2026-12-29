@@ -14,6 +14,8 @@ fn main() {
     println!("cargo:rerun-if-changed=../../frontend/vite.config.ts");
     println!("cargo:rerun-if-changed=../../frontend/tsconfig.json");
 
+    println!("cargo:rerun-if-changed=../../frontend/tailwind.config.js");
+    println!("cargo:rerun-if-changed=../../frontend/postcss.config.js");
     build_frontend(&frontend);
 
     let dist = frontend.join("dist");
@@ -48,7 +50,9 @@ fn main() {
 }
 
 fn build_frontend(frontend: &Path) {
-    if !frontend.join("node_modules").is_dir() {
+    let lock = std::fs::read(frontend.join("package-lock.json")).expect("package-lock.json");
+    let stamp = frontend.join("node_modules/.aikun-lock");
+    if std::fs::read(&stamp).as_deref().ok() != Some(lock.as_slice()) {
         let status = Command::new("npm")
             .args(["ci"])
             .current_dir(frontend)
@@ -57,6 +61,7 @@ fn build_frontend(frontend: &Path) {
         if !status.success() {
             panic!("npm ci 失败");
         }
+        std::fs::write(stamp, lock).expect("记录前端依赖版本");
     }
     let status = Command::new("npm")
         .args(["run", "build"])

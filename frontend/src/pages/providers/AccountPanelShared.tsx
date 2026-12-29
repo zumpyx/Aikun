@@ -84,7 +84,7 @@ export function isRevoked(info: Record<string, unknown> | null, error: AccountPa
 
 /// 详情页一个分区的标题行:标题 + 右侧的说明文字与操作按钮。
 export function SectionHeader({ title, meta, actions }: {
-  title: string
+  title?: string
   /** 标题旁的补充信息(计数、更新时间) */
   meta?: ReactNode
   actions?: ReactNode
@@ -92,7 +92,7 @@ export function SectionHeader({ title, meta, actions }: {
   return (
     <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
       <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
-        <h3 className="font-medium">{title}</h3>
+        {title && <h3 className="font-medium">{title}</h3>}
         {meta && <span className="text-xs text-muted-foreground">{meta}</span>}
       </div>
       {actions && <div className="flex flex-wrap items-center gap-2">{actions}</div>}

@@ -1,12 +1,12 @@
-// 渠道管理(单页,按类型分区块):内置应用(ZCode 国内 / MiniMax Code 国内 /
-// Kimi Code 国内 / Grok Build / DeepSeek)各自一个配置点,其余渠道走通用表单
-// (原「反代应用」页已并入——账号信息、额度领取、签到、批量启停删、导入导出都在这里)。
+import { useSearchParams } from 'react-router-dom'
+import { useChannels } from './providers/useChannels'
+import { Dialog, DialogContent } from '@/components/ui/dialog'
 import { useEffect, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { api, errMsg, type Page } from '@/lib/api'
-import { Badge } from '@/components/ui/badge'
+import { QueryFailure } from '@/lib/pagination'
+import { Plus, Search, SlidersHorizontal, RefreshCw, Ellipsis } from 'lucide-react'
+import { api, errMsg, readData } from '@/lib/api'
 import { Button } from '@/components/ui/button'
-import { Card, CardContent } from '@/components/ui/card'
 import { sonnerToast } from '@/lib/toast'
 import { ChannelTable } from './providers/ChannelTable'
 import { ChannelFormDialog } from './providers/ChannelFormDialog'
@@ -16,20 +16,17 @@ import { OnlineLoginDialog } from './providers/OnlineLoginDialog'
 import { ChannelDetailDialog } from './providers/ChannelDetailDialog'
 import { ImportDialog } from './providers/ImportDialog'
 import {
-  DEEPSEEK, GROK_BUILD, KIMI_CN, MINIMAX_CN, QODER_CN, WORKBUDDY_CN, ZCODE_CN,
-  builtinDefFor, sectionOf, type BuiltinDef, type SectionId,
+  typeLabel, builtinDefFor, sectionOf, type BuiltinDef,
 } from './providers/registry'
 import { ActivitySchedule } from './providers/ActivitySchedule'
 import { WORKBUDDY_SCHEDULE_PATH, workbuddyPlanText, type WorkbuddyLastRuns } from './providers/workbuddySchedule'
-import { coolingDown, matchesStatusFilter, STATUS_FILTER_LABELS, type ChannelStatusFilter, type ProviderDetail } from './providers/types'
+import { balance, schedule, scheduleLabels, type Schedule, matchesStatusFilter, STATUS_FILTER_LABELS, type ChannelStatusFilter, type ChannelCapacity, type ProviderDetail } from './providers/types'
 
-/** 接口单页上限 200;超出部分不显示(页面顶部有提示)。 */
-const PAGE_SIZE = 200
 /** 「领取闲时额度」的悬停说明(不占版面)。 */
 const ZCODE_OFFPEAK_NOTE = '周末窗口（周五 23:00–周一 09:00）GLM-5.4 1 亿 tokens；GLM-5.3-Flash 活动已结束。每天 07:10 自动领取官方投放'
 
 type Dialog =
-  | { kind: 'picker' }
+  | { kind: 'picker' | 'settings' | 'tools' }
   | { kind: 'account'; def: BuiltinDef }
   | { kind: 'form'; def: BuiltinDef | null; batch: boolean; editing: ProviderDetail | null }
   | { kind: 'login'; def: BuiltinDef }
@@ -40,12 +37,14 @@ export default function Providers() {
   const qc = useQueryClient()
   const routing = useQuery({
     queryKey: ['routing-pref'],
-    queryFn: async () => (await api<{ prefer_free_quota: boolean; affinity_mode?: string }>('GET', '/api/settings/routing')).data,
+    queryFn: async () => readData<{ prefer_free_quota: boolean; affinity_mode?: string }>('/api/settings/routing'),
   })
   const setPreferFree = useMutation({
     mutationFn: async (body: { prefer_free_quota: boolean; affinity_mode?: string }) => {
-      await api('POST', '/api/settings/routing', body)
+      const r = await api('POST', '/api/settings/routing', body)
+      if (!r.ok) throw new Error(errMsg(r))
     },
+    onError: (error) => sonnerToast.error(error.message),
     onSuccess: () => qc.invalidateQueries({ queryKey: ['routing-pref'] }),
   })
   const [dialog, setDialog] = useState<Dialog | null>(null)
@@ -53,38 +52,54 @@ export default function Providers() {
   const [testing, setTesting] = useState<string | null>(null)
   const [claiming, setClaiming] = useState<Set<string>>(new Set())
   const [claimingAll, setClaimingAll] = useState(false)
-  const [statusFilter, setStatusFilter] = useState<ChannelStatusFilter>('all')
-
-  const list = useQuery({
-    queryKey: ['channels'],
-    queryFn: async () => {
-      const r = await api<Page<ProviderDetail>>('GET', `/api/providers?limit=${PAGE_SIZE}`)
-      return r.ok ? r.data : { items: [], total: 0 }
+  const { list, capacity, allRows, capMap, counts } = useChannels()
+  const [params, setParams] = useSearchParams()
+  const [search, setSearch] = useState('')
+  const [type, setType] = useState('')
+  const [health, setHealth] = useState<ChannelStatusFilter>('all')
+  const [order, setOrder] = useState('default')
+  const [filter, setFilter] = useState<Schedule | 'all'>('all')
+  const term = search.trim().toLowerCase()
+  const rows = allRows.filter(p =>
+    (filter === 'all' || schedule(p, capMap.get(p.id)).state === filter) &&
+    (!type || typeLabel(p) === type) && matchesStatusFilter(p, health) &&
+    (!term || [p.name, p.note, typeLabel(p), p.channel_kind, p.provider_type, ...(p.models ?? []), ...Object.keys(p.model_mapping ?? {})]
+      .some(v => v?.toLowerCase().includes(term))))
+  const score = (p: ProviderDetail) => {
+    const c = capMap.get(p.id)
+    if (order === 'quota') return balance(c).ratio ?? Infinity
+    if (order === 'priority') return -p.priority
+    return c?.usage_updated_at ? -(order === 'today' ? c.used_today : c.used_month) : Infinity
+  }
+  if (order !== 'default') rows.sort((a,b) => score(a) - score(b))
+  const sync = useMutation({
+    mutationFn: async () => {
+      const r = await api<{ items: ChannelCapacity[] }>('POST', '/api/channels/capacity')
+      if (!r.ok) throw new Error(errMsg(r))
+      return r.data.items
     },
-    // 健康探测/自动禁用恢复/冷却到期都是后台异步变化,列表定时刷新
-    refetchInterval: 15_000,
+    onSuccess: async items => {
+      await qc.cancelQueries({ queryKey: ['channel-capacity'] })
+      qc.setQueryData(['channel-capacity'], items)
+      void list.refetch()
+      sonnerToast.success('已汇总所有渠道的本地用量')
+    },
+    onError: error => sonnerToast.error(error.message),
   })
-  const allRows = list.data?.items ?? []
-  // 状态筛选(客户端过滤):按「启用/禁用/冷却/健康/降级/故障/未测」筛选,
-  // 各区块只统计命中项;多选集合不因筛选丢失。
-  const rows = statusFilter === 'all' ? allRows : allRows.filter((p) => matchesStatusFilter(p, statusFilter))
   // 被删掉的渠道不再留在多选集合里(rows 每次渲染都是新数组,以 list.data 为准)
   useEffect(() => {
     setSelected((prev) => {
-      const next = new Set([...prev].filter((id) => allRows.some((r) => r.id === id)))
+      const ids = new Set(allRows.map((r) => r.id))
+      const next = new Set([...prev].filter((id) => ids.has(id)))
       return next.size === prev.size ? prev : next
     })
   }, [list.data])
   const invalidate = () => {
     void qc.invalidateQueries({ queryKey: ['channels'] })
+    void qc.invalidateQueries({ queryKey: ['channel-capacity'] })
     // 「模型」页的渠道缓存
     void qc.invalidateQueries({ queryKey: ['providers'] })
   }
-
-  const groups: Record<SectionId, ProviderDetail[]> = {
-    'zcode-cn': [], 'minimax-code-cn': [], 'kimi-code-cn': [], workbuddy: [], qoder: [], 'grok-build': [], deepseek: [], other: [], custom: [],
-  }
-  for (const p of rows) groups[sectionOf(p)].push(p)
 
   // ---- 多选批量 ----
   const toggleOne = (id: string) => setSelected((prev) => {
@@ -101,38 +116,44 @@ export default function Providers() {
     return next
   })
   const bulk = useMutation({
-    mutationFn: async (p: { action: 'enable' | 'disable' | 'delete' | 'clear_cooldown' | 'reset_state'; ids: string[] }) =>
-      await api<{ requested?: number; succeeded?: number; failed?: { code: string; message?: string }[] }>('POST', '/api/providers/bulk', p),
-    onSuccess: (r) => {
-      if (r.ok) {
-        sonnerToast.success(`批量操作完成:成功 ${r.data.succeeded ?? 0}/${r.data.requested ?? 0}`)
-        setSelected(new Set())
-        invalidate()
-      } else sonnerToast.error(errMsg(r))
+    mutationFn: async (p: { action: 'enable' | 'disable' | 'delete' | 'clear_cooldown' | 'reset_state'; ids: string[] }) => {
+      let succeeded = 0
+      for (let i = 0; i < p.ids.length; i += 200) {
+        const r = await api<{ succeeded: number }>('POST', '/api/providers/bulk', { action: p.action, ids: p.ids.slice(i, i + 200) })
+        if (!r.ok) throw new Error(`已成功 ${succeeded} 项，${errMsg(r)}`)
+        succeeded += r.data.succeeded
+      }
+      return succeeded
     },
+    onSuccess: (count, p) => {
+      if (count === p.ids.length) sonnerToast.success(`已完成 ${count} 项`)
+      else sonnerToast.warning(`成功 ${count} 项，失败 ${p.ids.length - count} 项`)
+    },
+    onError: (error) => sonnerToast.error(error.message),
+    onSettled: () => { setSelected(new Set()); invalidate() },
   })
   const selIds = [...selected]
   const bulkBtn = (action: 'enable' | 'disable' | 'delete' | 'clear_cooldown' | 'reset_state', label: string, variant?: 'default' | 'destructive') => (
     <Button size="sm" variant={variant ?? 'outline'} disabled={selected.size === 0 || bulk.isPending}
       onClick={() => { if (action !== 'delete' || confirm(`确定删除所选 ${selected.size} 个渠道吗?(不可恢复)`)) bulk.mutate({ action, ids: selIds }) }}>
-      {label}{selected.size > 0 ? `(${selected.size})` : ''}
+      {label}
     </Button>
   )
 
   // ---- 导出(全部渠道;文件含明文凭证) ----
   const doExport = async () => {
-    const r = await fetch('/api/providers/export', { headers: { Authorization: `Bearer ${localStorage.getItem('token') ?? ''}` } })
-    if (!r.ok) {
-      sonnerToast.error('导出失败')
+    const r = await api<{ providers: unknown[] }>('GET', '/api/providers/export')
+    if (!r.ok || !Array.isArray(r.data.providers)) {
+      sonnerToast.error('导出失败，' + errMsg(r))
       return
     }
-    const blob = await r.blob()
+    const blob = new Blob([JSON.stringify(r.data)], { type: 'application/json' })
     const a = document.createElement('a')
     a.href = URL.createObjectURL(blob)
     a.download = `aikun-channels-${new Date().toISOString().slice(0, 10)}.json`
     a.click()
     URL.revokeObjectURL(a.href)
-    sonnerToast.success('已导出(⚠ 文件含明文凭证,仅可信环境存储)')
+    sonnerToast.success(`已导出 ${r.data.providers.length} 条渠道，请妥善保管含凭证的文件`)
   }
 
   // ---- ZCode 领取闲时额度 ----
@@ -146,7 +167,7 @@ export default function Providers() {
     })
     if (!r.ok) {
       sonnerToast.error(`${name} 领取失败:${errMsg(r)}`)
-      return
+      return false
     }
     if (r.data.problems.length > 0) sonnerToast.warning(`${name} 领取存在问题:${r.data.problems.join(';')}`)
     const parts: string[] = []
@@ -154,16 +175,17 @@ export default function Providers() {
     if (r.data.skipped.length > 0) parts.push(`已持有 ${r.data.skipped.join('、')}`)
     if (parts.length > 0) sonnerToast.success(`${name}:${parts.join(' · ')}`)
     else if (r.data.problems.length === 0) sonnerToast.info(`${name}:当前没有可领的额度`)
-    invalidate()
+    return r.data.claimed.length > 0
   }
   const claimAll = async () => {
-    const targets = groups['zcode-cn'].filter((p) => p.channel_kind === 'zcode')
+    const targets = chosen.filter(p => sectionOf(p) === 'zcode-cn')
     if (targets.length === 0) return sonnerToast.info('没有可领取的国内 ZCode 订阅渠道')
     sonnerToast.info(`开始领取 ${targets.length} 个渠道的免费额度…`)
     setClaimingAll(true)
     try {
       for (const p of targets) await doClaim(p.id, p.name)
     } finally {
+      invalidate()
       setClaimingAll(false)
     }
   }
@@ -189,7 +211,7 @@ export default function Providers() {
     invalidate()
   }
 
-  // ---- 自定义 / DeepSeek 的逐行操作 ----
+  // 详情中的维护操作
   const toggle = useMutation({
     mutationFn: async (p: ProviderDetail) => ({ r: await api('PATCH', `/api/providers/${p.id}`, { is_active: !p.is_active }), active: !p.is_active }),
     onSuccess: ({ r, active }) => {
@@ -205,7 +227,7 @@ export default function Providers() {
   const del = useMutation({
     mutationFn: async (id: string) => await api('DELETE', `/api/providers/${id}`),
     onSuccess: (r) => {
-      if (r.ok) { sonnerToast.success('渠道已删除'); invalidate() } else sonnerToast.error(errMsg(r))
+      if (r.ok) { sonnerToast.success('渠道已删除'); close(); invalidate() } else sonnerToast.error(errMsg(r))
     },
   })
   // 行内删除(所有类型共用):确认文案点名渠道;在途时该行按钮禁用,防重复点击
@@ -234,20 +256,18 @@ export default function Providers() {
     setDialog({ kind: 'form', def: builtinDefFor(r.data), batch: false, editing: r.data })
   }
 
-  // 反代类账号:行操作留详情 / 编辑 / 删除(启停走多选批量,测试与领取在详情窗)
-  const accountActions = (p: ProviderDetail) => (<>
-    <Button size="sm" variant="outline" onClick={() => setDialog({ kind: 'detail', id: p.id })}>详情</Button>
-    <Button size="sm" variant="outline" onClick={() => void openEdit(p)}>编辑</Button>
-    {deleteBtn(p)}
-  </>)
-  const standardActions = (p: ProviderDetail) => (<>
-    <Button size="sm" variant="outline" onClick={() => setDialog({ kind: 'detail', id: p.id })}>详情</Button>
-    <Button size="sm" variant="outline" onClick={() => void openEdit(p)}>编辑</Button>
-    <Button size="sm" variant="outline" onClick={() => duplicate.mutate(p.id)}>复制</Button>
-    <Button size="sm" variant="outline" disabled={testing === p.id} onClick={() => void test(p.id)}>{testing === p.id ? '…' : '测试'}</Button>
-    <Button size="sm" variant={p.is_active ? 'outline' : 'default'} onClick={() => toggle.mutate(p)}>{p.is_active ? '禁用' : '启用'}</Button>
-    {deleteBtn(p)}
-  </>)
+  const management = (p: ProviderDetail) => <>
+    <div className="flex flex-wrap gap-2">
+      <Button size="sm" onClick={() => void openEdit(p)}>编辑配置</Button>
+      <Button size="sm" variant="outline" disabled={!!testing} onClick={() => void test(p.id)}>{testing ? '测试中…' : '测试连接'}</Button>
+      <Button size="sm" variant="outline" disabled={toggle.isPending} onClick={() => toggle.mutate(p)}>{p.is_active ? '停用' : '启用'}</Button>
+      {['custom','deepseek'].includes(sectionOf(p)) && <Button size="sm" variant="outline" disabled={duplicate.isPending} onClick={() => duplicate.mutate(p.id)}>复制</Button>}
+      <div className="ml-auto">{deleteBtn(p)}</div>
+    </div>
+    {p.channel_kind === 'minimax-code' && <ActivitySchedule path="/api/settings/minimax-checkin" label="所有 MiniMax 账号自动签到" timed/>}
+    {p.channel_kind === 'workbuddy' && <ActivitySchedule path={WORKBUDDY_SCHEDULE_PATH} label="所有 WorkBuddy 账号自动领取" timed describe={(s,last) => workbuddyPlanText(s,last as WorkbuddyLastRuns)}/>}
+    {p.channel_kind === 'qoder' && <ActivitySchedule path="/api/settings/qoder-activities" label="所有 Qoder 账号自动领取" note="每天 09:00 / 21:00 自动领取积分、兑换码与 Pro 包"/>}
+  </>
 
   const onPick = (pick: AddPick) => setDialog(
     pick.kind === 'account'
@@ -255,18 +275,75 @@ export default function Providers() {
       : { kind: 'form', def: pick.def, batch: pick.batch, editing: null },
   )
   const close = () => setDialog(null)
-  // 详情跟随列表刷新(「获取模型」写回后模型列表即时更新)
-  const detailTarget = dialog?.kind === 'detail' ? rows.find((r) => r.id === dialog.id) ?? null : null
-  const loading = list.isLoading
+  useEffect(() => {
+    const id = params.get('channel')
+    if (!id || !list.data) return
+    if (list.data.some(p => p.id === id)) setDialog({ kind:'detail', id })
+    else sonnerToast.error('未找到该渠道')
+    setParams({}, { replace:true })
+  }, [params, list.data, setParams])
+  const detailTarget = dialog?.kind === 'detail' ? allRows.find(r => r.id === dialog.id) : undefined
+  const chosen = allRows.filter(p => selected.has(p.id))
+  const hidden = chosen.length - rows.filter(p => selected.has(p.id)).length
+  const options = { all: '全部渠道', ...scheduleLabels }
+  const selectClass = 'h-9 rounded-lg border bg-white px-2 text-[13px] text-slate-600'
+  if (!list.data && list.error) return <QueryFailure query={list} />
 
   return (
-    <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-3">
-          <h2 className="text-xl font-bold">渠道管理</h2>
+    <div className="space-y-5">
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div><h2 className="page-title">渠道管理</h2>
+          <p className="mt-1.5 text-[13px] text-slate-500">共 {allRows.length} 个渠道 · {new Set(allRows.map(typeLabel)).size} 种接入类型</p>
+        </div>
+        <div className="channel-tools flex flex-wrap items-center gap-2">
+          <Button variant="outline" aria-label="导入与导出" title="导入与导出" onClick={() => setDialog({kind:'tools'})}><Ellipsis size={16}/></Button>
+          <Button variant="outline" onClick={() => setDialog({kind:'settings'})}><SlidersHorizontal size={15}/>调度策略</Button>
+          <Button variant="outline" title="重新汇总所有渠道的本地用量，更新订阅额度请进入渠道详情" disabled={sync.isPending} onClick={() => sync.mutate()}><RefreshCw size={15} className={sync.isPending ? 'animate-spin' : ''}/>同步用量</Button>
+          <Button onClick={() => setDialog({kind:'picker'})}><Plus size={16}/>添加渠道</Button>
+        </div>
+      </div>
+      <QueryFailure query={list}/><QueryFailure query={capacity}/>
+      <div className="surface overflow-hidden">
+        <div className="flex gap-4 overflow-x-auto border-b px-4 sm:gap-6 sm:px-5">
+          {(Object.keys(options) as (keyof typeof options)[]).map(k => (
+            <button key={k} aria-pressed={filter === k} onClick={() => setFilter(k)}
+              className="flex shrink-0 items-center gap-2 border-b-2 border-transparent py-4 text-sm font-medium text-slate-500 aria-pressed:border-indigo-600 aria-pressed:text-indigo-700">
+              {options[k]}<span className={'rounded-md px-1.5 text-xs leading-5 ' + (filter === k ? 'bg-indigo-50' : 'bg-slate-100')}>{k === 'all' ? allRows.length : counts[k]}</span>
+            </button>))}
+        </div>
+        <div className="channel-filters flex flex-wrap gap-2.5 p-4 sm:px-5">
+          <label className="flex h-9 min-w-44 flex-1 items-center gap-2 rounded-lg border px-3 sm:max-w-sm">
+            <Search size={16} className="text-slate-400"/><input type="search" className="min-w-0 flex-1 text-[13px] outline-none" placeholder="搜索渠道、备注或模型" aria-label="搜索渠道" value={search} onChange={e => setSearch(e.target.value)}/>
+          </label>
+          <select className={selectClass} aria-label="接入类型" value={type} onChange={e => setType(e.target.value)}>
+            <option value="">全部类型</option>{[...new Set(allRows.map(typeLabel))].map(t => <option key={t}>{t}</option>)}
+          </select>
+          <select className={selectClass} aria-label="健康筛选" value={health} onChange={e => setHealth(e.target.value as ChannelStatusFilter)}>
+            {(Object.keys(STATUS_FILTER_LABELS) as ChannelStatusFilter[]).filter(k => k !== 'cooling').map(k => <option key={k} value={k}>{k === 'all' ? '健康与启停' : STATUS_FILTER_LABELS[k]}</option>)}
+          </select>
+          <select className={selectClass + ' sm:ml-auto'} aria-label="排序" value={order} onChange={e => setOrder(e.target.value)}>
+            <option value="default">默认排序</option><option value="quota">剩余比例从低到高</option><option value="today">今日用量从高到低</option><option value="month">本月用量从高到低</option><option value="priority">优先级从高到低</option>
+          </select>
+        </div>
+        {selected.size > 0 && <div className="flex flex-wrap items-center gap-2 bg-indigo-50 px-4 py-3 text-sm">
+          已选 {selected.size} 项 {hidden > 0 && ('（含隐藏的 ' + hidden + ' 项）')}
+          {bulkBtn('enable','启用')}{bulkBtn('disable','停用')}{bulkBtn('clear_cooldown','清除冷却')}{bulkBtn('reset_state','重置状态')}
+          <Button variant="outline" size="sm" onClick={() => void setGroupPriority('所选渠道',chosen)}>调整优先级</Button>
+          {chosen.length > 0 && chosen.every(p => sectionOf(p) === 'zcode-cn') && <Button size="sm" variant="outline" title={ZCODE_OFFPEAK_NOTE} disabled={claimingAll} onClick={() => void claimAll()}>领取闲时额度</Button>}
+          {bulkBtn('delete','删除','destructive')}
+          <Button variant="ghost" size="sm" onClick={() => setSelected(new Set())}>取消选择</Button>
+        </div>}
+        {rows.length ? <ChannelTable rows={rows} capMap={capMap} selection={{selected, toggleOne, toggleAll}} onDetail={p => setDialog({kind:'detail',id:p.id})}/> :
+          <p className="p-12 text-center text-sm text-slate-500">{list.isLoading ? '正在读取渠道…' : allRows.length ? '没有匹配的渠道' : '点击「添加渠道」接入第一个订阅'}</p>}
+        <div className="subtle border-t px-5 py-3">显示 {rows.length} 项 · 多个额度窗口取剩余比例最低的一项。用量按 UTC 统计，列表每 15 秒更新。</div>
+      </div>
+      {dialog?.kind === 'settings' && <Dialog open onOpenChange={close}><DialogContent title="调度策略" description="设置对全部渠道生效，修改后自动保存。">
+        <div className="space-y-4">
+          <QueryFailure query={routing}/>
           <label className="flex items-center gap-1.5 text-sm text-muted-foreground" title="开启后对高剩余积分的订阅渠道给予更强评分加成">
             <input
               type="checkbox"
+              disabled={!routing.data || setPreferFree.isPending}
               checked={routing.data?.prefer_free_quota ?? false}
               onChange={(e) => setPreferFree.mutate({ prefer_free_quota: e.target.checked, affinity_mode: routing.data?.affinity_mode ?? 'soft' })}
               className="size-3.5"
@@ -275,157 +352,20 @@ export default function Providers() {
           </label>
           <select
             className="h-7 rounded border bg-background px-1.5 text-xs"
+            aria-label="渠道亲和模式" disabled={!routing.data || setPreferFree.isPending}
             value={routing.data?.affinity_mode ?? 'soft'}
             onChange={(e) => setPreferFree.mutate({ prefer_free_quota: routing.data?.prefer_free_quota ?? false, affinity_mode: e.target.value })}
-            title="亲和模式：soft 容量过低时降级；hard 永不降级；none 不钉"
+            title="亲和模式：soft 容量过低时降级；hard 可用时始终复用；none 不钉"
           >
-            <option value="soft">亲和 soft</option>
-            <option value="hard">亲和 hard</option>
-            <option value="none">无亲和</option>
+            <option value="soft">优先复用，低额度时切换</option>
+            <option value="hard">固定可用渠道</option>
+            <option value="none">每次重新调度</option>
           </select>
         </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <select
-            aria-label="按状态筛选"
-            value={statusFilter}
-            onChange={(e) => setStatusFilter(e.target.value as ChannelStatusFilter)}
-            className="h-9 rounded-md border border-border bg-card px-2 text-sm shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
-          >
-            {(Object.keys(STATUS_FILTER_LABELS) as ChannelStatusFilter[]).map((k) => (
-              <option key={k} value={k}>{STATUS_FILTER_LABELS[k]}</option>
-            ))}
-          </select>
-          <Button variant="outline" onClick={() => void doExport()}>导出</Button>
-          <Button variant="outline" onClick={() => setDialog({ kind: 'import' })}>导入</Button>
-          <Button onClick={() => setDialog({ kind: 'picker' })}>+ 添加渠道</Button>
-        </div>
-      </div>
-
-      {(list.data?.total ?? 0) > allRows.length && (
-        <p className="text-xs text-amber-600">共 {list.data?.total} 条渠道,当前只显示前 {allRows.length} 条。</p>
-      )}
-      {statusFilter !== 'all' && (
-        <p className="text-xs text-muted-foreground">{STATUS_FILTER_LABELS[statusFilter]} · {rows.length}/{allRows.length}</p>
-      )}
-
-      {selected.size > 0 && (
-        <Card>
-          <CardContent className="flex flex-wrap items-center gap-2 p-3">
-            <span className="text-sm text-muted-foreground">已选 {selected.size} 项:</span>
-            {bulkBtn('enable', '启用')}
-            {bulkBtn('disable', '禁用')}
-            {bulkBtn('clear_cooldown', '清除冷却')}
-            {bulkBtn('reset_state', '重置状态')}
-            {bulkBtn('delete', '删除', 'destructive')}
-            <Button size="sm" variant="ghost" onClick={() => setSelected(new Set())}>取消选择</Button>
-          </CardContent>
-        </Card>
-      )}
-
-      <Section
-        title={ZCODE_CN.label} rows={groups['zcode-cn']} unit="账号"
-        toolbar={<>
-          <Button variant="outline" onClick={() => setDialog({ kind: 'login', def: ZCODE_CN })}>在线登录</Button>
-          <Button onClick={() => setDialog({ kind: 'account', def: ZCODE_CN })}>添加账号</Button>
-          <Button variant="outline" disabled={claimingAll || claiming.size > 0} onClick={() => void claimAll()} title={ZCODE_OFFPEAK_NOTE}>领取闲时额度</Button>
-          <Button variant="outline" onClick={() => void setGroupPriority(ZCODE_CN.label, groups['zcode-cn'])}>统一优先级</Button>
-        </>}
-      >
-        <ChannelTable rows={groups['zcode-cn']} selected={selected} onToggle={toggleOne} onToggleAll={toggleAll} actions={accountActions} emptyText={loading ? '加载中...' : '暂无账号,点「在线登录」接入'} />
-      </Section>
-
-      <Section
-        title={MINIMAX_CN.label} rows={groups['minimax-code-cn']} unit="账号"
-        toolbar={<>
-          <Button variant="outline" onClick={() => setDialog({ kind: 'login', def: MINIMAX_CN })}>在线登录</Button>
-          <Button onClick={() => setDialog({ kind: 'account', def: MINIMAX_CN })}>添加账号</Button>
-          <Button variant="outline" onClick={() => void setGroupPriority(MINIMAX_CN.label, groups['minimax-code-cn'])}>统一优先级</Button>
-        </>}
-      >
-        <div className="px-4 pt-3"><ActivitySchedule path="/api/settings/minimax-checkin" label="自动签到" timed /></div>
-        <ChannelTable rows={groups['minimax-code-cn']} selected={selected} onToggle={toggleOne} onToggleAll={toggleAll} actions={accountActions} emptyText={loading ? '加载中...' : '暂无账号,点「在线登录」接入'} />
-      </Section>
-
-      <Section
-        title={WORKBUDDY_CN.label} rows={groups.workbuddy} unit="账号"
-        toolbar={<>
-          <Button variant="outline" onClick={() => setDialog({ kind: 'login', def: WORKBUDDY_CN })}>在线登录</Button>
-          <Button onClick={() => setDialog({ kind: 'account', def: WORKBUDDY_CN })}>添加账号</Button>
-          <Button variant="outline" onClick={() => void setGroupPriority(WORKBUDDY_CN.label, groups.workbuddy)}>统一优先级</Button>
-        </>}
-      >
-        <div className="px-4 pt-3">
-          <ActivitySchedule
-            path={WORKBUDDY_SCHEDULE_PATH}
-            label="自动领取"
-            timed
-            describe={(s, last) => workbuddyPlanText(s, last as WorkbuddyLastRuns)}
-          />
-        </div>
-        <ChannelTable rows={groups.workbuddy} selected={selected} onToggle={toggleOne} onToggleAll={toggleAll} actions={accountActions} emptyText={loading ? '加载中...' : '暂无账号,点「在线登录」接入'} />
-      </Section>
-
-      <Section
-        title={QODER_CN.label} rows={groups.qoder} unit="账号"
-        toolbar={<>
-          <Button variant="outline" onClick={() => setDialog({ kind: 'login', def: QODER_CN })}>在线登录</Button>
-          <Button onClick={() => setDialog({ kind: 'account', def: QODER_CN })}>添加账号</Button>
-          <Button variant="outline" onClick={() => void setGroupPriority(QODER_CN.label, groups.qoder)}>统一优先级</Button>
-        </>}
-      >
-        <div className="px-4 pt-3"><ActivitySchedule path="/api/settings/qoder-activities" label="自动领取" note="每天 09:00 / 21:00 自动领取积分、兑换码与 Pro 包" /></div>
-        <ChannelTable rows={groups.qoder} selected={selected} onToggle={toggleOne} onToggleAll={toggleAll} actions={accountActions} emptyText={loading ? '加载中...' : '暂无账号,点「在线登录」接入'} />
-      </Section>
-
-      <Section
-        title={KIMI_CN.label} rows={groups['kimi-code-cn']} unit="账号"
-        toolbar={<>
-          <Button variant="outline" onClick={() => setDialog({ kind: 'login', def: KIMI_CN })}>在线登录</Button>
-          <Button onClick={() => setDialog({ kind: 'account', def: KIMI_CN })}>添加账号</Button>
-          <Button variant="outline" onClick={() => void setGroupPriority(KIMI_CN.label, groups['kimi-code-cn'])}>统一优先级</Button>
-        </>}
-      >
-        <ChannelTable rows={groups['kimi-code-cn']} selected={selected} onToggle={toggleOne} onToggleAll={toggleAll} actions={accountActions} emptyText={loading ? '加载中...' : '暂无账号,点「在线登录」接入'} />
-      </Section>
-
-      <Section
-        title={GROK_BUILD.label} rows={groups['grok-build']} unit="账号"
-        toolbar={<>
-          <Button variant="outline" onClick={() => setDialog({ kind: 'login', def: GROK_BUILD })}>在线登录</Button>
-          <Button onClick={() => setDialog({ kind: 'account', def: GROK_BUILD })}>添加账号</Button>
-          <Button variant="outline" onClick={() => void setGroupPriority(GROK_BUILD.label, groups['grok-build'])}>统一优先级</Button>
-        </>}
-      >
-        <ChannelTable rows={groups['grok-build']} selected={selected} onToggle={toggleOne} onToggleAll={toggleAll} actions={accountActions} emptyText={loading ? '加载中...' : '暂无账号,点「在线登录」接入'} />
-      </Section>
-
-      <Section
-        title={DEEPSEEK.label} rows={groups.deepseek} unit="渠道"
-        toolbar={<Button onClick={() => setDialog({ kind: 'form', def: DEEPSEEK, batch: false, editing: null })}>添加渠道</Button>}
-      >
-        <ChannelTable rows={groups.deepseek} selected={selected} onToggle={toggleOne} onToggleAll={toggleAll} actions={standardActions} emptyText={loading ? '加载中...' : '暂无渠道,点「添加渠道」接入'} />
-      </Section>
-
-      {groups.other.length > 0 && (
-        <Section
-          title="其他内置渠道" desc="这些类型暂未开放添加入口"
-          rows={groups.other} unit="渠道"
-        >
-          <ChannelTable rows={groups.other} selected={selected} onToggle={toggleOne} onToggleAll={toggleAll} actions={accountActions} showType />
-        </Section>
-      )}
-
-      <Section
-        title="自定义渠道"
-        rows={groups.custom} unit="渠道"
-        toolbar={<>
-          <Button variant="outline" onClick={() => setDialog({ kind: 'form', def: null, batch: true, editing: null })}>批量添加</Button>
-          <Button onClick={() => setDialog({ kind: 'form', def: null, batch: false, editing: null })}>+ 添加</Button>
-        </>}
-      >
-        <ChannelTable rows={groups.custom} selected={selected} onToggle={toggleOne} onToggleAll={toggleAll} actions={standardActions} emptyText={loading ? '加载中...' : '暂无渠道,点「添加」接入'} />
-      </Section>
-
+      </DialogContent></Dialog>}
+      {dialog?.kind === 'tools' && <Dialog open onOpenChange={close}><DialogContent title="导入与导出" description="导出文件包含所有渠道的明文凭证，请妥善保管。">
+        <div className="flex gap-2"><Button onClick={() => setDialog({kind:'import'})}>导入渠道</Button><Button variant="outline" onClick={() => void doExport()}>导出全部渠道</Button></div>
+      </DialogContent></Dialog>}
       {dialog?.kind === 'picker' && <AddChannelDialog onPick={onPick} onClose={close} />}
       {dialog?.kind === 'account' && (
         <AccountBatchDialog
@@ -444,47 +384,9 @@ export default function Providers() {
       )}
       {dialog?.kind === 'login' && <OnlineLoginDialog def={dialog.def} onClose={close} onDone={invalidate} />}
       {detailTarget && (
-        <ChannelDetailDialog target={detailTarget} onClose={close} onDone={invalidate} onClaim={doClaim} claiming={claiming} />
+        <ChannelDetailDialog key={detailTarget.id} cap={capMap.get(detailTarget.id)} management={management(detailTarget)} target={detailTarget} onClose={close} onDone={invalidate} onClaim={doClaim} claiming={claiming} />
       )}
       {dialog?.kind === 'import' && <ImportDialog onClose={close} onDone={invalidate} />}
     </div>
-  )
-}
-
-/** 一个区块:标题行(名称 / 数量 / 健康度 + 该类型自己的操作栏)+ 表格。 */
-function Section({ title, desc, rows, unit, toolbar, children }: {
-  title: string
-  /** 只在标题本身说不清时给一句(如「暂未开放添加入口」) */
-  desc?: string
-  rows: ProviderDetail[]
-  unit: '账号' | '渠道'
-  toolbar?: React.ReactNode
-  children: React.ReactNode
-}) {
-  const healthy = rows.filter((p) => p.health_status === 'healthy').length
-  const cooling = rows.filter((p) => coolingDown(p)).length
-  // 还没探测过(未知)不算故障:只有确有禁用 / 降级 / 故障的渠道时才标红
-  const hasTrouble = rows.some((p) => !p.is_active || p.health_status === 'degraded' || p.health_status === 'down')
-  const healthTone = healthy === rows.length ? 'success' : healthy > 0 ? 'warn' : hasTrouble ? 'destructive' : 'muted'
-  return (
-    <Card>
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-4 py-3">
-        <div className="min-w-0">
-          <div className="flex flex-wrap items-center gap-2">
-            <h3 className="font-semibold">{title}</h3>
-            {rows.length > 0 && <Badge tone="muted">{rows.length} 个{unit}</Badge>}
-            {rows.length > 0 && (
-              <Badge tone={healthTone}>
-                {healthy}/{rows.length} 健康
-              </Badge>
-            )}
-            {cooling > 0 && <Badge tone="warn">{cooling} 冷却中</Badge>}
-          </div>
-          {desc && <p className="mt-0.5 text-xs text-muted-foreground">{desc}</p>}
-        </div>
-        {toolbar && <div className="flex flex-wrap gap-2">{toolbar}</div>}
-      </div>
-      <CardContent className="p-0">{children}</CardContent>
-    </Card>
   )
 }

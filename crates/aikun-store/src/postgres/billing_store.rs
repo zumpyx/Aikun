@@ -318,8 +318,13 @@ pub trait BillingStore: Send + Sync {
     /// 今日请求数(admin global-stats 的第四项)。
     async fn requests_today(&self) -> Result<i64, StoreError>;
 
-    /// 价格表全量记录(admin 计费页:含 id 与时间戳,ORDER BY model 字节序)。
-    async fn list_price_records(&self) -> Result<Vec<PriceRecordRow>, StoreError>;
+    /// 价格表分页记录(admin 计费页:含 id 与时间戳,ORDER BY model 字节序)。
+    async fn list_price_records(
+        &self,
+        models: Option<&std::collections::HashSet<String>>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<(i64, Vec<PriceRecordRow>), StoreError>;
 
     /// 插入价格行(model 撞 unique 索引 → Err,消息含
     /// `unique_model_price_model`,调用方据此映射 Constraint)。
@@ -2023,19 +2028,53 @@ impl BillingStore for PgBilling {
         Ok(count)
     }
 
-    async fn list_price_records(&self) -> Result<Vec<PriceRecordRow>, StoreError> {
-        let rows = self
-            .pool
-            .client()
-            .await?
-            .query(
-                &format!(
-                    "SELECT {PRICE_RECORD_COLS} FROM model_prices ORDER BY model COLLATE \"C\", id"
-                ),
-                &[],
-            )
-            .await?;
-        rows.iter().map(price_record).collect()
+    async fn list_price_records(
+        &self,
+        models: Option<&std::collections::HashSet<String>>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<(i64, Vec<PriceRecordRow>), StoreError> {
+        let client = self.pool.client().await?;
+        // 精确规则使用小写集合查找。通配规则沿用计费匹配语义，避免数据库
+        // 排序规则改变 Unicode 大小写行为。只取规则名，完整价格记录在 SQL 分页。
+        let matched;
+        let mut params: Params = Vec::new();
+        let source = if let Some(models) = models {
+            if models.is_empty() {
+                return Ok((0, Vec::new()));
+            }
+            let names: std::collections::HashSet<_> =
+                models.iter().map(|m| m.to_lowercase()).collect();
+            let mut keys = Vec::new();
+            for row in client.query("SELECT model FROM model_prices", &[]).await? {
+                let rule: String = row.try_get(0)?;
+                let used = if rule.ends_with('*') {
+                    models
+                        .iter()
+                        .any(|m| crate::pricing::rule_covers_model(&rule, m))
+                } else {
+                    names.contains(&rule.to_lowercase())
+                };
+                if used {
+                    keys.push(rule)
+                }
+            }
+            matched = keys;
+            params.push(&matched);
+            "FROM model_prices WHERE model = ANY($1::text[])"
+        } else {
+            "FROM model_prices"
+        };
+        paginate(
+            &client,
+            PRICE_RECORD_COLS,
+            source,
+            r#"ORDER BY model COLLATE "C", id"#,
+            &params,
+            (limit, offset),
+            price_record,
+        )
+        .await
     }
 
     async fn insert_price_record(
@@ -3828,9 +3867,26 @@ mod tests {
         assert_eq!(updated.model, "m1x");
         assert_eq!(updated.prompt_price, 9.0);
         assert_eq!(updated.cached_price, None, "Some(None) 清回 NULL");
-        let list = s.list_price_records().await.unwrap();
+        let (total, list) = s.list_price_records(None, i64::MAX, 0).await.unwrap();
+        let (count, empty) = s.list_price_records(None, 1, total).await.unwrap();
+        assert_eq!(total, list.len() as i64);
+        assert_eq!(count, total);
+        assert!(empty.is_empty());
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].model, "m1x");
+        let models = std::collections::HashSet::from(["M1X".to_owned()]);
+        assert_eq!(
+            s.list_price_records(Some(&models), 1, 0).await.unwrap().0,
+            1
+        );
+        assert_eq!(
+            s.list_price_records(Some(&models), 1, 1)
+                .await
+                .unwrap()
+                .1
+                .len(),
+            0
+        );
         assert!(s.delete_price_record(&rec.id).await.unwrap());
         assert!(!s.delete_price_record(&rec.id).await.unwrap());
         assert!(
