@@ -6,21 +6,18 @@ import { X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { cn } from '@/lib/utils'
 import { splitModelInput } from './ModelPicker'
-import { ModelMappingEditor, type ModelMapping } from './ModelMapping'
+import { ModelMappingEditor, type ModelMapping, type ModelTest } from './ModelMapping'
 import { SectionHeader } from './AccountPanelShared'
 
 const inputCls =
   'h-8 min-w-0 flex-1 rounded-md border border-border bg-card px-2 py-1 text-xs shadow-sm placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40 disabled:opacity-50'
 
 export function ModelsSection({
-  models, testingKey, testResult, onTest, onRemove, onAdd, saving, onPull, pulling,
+  models, modelTests, onTest, onRemove, onAdd, saving, onPull, pulling,
   upstreamNew, onSync, mapping, onSaveMapping, savingMapping, badgeOf, note,
 }: {
   models: string[]
-  /** 正在实测的那一行(模型名,或映射行的 `map:` 前缀键) */
-  testingKey: string | null
-  /** 各行的实测结论:'✓ …' 开头是成功,其余是失败原因 */
-  testResult: Record<string, string>
+  modelTests: ReadonlyMap<string, ModelTest>
   onTest: (model: string) => void
   onRemove: (model: string) => void
   /** 手动添加的模型名(已切分去空),合并进清单由调用方负责 */
@@ -114,8 +111,9 @@ export function ModelsSection({
       ) : (
         <div className="grid gap-2 sm:grid-cols-2">
           {models.map((m) => {
-            const testing = testingKey === m
-            const result = testResult[m]
+            const test = modelTests.get(m)
+            const result = test?.result
+            const testing = test && result === undefined
             const ok = result?.startsWith('✓')
             // 失败原因可能很长:这一行占满整列,原因另起一行写全
             const failed = !!result && !ok
@@ -126,7 +124,7 @@ export function ModelsSection({
                   {badgeOf?.(m)}
                   <button
                     type="button"
-                    disabled={testing}
+                    disabled={testing || savingMapping}
                     title={result || '实测这个模型'}
                     onClick={() => onTest(m)}
                     className={cn(
@@ -178,9 +176,8 @@ export function ModelsSection({
             models={models}
             disabled={savingMapping}
             onChange={onSaveMapping}
-            onTest={(alias) => onTest(`map:${alias}`)}
-            testingKey={testingKey}
-            testResult={testResult}
+            onTest={onTest}
+            modelTests={modelTests}
             prefill={prefill ?? undefined}
           />
         ) : (

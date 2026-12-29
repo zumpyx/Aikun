@@ -10,6 +10,7 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 
 export type ModelMapping = Record<string, string>
+export type ModelTest = { result?: string }
 
 /** 后端的 model_mapping(可能为 null / 非对象 / 含空值)→ 只留「非空名 → 非空名」。 */
 export function toMapping(v: unknown): ModelMapping {
@@ -42,7 +43,7 @@ const inputCls =
   'h-8 min-w-0 w-full rounded-md border border-border bg-card px-2 py-1 text-xs shadow-sm placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40 disabled:opacity-50'
 
 export function ModelMappingEditor({
-  mapping, models, onChange, disabled, onTest, testingKey, testResult, prefill,
+  mapping, models, onChange, disabled, onTest, modelTests, prefill,
 }: {
   mapping: ModelMapping
   /** 渠道当前的模型清单:两边的候选 */
@@ -51,8 +52,7 @@ export function ModelMappingEditor({
   disabled?: boolean
   /** 传入后每行带「测试」(详情页用):按左边的名字发一次实测,后端会换成发往上游的名字 */
   onTest?: (alias: string) => void
-  testingKey?: string | null
-  testResult?: Record<string, string>
+  modelTests?: ReadonlyMap<string, ModelTest>
   /** 变化时把焦点挪到新增行并预填右边(详情页「起别名」入口) */
   prefill?: { target: string; nonce: number }
 }) {
@@ -91,9 +91,9 @@ export function ModelMappingEditor({
         </p>
       )}
       {entries.map(([a, t]) => {
-        const key = `map:${a}`
-        const testing = testingKey === key
-        const result = testResult?.[key]
+        const test = modelTests?.get(a)
+        const result = test?.result
+        const testing = test && result === undefined
         const redirect = mappingKind(a, models) === 'redirect'
         return (
           <div key={a} className="flex items-center gap-1.5 rounded-md border px-2 py-1.5 text-xs">
@@ -104,8 +104,8 @@ export function ModelMappingEditor({
             {onTest && (
               <button
                 type="button"
-                disabled={testing}
-                title={result}
+                disabled={disabled || testing}
+                title={result ?? `实测 ${a} → ${t}`}
                 onClick={() => onTest(a)}
                 className={`shrink-0 font-mono hover:underline disabled:opacity-60 ${
                   result?.startsWith('✓') ? 'text-emerald-600' : result ? 'text-amber-600' : 'font-sans text-muted-foreground'

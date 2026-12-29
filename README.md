@@ -88,10 +88,10 @@ docker compose logs aikun   # 首次启动查看初始管理员密码，登录�
 | 默认容器名 | Compose 服务 | 用途 |
 | --- | --- | --- |
 | `aikun` | `aikun` | 网关与管理端，宿主机端口默认 3001 |
-| `aikun-db` | `postgres` | PostgreSQL 18，数据在 `./aikun-data`，不对宿主机发布 5432 |
+| `aikun-db` | `postgres` | PostgreSQL 默认 18，支持用 `AIKUN_POSTGRES_TAG` 指定 19 等主版本。数据在 `./aikun-data`，不对宿主机发布 5432 |
 | `aikun-init` | `init` | 首次生成凭据，后续检查数据目录与凭据，正常退出码为 0 |
 
-同机多套实例请分别使用独立目录、不同的 `COMPOSE_PROJECT_NAME` 和 `AIKUN_PORT`。仅本机或同机反向代理访问时，在 `.env` 设置 `AIKUN_BIND_IP=127.0.0.1`。发布附件默认使用对应版本，仓库中的 Compose 默认跟踪 `latest`，均可通过 `AIKUN_TAG=0.12.0` 指定版本。镜像 `ghcr.io/zumpyx/aikun` 支持 linux/amd64 和 linux/arm64，内置 `aikun-migrate`。
+同机多套实例请分别使用独立目录、不同的 `COMPOSE_PROJECT_NAME` 和 `AIKUN_PORT`。仅本机或同机反向代理访问时，在 `.env` 设置 `AIKUN_BIND_IP=127.0.0.1`。发布附件默认使用对应版本，仓库中的 Compose 默认跟踪 `latest`，均可通过 `AIKUN_TAG=0.12.1` 指定版本。镜像 `ghcr.io/zumpyx/aikun` 支持 linux/amd64 和 linux/arm64，内置 `aikun-migrate`。
 
 **备份与恢复**
 
@@ -102,9 +102,11 @@ docker compose logs aikun   # 首次启动查看初始管理员密码，登录�
 
 **从旧版 Compose 升级**
 
-1. 备份数据库、`.env` 和已有的 `./secrets`。确认数据库是 PostgreSQL 18，其他主版本需先按 PostgreSQL 的升级流程迁移。
+1. 备份数据库、`.env` 和已有的 `./secrets`。检查数据目录中的 `<主版本>/docker/PG_VERSION`，在 `.env` 设置相同的 `AIKUN_POSTGRES_TAG`。例如文件 `./aikun-data/19/docker/PG_VERSION` 内容为 `19`，则设置 `AIKUN_POSTGRES_TAG=19`。此选项需要使用已支持该变量的 Compose 文件，v0.12.0 原版附件固定使用 18。
 2. 在原部署目录保留原来的库名、用户名、口令、签名和加密密钥，在 `.env` 添加 `AIKUN_DB_DIR=./pgdata` 即可继续用旧目录。若想改名，先停库，确认目标目录不存在，再把原目录改名为 `aikun-data` 并同步修改配置。不要直接指向一个空目录。
 3. 替换 Compose 文件，检查原有 `AIKUN_TAG` 是否仍固定在旧版本。执行 `docker compose config --quiet`，再按上面的命令启动。用原管理员账号确认渠道和历史用量。若启动检查失败，可查看 `docker compose logs init`。
+
+初始化和数据库共用同一个 PostgreSQL 官方镜像，要求使用 18 起的默认目录布局。使用 `latest` 时，拉取镜像可能切换到不同主版本。检测到与原库不符时启动会停止。此时将标签改回原库主版本即可。跨主版本升级需要单独迁移，不能修改 `PG_VERSION` 或改名版本子目录。
 
 ### 4. 从源码构建(可选)
 

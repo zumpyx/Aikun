@@ -176,6 +176,8 @@ jobs:
         run: |
           docker compose config --quiet
           docker compose --env-file env.example config --quiet
+          AIKUN_POSTGRES_TAG=19 docker compose config --format json |
+            jq -e '.services | .init.image == "postgres:19" and .postgres.image == .init.image'
 
       - name: Build frontend
         run: |

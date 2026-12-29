@@ -1,10 +1,11 @@
 # Aikun · Docker Compose 2.24+
 # 首次部署 docker compose up -d --wait，然后 docker compose logs aikun 查看初始管理员密码。
-# 升级旧项目先在 .env 中设置 AIKUN_DB_DIR=./pgdata，保留原密钥和口令。
+# 升级时按原库设置 AIKUN_POSTGRES_TAG（如 19）和 AIKUN_DB_DIR，保留原密钥和口令。
 # 数据在 ./aikun-data，启动所需的凭据在 ./secrets，备份时请一并保存。
 name: aikun
 
 x-image: &image ghcr.io/zumpyx/aikun:${AIKUN_TAG:-latest}
+x-postgres: &postgres-image postgres:${AIKUN_POSTGRES_TAG:-18}
 x-logging: &logging
   driver: json-file
   options:
@@ -13,7 +14,8 @@ x-logging: &logging
 
 services:
   init:
-    image: *image
+    # 与数据库使用完全相同的镜像，直接检查镜像声明的 PG_MAJOR 和 PGDATA。
+    image: *postgres-image
     container_name: ${COMPOSE_PROJECT_NAME:-aikun}-init
     user: "0:0"
     network_mode: none
@@ -21,7 +23,7 @@ services:
     logging: *logging
     security_opt:
       - no-new-privileges:true
-    entrypoint: [/bin/sh, -ec]
+    entrypoint: [/bin/bash, -ec]
     command:
       - |
         set -o pipefail
@@ -30,13 +32,22 @@ services:
         encode() { printf '%s' "$$1" | od -An -v -tx1 | tr -d ' \n' | sed 's/../%&/g'; }
         pw_file=/secrets/postgres/password
         env_file=/secrets/aikun/.env
+        root=/var/lib/postgresql
+        [[ "$$PG_MAJOR" =~ ^[0-9]+$$ && "$$PG_MAJOR" -ge 18 && "$$PGDATA" = "$$root/$$PG_MAJOR/docker" ]] ||
+          fail "请使用 PostgreSQL 18 或更新版本的官方镜像和默认 PGDATA 布局。"
         has_db=no
-        for f in /db/PG_VERSION /db/*/docker/PG_VERSION; do
+        for f in "$$root"/PG_VERSION "$$root"/*/docker/PG_VERSION; do
           [ -f "$$f" ] || continue
-          [ "$$f" = /db/18/docker/PG_VERSION ] && [ "$$(cat "$$f")" = 18 ] ||
-            fail "请检查 PostgreSQL 主版本与目录布局。此配置使用 PostgreSQL 18。"
+          disk_major=$$(cat "$$f")
+          [ "$$disk_major" = "$$PG_MAJOR" ] ||
+            fail "原库为 PostgreSQL $$disk_major，当前镜像为 $$PG_MAJOR。请设置 AIKUN_POSTGRES_TAG=$$disk_major，切勿修改 PG_VERSION。"
+          [ "$$f" = "$$PGDATA/PG_VERSION" ] ||
+            fail "目录布局不匹配。AIKUN_DB_DIR 应指向包含 $$PG_MAJOR/docker/PG_VERSION 的父目录。"
           has_db=yes
         done
+        if [ "$$has_db" = no ] && [ -n "$$(find "$$root" -mindepth 1 -maxdepth 1 ! -name lost+found -print -quit)" ]; then
+          fail "数据库目录非空，未找到 $$PG_MAJOR/docker/PG_VERSION。请核对 AIKUN_DB_DIR，已停止初始化。"
+        fi
         if [ -e "$$pw_file" ] || [ -e "$$env_file" ]; then
           [ -s "$$pw_file" ] && [ -s "$$env_file" ] && grep -q '^AIKUN_DATABASE_URL=postgres://' "$$env_file" ||
             fail "启动凭据不完整，请从备份恢复 ./secrets。"
@@ -62,7 +73,7 @@ services:
           printf 'AIKUN_DATABASE_URL=postgres://%s:%s@postgres:5432/%s\n' \
             "$$(encode "$$POSTGRES_USER")" "$$(encode "$$pw")" "$$(encode "$$POSTGRES_DB")"
         } > "$$env_file.tmp"
-        chown 999:999 /secrets/postgres "$$pw_file.tmp"
+        chown postgres:postgres /secrets/postgres "$$pw_file.tmp"
         chown 10001:10001 /secrets/aikun "$$env_file.tmp"
         chmod 700 /secrets/postgres /secrets/aikun
         chmod 600 "$$pw_file.tmp" "$$env_file.tmp"
@@ -77,10 +88,10 @@ services:
       EXPLICIT_DIR: ${AIKUN_DB_DIR:-}
     volumes:
       - ./secrets:/secrets
-      - ${AIKUN_DB_DIR:-./aikun-data}:/db:ro
+      - ${AIKUN_DB_DIR:-./aikun-data}:/var/lib/postgresql:ro
 
   postgres:
-    image: postgres:18
+    image: *postgres-image
     container_name: ${COMPOSE_PROJECT_NAME:-aikun}-db
     restart: unless-stopped
     shm_size: 256mb

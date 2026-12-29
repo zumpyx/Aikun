@@ -21,7 +21,7 @@ import {
   Tag, hasData, readAccountCache, writeAccountCache, type AccountPanelError,
 } from './AccountPanelShared'
 import { ModelPickerDialog, mergeModels } from './ModelPicker'
-import { toMapping, type ModelMapping } from './ModelMapping'
+import { toMapping, type ModelMapping, type ModelTest } from './ModelMapping'
 import { type ChannelCapacity, type ProviderDetail } from './types'
 
 /// 北京时间是否处于周末额度窗口(与后端 is_off_peak 同口径:
@@ -102,8 +102,8 @@ export function ChannelDetailDialog({ target, cap, management, onClose, onDone, 
     const t = window.setInterval(() => setNow(Date.now()), 1000)
     return () => window.clearInterval(t)
   }, [])
-  const [testingModel, setTestingModel] = useState<string | null>(null)
-  const [modelResult, setModelResult] = useState<Record<string, string>>({})
+  // 只传客户端请求的模型名，别名由后端按渠道解析。
+  const [modelTests, setModelTests] = useState(() => new Map<string, ModelTest>())
 
   // 模型映射(请求的模型名 → 发往上游的模型名):详情里直接改,编辑器先按新值显示。
   // 保存期间及其之后,列表自动刷新带回的旧值不覆盖本地(服务端把键按字典序回,
@@ -324,6 +324,7 @@ export function ChannelDetailDialog({ target, cap, management, onClose, onDone, 
     try {
       const r = await api('PATCH', `/api/providers/${target.id}`, { model_mapping: next })
       if (r.ok) {
+        setModelTests(new Map())
         sonnerToast.success(Object.keys(next).length === 0 ? '模型映射已清空' : '模型映射已保存')
         invalidate()
       } else {
@@ -387,8 +388,12 @@ export function ChannelDetailDialog({ target, cap, management, onClose, onDone, 
     }
   }
 
-  const testOne = async (laneKey: string, model: string) => {
-    setTestingModel(laneKey)
+  const testOne = async (model: string) => {
+    const current = modelTests.get(model)
+    if (savingMapping || (current && current.result === undefined)) return
+    const pending: ModelTest = {}
+    setModelTests((prev) => new Map(prev).set(model, pending))
+    let result: string | undefined
     try {
       // 手动测试在闲时窗口会先到免费通道排队(默认预算 90s)再回退订阅通道,
       // 实测可达 100s 以上——套默认 30s 超时会在后端还在排队时显示网络错误。
@@ -396,19 +401,24 @@ export function ChannelDetailDialog({ target, cap, management, onClose, onDone, 
         'POST', `/api/providers/${target.id}/model-tests`, { model, message: '回复两个字:成功', stream: false }, 300000)
       if (r.ok) {
         const d = r.data
-        const verdict = d.ok
+        result = d.ok
           ? `✓ ${(d.snippet || '').slice(0, 30)}`
           : (d.error || `上游 ${d.status ?? ''}`)
-        setModelResult((m) => ({ ...m, [laneKey]: verdict }))
         if (d.ok) sonnerToast.success(`${target.name} · ${model}:调用成功`)
-        else sonnerToast.warning(`${target.name} · ${model}:${verdict}`)
+        else sonnerToast.warning(`${target.name} · ${model}:${result}`)
       } else {
-        const msg = errMsg(r)
-        setModelResult((m) => ({ ...m, [laneKey]: msg }))
-        sonnerToast.error(`${target.name} · ${model} 测试失败:${msg}`)
+        result = errMsg(r)
+        sonnerToast.error(`${target.name} · ${model} 测试失败:${result}`)
       }
     } finally {
-      setTestingModel(null)
+      setModelTests((prev) => {
+        // 映射变更前发出的请求不能覆盖新测试。
+        if (prev.get(model) !== pending) return prev
+        const next = new Map(prev)
+        if (result === undefined) next.delete(model)
+        else next.set(model, { result })
+        return next
+      })
     }
   }
 
@@ -460,9 +470,8 @@ export function ChannelDetailDialog({ target, cap, management, onClose, onDone, 
       >
         <ModelsSection
           models={models}
-          testingKey={testingModel}
-          testResult={modelResult}
-          onTest={(m) => void testOne(m, m)}
+          modelTests={modelTests}
+          onTest={testOne}
           onRemove={removeModel}
           onAdd={addNames}
           saving={savingModels}
