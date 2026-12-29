@@ -1,9 +1,9 @@
-# Aikun 生产部署:发布镜像 + PostgreSQL 18
+# Aikun 生产部署:发布镜像 + PostgreSQL
 #   1. cp env.example .env,至少设置 AIKUN_JWT_SECRET 与 POSTGRES_PASSWORD(均用 openssl rand -hex 32 生成)
-#   2. mkdir -p pgdata && sudo chown 999:999 pgdata && chmod 700 pgdata
-#   3. docker compose pull && docker compose up -d
-#   4. docker logs aikun   # 首次启动打印随机 admin 密码
-# 数据在 ./pgdata;库未启用 TLS,只在 compose 网络内可达。其余 AIKUN_* 配置写进 .env 即生效。
+#   2. docker compose pull && docker compose up -d
+#   3. docker logs aikun   # 首次启动打印随机 admin 密码
+# 数据在 ./pgdata,不存在会自动创建,属主由镜像入口脚本处理;库未启用 TLS,只在 compose 网络内可达。
+# 其余 AIKUN_* 配置写进 .env 即生效。
 name: aikun
 
 x-logging: &logging
@@ -14,10 +14,11 @@ x-logging: &logging
 
 services:
   postgres:
-    image: postgres:18
+    # latest 换主版本后容器会拒绝启动(旧主版本的数据目录还在):先把 tag 钉回原主版本,再用 pg_upgrade 升级
+    image: postgres:latest
     container_name: aikun-postgres
     restart: unless-stopped
-    user: "999:999"
+    shm_size: 128mb
     logging: *logging
     security_opt:
       - no-new-privileges:true
@@ -25,18 +26,9 @@ services:
       POSTGRES_USER: ${POSTGRES_USER:-aikun}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?请在 .env 中设置 POSTGRES_PASSWORD}
       POSTGRES_DB: ${POSTGRES_DB:-aikun}
-      # 仅首次初始化数据目录时生效
-      POSTGRES_INITDB_ARGS: >-
-        --encoding=UTF8 --locale-provider=builtin --locale=C.UTF-8
-        --data-checksums --auth-host=scram-sha-256
     volumes:
-      # PG 18 的数据目录是 /var/lib/postgresql/18/docker,所以挂父目录
+      # PG 18 起数据目录是 /var/lib/postgresql/<主版本>/docker,所以要挂父目录
       - ./pgdata:/var/lib/postgresql
-    shm_size: 256m
-    # 小查询为主:限连接数、压 WAL、关 JIT。内存相关参数(shared_buffers 等)按机器自行追加
-    command: >
-      postgres -c max_connections=50 -c wal_compression=zstd -c jit=off
-      -c log_min_duration_statement=200ms
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
       interval: 10s

@@ -9,7 +9,8 @@
 
 ### 部署:compose 与配置模板精简
 
-- **`docker-compose.yml` 精简为纯部署配置**:删掉讲解性注释,只留四步用法。新增三处生产行为:两个容器的日志由 Docker 滚动(单文件 10MB、保留 3 份)并带 `no-new-privileges`;PostgreSQL 默认带 `max_connections=50`、`wal_compression=zstd`、`jit=off`、`log_min_duration_statement=200ms`;镜像版本可用 `AIKUN_TAG` 钉住(默认 `latest`)。
+- **`docker-compose.yml` 精简为纯部署配置**:删掉讲解性注释,只留三步用法。两个容器的日志由 Docker 滚动(单文件 10MB、保留 3 份)并带 `no-new-privileges`;网关镜像版本可用 `AIKUN_TAG` 钉住(默认 `latest`)。
+- **PostgreSQL 服务改为官方 compose 示例的写法,镜像换成 `postgres:latest`**:去掉写死的 `user: "999:999"`、初始化参数与启动参数。此前 `./pgdata` 的属主不是容器内的 postgres(999)时服务起不来(`mkdir: cannot create directory '/var/lib/postgresql/18': Permission denied`),首次部署得先手动 `chown`;现在由官方入口脚本处理属主,目录不存在也会自动创建。`latest` 换到新的主版本后容器会拒绝启动、不会静默新建空库:届时把镜像钉回原主版本,再用 `pg_upgrade` 升级。
 - **`env.example` 精简为生产模板**:每项一行,等号右边即默认值;去掉只在上游指向模拟服务时才用的 12 个端点覆盖项(代码里仍可读到),修正 `AIKUN_IDLE_TIMEOUT_SECS` 的默认值说明(不设则沿用渠道超时,并非固定 300 秒);新增 `AIKUN_TAG`。
 
 ## [0.11.0] - 2026-12-29

@@ -75,12 +75,11 @@ export AIKUN_DATABASE_URL='postgres://用户:口令@127.0.0.1:5432/aikun'
 
 ### 3. Docker 部署(可选)
 
-镜像发布在 GHCR(`ghcr.io/zumpyx/aikun`),多架构(linux/amd64、linux/arm64),约 20MB。`docker-compose.yml` 就是生产部署配置:**网关用发布的轻量镜像,数据库用官方 `postgres:18` 镜像**,两个服务一起起来。
+镜像发布在 GHCR(`ghcr.io/zumpyx/aikun`),多架构(linux/amd64、linux/arm64),约 20MB。`docker-compose.yml` 就是生产部署配置:**网关用发布的轻量镜像,数据库用官方 `postgres:latest` 镜像**,两个服务一起起来。
 
 ```bash
 # 方式一:docker compose(推荐)——复制 env.example 为 .env,设置 AIKUN_JWT_SECRET 与
 #        POSTGRES_PASSWORD,然后:
-mkdir -p pgdata && sudo chown 999:999 pgdata && chmod 700 pgdata   # 数据目录,属主与镜像里的 postgres 一致
 docker compose pull && docker compose up -d
 docker logs aikun   # 首次启动查看随机 admin 密码
 
@@ -94,7 +93,7 @@ docker run -d --name aikun --restart unless-stopped \
 
 compose 里的两个服务:
 
-- `postgres`:`postgres:18`,数据 bind 挂到 `./pgdata`(不用卷,备份直接拷目录或用 `pg_dump`),`C.UTF-8` 字节序与数据校验和,健康检查通过后网关才启动;默认不对宿主机开 5432,需要外部客户端时在 compose 里放开并只绑 `127.0.0.1`。启动参数限连接数(50)、WAL 用 zstd 压缩、关闭 JIT,并记录超过 200ms 的语句;内存相关参数(`shared_buffers` 等)按机器在 `command` 里追加。
+- `postgres`:官方 `postgres:latest`,按官方 compose 示例的写法,不带自定义启动参数;数据 bind 挂到 `./pgdata`(备份用 `pg_dump`),目录不存在会自动创建,属主由镜像入口脚本处理;健康检查通过后网关才启动;默认不对宿主机开 5432,需要外部客户端时在 compose 里放开并只绑 `127.0.0.1`。`latest` 换到新的主版本后,容器会因为旧主版本的数据目录还在而拒绝启动(日志里有说明,不会静默新建空库):把镜像钉回原主版本即可恢复,要升级数据库再用 `pg_upgrade`。
 - `aikun`:GHCR 上的发布镜像,不在服务器上编译;`AIKUN_DATABASE_URL` 由 compose 按服务名拼装(容器内连 `postgres:5432`),`.env` 里的本地开发值不生效。宿主机端口改 `AIKUN_PORT`,镜像版本用 `AIKUN_TAG` 钉住(默认 `latest`)。
 
 两个容器都带 `no-new-privileges`,日志由 Docker 滚动(单文件 10MB、保留 3 份)。
