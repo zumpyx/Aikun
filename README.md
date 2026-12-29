@@ -75,11 +75,10 @@ export AIKUN_DATABASE_URL='postgres://用户:口令@127.0.0.1:5432/aikun'
 
 ### 3. Docker 部署(可选)
 
-镜像发布在 GHCR(`ghcr.io/zumpyx/aikun`),多架构(linux/amd64、linux/arm64),约 20MB。`docker-compose.yml` 就是生产部署配置:**网关用发布的轻量镜像,数据库用官方 `postgres:latest` 镜像**,两个服务一起起来。
+镜像发布在 GHCR(`ghcr.io/zumpyx/aikun`),多架构(linux/amd64、linux/arm64),约 20MB。`docker-compose.yml` 就是生产部署配置(需要 Docker Compose 2.24+):**网关用发布的轻量镜像,数据库用官方 `postgres:latest` 镜像**,不需要预先准备配置文件——JWT 密钥与库口令在首次启动时自动生成。
 
 ```bash
-# 方式一:docker compose(推荐)——复制 env.example 为 .env,设置 AIKUN_JWT_SECRET 与
-#        POSTGRES_PASSWORD,然后:
+# 方式一:docker compose(推荐)
 docker compose pull && docker compose up -d
 docker logs aikun   # 首次启动查看随机 admin 密码
 
@@ -91,17 +90,22 @@ docker run -d --name aikun --restart unless-stopped \
   ghcr.io/zumpyx/aikun:latest
 ```
 
-compose 里的两个服务:
+compose 里的三个服务:
 
-- `postgres`:官方 `postgres:latest`,按官方 compose 示例的写法,不带自定义启动参数;数据 bind 挂到 `./pgdata`(备份用 `pg_dump`),目录不存在会自动创建,属主由镜像入口脚本处理;健康检查通过后网关才启动;默认不对宿主机开 5432,需要外部客户端时在 compose 里放开并只绑 `127.0.0.1`。`latest` 换到新的主版本后,容器会因为旧主版本的数据目录还在而拒绝启动(日志里有说明,不会静默新建空库):把镜像钉回原主版本即可恢复,要升级数据库再用 `pg_upgrade`。
-- `aikun`:GHCR 上的发布镜像,不在服务器上编译;`AIKUN_DATABASE_URL` 由 compose 按服务名拼装(容器内连 `postgres:5432`),`.env` 里的本地开发值不生效。宿主机端口改 `AIKUN_PORT`,镜像版本用 `AIKUN_TAG` 钉住(默认 `latest`)。
+- `init`:一次性任务。首次启动生成随机的 JWT 密钥与库口令,写进 `./secrets/aikun/.env`(网关的密钥与连接串)和 `./secrets/postgres/password`(PostgreSQL 读取的口令文件),权限 600、属主分别是两个镜像里的运行用户;之后每次启动发现文件已在就跳过。密钥不写在 compose 里,也不进容器的环境变量。
+- `postgres`:官方 `postgres:latest`,按官方 compose 示例的写法,不带自定义启动参数;口令经官方镜像的 `POSTGRES_PASSWORD_FILE` 从文件读取;数据 bind 挂到 `./pgdata`(备份用 `pg_dump`),目录不存在会自动创建,属主由镜像入口脚本处理;健康检查通过后网关才启动;默认不对宿主机开 5432,需要外部客户端时在 compose 里放开并只绑 `127.0.0.1`。`latest` 换到新的主版本后,容器会因为旧主版本的数据目录还在而拒绝启动(日志里有说明,不会静默新建空库):把镜像钉回原主版本即可恢复,要升级数据库再用 `pg_upgrade`。
+- `aikun`:GHCR 上的发布镜像,不在服务器上编译;`./secrets/aikun/.env` 挂在工作目录,密钥与连接串由程序启动时读取。宿主机端口改 `AIKUN_PORT`,镜像版本用 `AIKUN_TAG` 钉住(默认 `latest`)。
 
-两个容器都带 `no-new-privileges`,日志由 Docker 滚动(单文件 10MB、保留 3 份)。
+数据与密钥都在当前目录:库在 `./pgdata`,口令与密钥在 `./secrets`。备份时两者一起备——库有数据而口令文件丢失时 `init` 会拒绝启动并提示;想彻底重置就删掉这两个目录再 `docker compose up -d`(`docker compose down` 不会动它们)。
+
+可选配置(超时、缓存、自动任务等)写进同目录的 `.env` 即对容器生效(模板见 `env.example`;没有这个文件也行)。**从旧版 compose 升级**:`.env` 里的 `AIKUN_JWT_SECRET` 与 `POSTGRES_PASSWORD` 可以保留(自动生成的值会沿用 / 让位于它们),但要删掉 `AIKUN_DATABASE_URL` 这一行——它会被原样注入容器,盖掉自动生成的连接串;数据库已经在 PostgreSQL 18 上初始化过的,把镜像改成 `postgres:18`。
+
+三个容器都带 `no-new-privileges`,两个常驻容器的日志由 Docker 滚动(单文件 10MB、保留 3 份)。
 
 容器内配置通过 `AIKUN_*` 环境变量注入(见下方配置表)。数据库不在镜像里,纯 `docker run` 时连接串指向你自己的实例。容器默认监听 `0.0.0.0:3000`。compose 里没有 `build`(服务器上不编译);要自己构建镜像用 `docker build -t ghcr.io/zumpyx/aikun:latest .`,产物同样内置 `aikun-migrate`(从 SurrealDB 升级时搬迁存量数据用)。
 
 
-配置加载口径:**裸机启动自动加载工作目录的 `.env`;Docker 部署经 compose 的 `env_file: .env` 注入容器**(也可直接写在 compose 的 `environment` 里,同名项 `environment` 优先)。
+配置加载口径:**裸机启动自动加载工作目录的 `.env`;Docker 部署经 compose 的 `env_file: .env` 注入容器**(这个文件可省略;也可直接写在 compose 的 `environment` 里,同名项 `environment` 优先)。自动生成的密钥与连接串来自挂进工作目录的 `secrets/aikun/.env`,优先级最低。
 
 ### 4. 从源码构建(可选)
 
@@ -110,9 +114,9 @@ cargo build --release                                        # 本机构建
 cargo zigbuild --release --target x86_64-unknown-linux-musl  # 静态交叉编译
 ```
 
-## ⚠️ 重要:修改默认 JWT_SECRET
+## ⚠️ 重要:设置 JWT_SECRET
 
-未设置 `AIKUN_JWT_SECRET` 时,服务会使用**公开的默认值**签发令牌,任何人都可以伪造管理员身份接管平台。**部署到任何可访问环境前,务必设置强随机密钥:**
+未设置 `AIKUN_JWT_SECRET`(或仍是内置的公开默认值)时服务拒绝启动——默认值是公开的,任何人都能伪造管理员身份接管平台。裸机运行前务必设置强随机密钥;Docker compose 部署会自动生成:
 
 ```bash
 export AIKUN_JWT_SECRET=$(openssl rand -hex 32)
@@ -135,7 +139,7 @@ export AIKUN_JWT_SECRET=$(openssl rand -hex 32)
 | 参数 | 环境变量 | 默认值 | 说明 |
 |---|---|---|---|
 | `--host` | `AIKUN_HOST` | `127.0.0.1:3000` | 监听地址 |
-| `--jwt-secret` | `AIKUN_JWT_SECRET` | (公开默认值,**必须修改**) | JWT 签名密钥 |
+| `--jwt-secret` | `AIKUN_JWT_SECRET` | (内置公开默认值,不设则拒绝启动) | JWT 签名密钥 |
 | `--encryption-key` | `AIKUN_ENCRYPTION_KEY` | (空,派生自 JWT secret) | 渠道 key 静态加密密钥 |
 | `--jwt-expires-in` | `AIKUN_JWT_EXPIRES_IN` | `604800` | JWT 有效期(秒) |
 | `--database-url` | `AIKUN_DATABASE_URL` | (必填,不设则拒绝启动) | PostgreSQL 连接串,`postgres://` 或 `postgresql://`,如 `postgres://用户:口令@主机:5432/库名`;口令含特殊字符时做百分号编码。只接受 PostgreSQL 地址:旧版的 `ws://`(SurrealDB)地址和 `AIKUN_SURREAL_URL` 会被拒绝并提示改法 |

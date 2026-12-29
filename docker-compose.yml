@@ -1,11 +1,12 @@
 # Aikun 生产部署:发布镜像 + PostgreSQL
-#   1. cp env.example .env,至少设置 AIKUN_JWT_SECRET 与 POSTGRES_PASSWORD(均用 openssl rand -hex 32 生成)
-#   2. docker compose pull && docker compose up -d
-#   3. docker logs aikun   # 首次启动打印随机 admin 密码
-# 数据在 ./pgdata,不存在会自动创建,属主由镜像入口脚本处理;库未启用 TLS,只在 compose 网络内可达。
-# 其余 AIKUN_* 配置写进 .env 即生效。
+#   1. docker compose pull && docker compose up -d   # 首次启动自动生成随机的 JWT 密钥与库口令,存进 ./secrets
+#   2. docker logs aikun        # 首次启动打印随机 admin 密码
+# 需要 Docker Compose 2.24+。可选配置(AIKUN_*)写进同目录的 .env 即生效,没有也行,模板见 env.example。
+# 数据在 ./pgdata,口令与密钥在 ./secrets:备份时两者一起备,想彻底重置就删掉这两个目录再起。
+# 目录不存在会自动创建,属主由容器处理。库未启用 TLS,只在 compose 网络内可达。
 name: aikun
 
+x-image: &image ghcr.io/zumpyx/aikun:${AIKUN_TAG:-latest}
 x-logging: &logging
   driver: json-file
   options:
@@ -13,6 +14,47 @@ x-logging: &logging
     max-file: "3"
 
 services:
+  # 一次性任务:生成口令与密钥文件,已存在则跳过
+  init:
+    image: *image
+    container_name: aikun-init
+    user: "0:0"
+    security_opt:
+      - no-new-privileges:true
+    entrypoint: [/bin/sh, -ec]
+    command:
+      - |
+        hex() { head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n'; }
+        pw_file=/secrets/postgres/password
+        env_file=/secrets/aikun/.env
+        if [ -s "$$pw_file" ] && [ -s "$$env_file" ]; then exit 0; fi
+        if [ -e "$$pw_file" ] || [ -e "$$env_file" ]; then
+          echo "./secrets 不完整(postgres/password 与 aikun/.env 必须同时存在):请把原来的 secrets 目录恢复回来" >&2; exit 1
+        fi
+        if [ -n "$$POSTGRES_PASSWORD" ]; then
+          pw="$$POSTGRES_PASSWORD"; echo "沿用 .env 里的 POSTGRES_PASSWORD 作为库口令"
+        elif ls /pgdata/*/docker/PG_VERSION >/dev/null 2>&1; then
+          echo "数据库已有数据,但 ./secrets 里没有口令:请把原来的 secrets 目录恢复回来" >&2; exit 1
+        else
+          pw="$$(hex)"
+        fi
+        mkdir -p /secrets/postgres /secrets/aikun
+        umask 077
+        printf '%s\n' "$$pw" > "$$pw_file"
+        chown 999:999 "$$pw_file"
+        printf 'AIKUN_JWT_SECRET=%s\nAIKUN_DATABASE_URL=postgres://%s:%s@postgres:5432/%s\n' \
+          "$$(hex)" "$$POSTGRES_USER" "$$pw" "$$POSTGRES_DB" > "$$env_file"
+        chown 10001:10001 "$$env_file"
+        echo "已生成随机的 JWT 密钥与库口令: ./secrets/aikun/.env、./secrets/postgres/password"
+    environment:
+      # .env 里的 POSTGRES_PASSWORD 只在首次生成时沿用(给旧版手填口令的部署升级用)
+      POSTGRES_USER: ${POSTGRES_USER:-aikun}
+      POSTGRES_DB: ${POSTGRES_DB:-aikun}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
+    volumes:
+      - ./secrets:/secrets
+      - ./pgdata:/pgdata:ro
+
   postgres:
     # latest 换主版本后容器会拒绝启动(旧主版本的数据目录还在):先把 tag 钉回原主版本,再用 pg_upgrade 升级
     image: postgres:latest
@@ -22,15 +64,20 @@ services:
     logging: *logging
     security_opt:
       - no-new-privileges:true
+    depends_on:
+      init:
+        condition: service_completed_successfully
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-aikun}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?请在 .env 中设置 POSTGRES_PASSWORD}
+      POSTGRES_PASSWORD_FILE: /run/secrets/password
       POSTGRES_DB: ${POSTGRES_DB:-aikun}
     volumes:
       # PG 18 起数据目录是 /var/lib/postgresql/<主版本>/docker,所以要挂父目录
       - ./pgdata:/var/lib/postgresql
+      - ./secrets/postgres:/run/secrets:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      # 走 TCP:初始化期间的临时实例只监听 unix socket,这样健康检查通过时库才真正可用
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
       interval: 10s
       timeout: 5s
       retries: 10
@@ -40,7 +87,7 @@ services:
     #   - "127.0.0.1:5432:5432"
 
   aikun:
-    image: ghcr.io/zumpyx/aikun:${AIKUN_TAG:-latest}
+    image: *image
     container_name: aikun
     restart: unless-stopped
     logging: *logging
@@ -52,13 +99,14 @@ services:
     ports:
       - "${AIKUN_PORT:-3001}:3000"
     env_file:
-      - .env
+      - path: .env
+        required: false
     # environment 同名项优先于 .env
     environment:
-      AIKUN_JWT_SECRET: ${AIKUN_JWT_SECRET:?请在 .env 中设置 AIKUN_JWT_SECRET}
       AIKUN_HOST: 0.0.0.0:3000
-      # 口令含 @ : / ? # 时需百分号编码,所以用 openssl rand -hex 32 生成
-      AIKUN_DATABASE_URL: postgres://${POSTGRES_USER:-aikun}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-aikun}
+    # JWT 密钥与数据库连接串来自工作目录里的 secrets/aikun/.env
+    volumes:
+      - ./secrets/aikun:/data:ro
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:3000/api/health"]
       interval: 30s

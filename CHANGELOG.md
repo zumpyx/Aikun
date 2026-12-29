@@ -7,11 +7,13 @@
 
 ## [Unreleased]
 
-### 部署:compose 与配置模板精简
+### 部署:compose 拿来即起,不再需要手写配置
 
-- **`docker-compose.yml` 精简为纯部署配置**:删掉讲解性注释,只留三步用法。两个容器的日志由 Docker 滚动(单文件 10MB、保留 3 份)并带 `no-new-privileges`;网关镜像版本可用 `AIKUN_TAG` 钉住(默认 `latest`)。
-- **PostgreSQL 服务改为官方 compose 示例的写法,镜像换成 `postgres:latest`**:去掉写死的 `user: "999:999"`、初始化参数与启动参数。此前 `./pgdata` 的属主不是容器内的 postgres(999)时服务起不来(`mkdir: cannot create directory '/var/lib/postgresql/18': Permission denied`),首次部署得先手动 `chown`;现在由官方入口脚本处理属主,目录不存在也会自动创建。`latest` 换到新的主版本后容器会拒绝启动、不会静默新建空库:届时把镜像钉回原主版本,再用 `pg_upgrade` 升级。
-- **`env.example` 精简为生产模板**:每项一行,等号右边即默认值;去掉只在上游指向模拟服务时才用的 12 个端点覆盖项(代码里仍可读到),修正 `AIKUN_IDLE_TIMEOUT_SECS` 的默认值说明(不设则沿用渠道超时,并非固定 300 秒);新增 `AIKUN_TAG`。
+- **`docker-compose.yml` 不需要预先准备 `.env`**:新增一次性任务 `init`,首次启动生成随机的 JWT 密钥与库口令,写进 `./secrets/aikun/.env` 与 `./secrets/postgres/password`(权限 600,属主为各镜像的运行用户),之后每次启动发现文件已在就跳过。密钥不写在 compose 里、也不进容器的环境变量;`.env` 变为可选,只用来放可选项。库有数据而口令文件丢失、或 `./secrets` 只剩一半时,`init` 拒绝启动并提示恢复,不会悄悄换一套新密钥。需要 Docker Compose 2.24+。
+- **PostgreSQL 服务改为官方 compose 示例的写法,镜像换成 `postgres:latest`**:去掉写死的 `user: "999:999"`、初始化参数与启动参数,口令经官方镜像的 `POSTGRES_PASSWORD_FILE` 从文件读取。此前 `./pgdata` 的属主不是容器内的 postgres(999)时服务起不来(`mkdir: cannot create directory '/var/lib/postgresql/18': Permission denied`),首次部署得先手动 `chown`;现在由官方入口脚本处理属主,目录不存在也会自动创建。`latest` 换到新的主版本后容器会拒绝启动、不会静默新建空库:届时把镜像钉回原主版本,再用 `pg_upgrade` 升级。
+- **其它**:两个常驻容器的日志由 Docker 滚动(单文件 10MB、保留 3 份),三个容器都带 `no-new-privileges`;网关镜像版本可用 `AIKUN_TAG` 钉住(默认 `latest`);删掉讲解性注释,只留几步用法。
+- **从旧版 compose 升级**:`.env` 里的 `AIKUN_JWT_SECRET` 与 `POSTGRES_PASSWORD` 可以保留(自动生成的值让位于 / 沿用它们),但要删掉 `AIKUN_DATABASE_URL` 这一行,否则它会盖掉自动生成的连接串;数据库已经在 PostgreSQL 18 上初始化过的,把镜像钉成 `postgres:18`。
+- **`env.example` 改为全注释的模板**:必填项不再带占位值——裸机运行时取消注释并填写(不填会被拒绝启动),复制成 `.env` 也不会盖掉自动生成的密钥。去掉只在上游指向模拟服务 / 私有化时才用的 12 个端点覆盖项(代码里仍可读到),修正 `AIKUN_IDLE_TIMEOUT_SECS` 的默认值说明(不设则沿用渠道超时,并非固定 300 秒);新增 `AIKUN_TAG`。
 
 ## [0.11.0] - 2026-12-29
 
