@@ -7,6 +7,11 @@
 
 ## [Unreleased]
 
+### 部署:compose 与配置模板精简
+
+- **`docker-compose.yml` 精简为纯部署配置**:删掉讲解性注释,只留四步用法。新增三处生产行为:两个容器的日志由 Docker 滚动(单文件 10MB、保留 3 份)并带 `no-new-privileges`;PostgreSQL 默认带 `max_connections=50`、`wal_compression=zstd`、`jit=off`、`log_min_duration_statement=200ms`;镜像版本可用 `AIKUN_TAG` 钉住(默认 `latest`)。
+- **`env.example` 精简为生产模板**:每项一行,等号右边即默认值;去掉只在上游指向模拟服务时才用的 12 个端点覆盖项(代码里仍可读到),修正 `AIKUN_IDLE_TIMEOUT_SECS` 的默认值说明(不设则沿用渠道超时,并非固定 300 秒);新增 `AIKUN_TAG`。
+
 ## [0.11.0] - 2026-12-29
 
 ### 选路:免费额度优先与亲和模式可配置
