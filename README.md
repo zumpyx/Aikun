@@ -221,6 +221,27 @@ API Key 的 `expires_at` 建议传带时区的 RFC3339;无时区的输入(如 `2
 
 **管理端**：在「运营总览」查看订阅余量、用量与调度状态，在「渠道管理」按状态和类型筛选，进入详情查看额度窗口、模型、账号与渠道专属操作。国际 API Key 预设包括 Z.ai Coding Plan、MiniMax 国际 API 和腾讯云 TokenHub 国际，凭证、计费和可用模型以相应服务为准。模型管理提供健康矩阵和流式、非流式测试。密钥管理可设置限流、每日额度与并发上限。请求日志支持筛选和查看错误详情。
 
+### 模型组与 MCP
+
+在「渠道管理 → 调度策略 → 管理模型组」中添加 `group/fast`、`group/reasoning` 等组名。每组填写可以互换的已配置模型或别名，按优先顺序排列。客户端在 Chat Completions、Anthropic Messages 或 Responses 请求中将组名作为 `model`。网关选择第一个有可调度渠道的成员，再按该成员执行渠道亲和和重试。计费和用量按实际成员记录。受模型白名单限制的 API Key 需同时允许组名和可用的成员名。
+
+Aikun 在 `/mcp` 提供 Streamable HTTP。连接时使用 Aikun API Key 作为 Bearer token。例如在 Codex 配置中加入以下内容，并通过运行环境提供 `AIKUN_MCP_TOKEN`。
+
+```toml
+[mcp_servers.aikun]
+url = "https://你的网关地址/mcp"
+bearer_token_env_var = "AIKUN_MCP_TOKEN"
+```
+
+| 工具 | 返回内容 |
+| --- | --- |
+| `list_models` | 当前凭据可见的模型、候选组、上游协议与可用状态。支持按名称筛选和分页。 |
+| `get_model_usage` | 指定成员今天或本月（UTC）的请求数、Token 和费用，按保留的请求明细统计。API Key 只查自身用量，登录令牌只查所属用户。 |
+| `get_key_quota` | 调用密钥自己的当日 Token 余量、每分钟请求和并发上限。 |
+| `get_quota` | 管理员登录令牌可查看模型或模型组的共享订阅额度和调度状态。同一渠道的额度只返回一次。 |
+
+来自浏览器的 MCP 请求，其 `Origin` 必须列在 `AIKUN_CORS_ALLOWED_ORIGINS` 中。使用支持静态 Bearer 的 MCP 客户端连接。
+
 ## 架构与扩展
 
 多 crate workspace(0.5 结构迁移已完成;结构定稿见 [docs/architecture-v0.5.md](docs/architecture-v0.5.md),阶段与纪律见 [docs/roadmap-v0.5.md](docs/roadmap-v0.5.md)):

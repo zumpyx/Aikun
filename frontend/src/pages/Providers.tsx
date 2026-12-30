@@ -10,6 +10,7 @@ import { Button } from '@/components/ui/button'
 import { sonnerToast } from '@/lib/toast'
 import { ChannelTable } from './providers/ChannelTable'
 import { ChannelFormDialog } from './providers/ChannelFormDialog'
+import { ModelGroupsDialog } from './providers/ModelGroupsDialog'
 import { AccountBatchDialog } from './providers/AccountBatchDialog'
 import { AddChannelDialog, type AddPick } from './providers/AddChannelDialog'
 import { OnlineLoginDialog } from './providers/OnlineLoginDialog'
@@ -26,7 +27,7 @@ import { balance, schedule, scheduleLabels, type Schedule, matchesStatusFilter, 
 const ZCODE_OFFPEAK_NOTE = '周末窗口（周五 23:00–周一 09:00）GLM-5.4 1 亿 tokens；GLM-5.3-Flash 活动已结束。每天 07:10 自动领取官方投放'
 
 type Dialog =
-  | { kind: 'picker' | 'settings' | 'tools' }
+  | { kind: 'picker' | 'settings' | 'tools' | 'model-groups' }
   | { kind: 'account'; def: BuiltinDef }
   | { kind: 'form'; def: BuiltinDef | null; batch: boolean; editing: ProviderDetail | null }
   | { kind: 'login'; def: BuiltinDef }
@@ -361,8 +362,12 @@ export default function Providers() {
             <option value="hard">固定可用渠道</option>
             <option value="none">每次重新调度</option>
           </select>
+          <div className="border-t pt-4">
+            <Button variant="outline" onClick={() => setDialog({ kind: 'model-groups' })}>管理模型组</Button>
+          </div>
         </div>
       </DialogContent></Dialog>}
+      {dialog?.kind === 'model-groups' && <ModelGroupsDialog onClose={close} />}
       {dialog?.kind === 'tools' && <Dialog open onOpenChange={close}><DialogContent title="导入与导出" description="导出文件包含所有渠道的明文凭证，请妥善保管。">
         <div className="flex gap-2"><Button onClick={() => setDialog({kind:'import'})}>导入渠道</Button><Button variant="outline" onClick={() => void doExport()}>导出全部渠道</Button></div>
       </DialogContent></Dialog>}

@@ -428,3 +428,156 @@ async fn model_list_dedupes_case_variants_in_lowercase() {
         resp.text().await.unwrap_or_default()
     );
 }
+
+#[tokio::test]
+async fn model_group_selects_first_available_authorized_member_and_persists() {
+    let (mock, mut app, user, first) = setup(&["reasoning-model"], None, &[]).await;
+    app.seed_provider(&ProviderSeed {
+        name: "flash",
+        base_url: &mock.base,
+        models: &["kimi-k3.2-flash"],
+        model_mapping: Some(json!({"flash-alias": "kimi-k3.2-flash"})),
+        ..ProviderSeed::default()
+    })
+    .await;
+    let groups = json!([{"id": "group/code", "models": ["reasoning-model", "flash-alias"]}]);
+    let response = app
+        .client()
+        .put(format!("{}/api/settings/model-groups", app.base))
+        .bearer_auth(app.admin_token().await)
+        .json(&groups)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200, "{:?}", response.text().await);
+    assert!(
+        listed_models(&app, &user.api_key)
+            .await
+            .contains(&"group/code".into())
+    );
+
+    let response = chat(&app, &user.api_key, "GROUP/code").await;
+    assert_eq!(response.status(), 200, "{:?}", response.text().await);
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["model"],
+        "GROUP/code"
+    );
+    assert_eq!(upstream_body(&mock)["model"], "reasoning-model");
+
+    let response = app
+        .client()
+        .patch(format!("{}/api/providers/{first}", app.base))
+        .bearer_auth(app.admin_token().await)
+        .json(&json!({"is_active": false}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    app.restart().await;
+    let response = chat(&app, &user.api_key, "group/code").await;
+    assert_eq!(response.status(), 200, "{:?}", response.text().await);
+    assert_eq!(upstream_body(&mock)["model"], "kimi-k3.2-flash");
+
+    let response = app
+        .client()
+        .post(format!("{}/api/api-keys", app.base))
+        .bearer_auth(app.admin_token().await)
+        .json(&json!({"name": "group-only", "models": ["group/code"]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 201, "{:?}", response.text().await);
+    let key = response.json::<Value>().await.unwrap();
+    let key = key["key"].as_str().unwrap();
+    assert!(listed_models(&app, key).await.is_empty());
+    assert_eq!(chat(&app, key, "group/code").await.status(), 403);
+}
+
+async fn mcp_rpc(app: &TestApp, token: &str, method: &str, params: Value) -> Value {
+    let response = app
+        .client()
+        .post(format!("{}/mcp", app.base))
+        .bearer_auth(token)
+        .header("Accept", "application/json, text/event-stream")
+        .json(&json!({"jsonrpc": "2.0", "id": 7, "method": method, "params": params}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200, "{:?}", response.text().await);
+    let body = response.json::<Value>().await.unwrap();
+    assert_eq!(body["id"], 7);
+    body
+}
+
+#[tokio::test]
+async fn mcp_enforces_token_scope_and_uses_recorded_model_usage() {
+    let (mock, app, user, _pid) = setup(&[MODEL], None, &[]).await;
+    mock.push_json(200, openai_completion("ok"));
+    assert_eq!(chat(&app, &user.api_key, MODEL).await.status(), 200);
+    let log = success_log(&app, &user, MODEL).await;
+    let mcp_url = format!("{}/mcp", app.base);
+
+    let response = app.client().post(&mcp_url).send().await.unwrap();
+    assert_eq!(response.status(), 401);
+    let response = app
+        .client()
+        .post(&mcp_url)
+        .bearer_auth(&user.api_key)
+        .header("Origin", "https://untrusted.invalid")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 403);
+    let hello = mcp_rpc(
+        &app,
+        &user.api_key,
+        "initialize",
+        json!({"protocolVersion": "2025-11-25"}),
+    )
+    .await;
+    assert_eq!(hello["result"]["protocolVersion"], "2025-11-25");
+    assert_eq!(hello["result"]["serverInfo"]["name"], "Aikun");
+    let response = app
+        .client()
+        .post(&mcp_url)
+        .bearer_auth(&user.api_key)
+        .json(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 202);
+    let list = mcp_rpc(&app, &user.api_key, "tools/list", json!({})).await;
+    let tools = list["result"]["tools"].as_array().unwrap();
+    assert!(tools.iter().any(|tool| tool["name"] == "get_key_quota"));
+    assert!(!tools.iter().any(|tool| tool["name"] == "get_quota"));
+    let usage_args =
+        json!({"name": "get_model_usage", "arguments": {"model": MODEL.to_lowercase()}});
+    let usage = mcp_rpc(&app, &user.api_key, "tools/call", usage_args.clone()).await;
+    assert_eq!(
+        usage["result"]["structuredContent"]["requests"], 1,
+        "{usage}"
+    );
+    assert_eq!(
+        usage["result"]["structuredContent"]["tokens"],
+        log["total_tokens"]
+    );
+
+    let other = app
+        .create_user_with_key("other", "user", Default::default())
+        .await;
+    let other_usage = mcp_rpc(&app, &other.api_key, "tools/call", usage_args).await;
+    assert_eq!(other_usage["result"]["structuredContent"]["tokens"], 0);
+    let quota_args = json!({"name": "get_quota", "arguments": {"model": MODEL}});
+    let denied = mcp_rpc(&app, &user.api_key, "tools/call", quota_args.clone()).await;
+    assert_eq!(denied["error"]["code"], -32602);
+    let quota = mcp_rpc(&app, &app.admin_token().await, "tools/call", quota_args).await;
+    assert_eq!(
+        quota["result"]["structuredContent"]["items"][0]["quota_scope"],
+        "channel"
+    );
+    assert!(
+        quota["result"]["structuredContent"]["items"][0]
+            .get("api_key")
+            .is_none()
+    );
+}

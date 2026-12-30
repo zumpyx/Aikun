@@ -40,8 +40,6 @@ use aikun_protocol::Protocol;
 
 use crate::AppState;
 use crate::auth::{AuthContext, Claims};
-use crate::channel::selector::list_available_models_async;
-use crate::pipeline::admission::model_allowed;
 use crate::pipeline::{passthrough_completion, proxy_completion};
 
 /// 一次 /v1 请求的装配层上下文。
@@ -218,6 +216,23 @@ pub async fn relay_path_aliases(req: Request, next: Next) -> Response {
         return next.run(req).await;
     }
     let original = req.uri().path().to_string();
+    // POST /mcp 是本站的 Streamable HTTP。保留旧 GET /mcp JSON 列表和
+    // /mcp/{server_key} 上游转发。SSE GET 由本站返回 405（无主动推送）。
+    if matches!(original.as_str(), "/mcp" | "/mcp/")
+        && (matches!(*req.method(), Method::POST | Method::OPTIONS)
+            || (req.method() == Method::GET
+                && req
+                    .headers()
+                    .get_all(axum::http::header::ACCEPT)
+                    .iter()
+                    .any(|value| {
+                        value
+                            .to_str()
+                            .is_ok_and(|value| value.contains("text/event-stream"))
+                    })))
+    {
+        return next.run(req).await;
+    }
     let Some(normalized) = normalize_relay_path(&original) else {
         return next.run(req).await;
     };
@@ -341,10 +356,13 @@ impl ProxyApi for RelayService {
         let Ok(ctx) = relay_ctx() else {
             return ListModelsResponse::Raw(unauthorized());
         };
-        let models = list_available_models_async(self.0.store.clone()).await;
+        let (mut models, groups) =
+            crate::model_groups::catalog(&self.0, &ctx.auth_ctx.allowed_models).await;
+        models.extend(groups.into_iter().map(|group| group.id));
+        models.sort();
+        models.dedup();
         let data: Vec<ModelListDataItem> = models
             .into_iter()
-            .filter(|id| model_allowed(&ctx.auth_ctx.allowed_models, id))
             .map(|id| ModelListDataItem {
                 id,
                 object: ModelListDataItemObject::Model,

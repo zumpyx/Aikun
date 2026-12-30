@@ -7,10 +7,12 @@ mod config;
 mod crypto;
 mod logging;
 mod mcp;
+mod model_groups;
 mod models;
 mod pipeline;
 mod relay;
 mod store;
+mod usage_mcp;
 mod zcode;
 
 use std::collections::HashMap;
@@ -51,6 +53,7 @@ pub struct AppState {
     pub shutdown: tokio_util::sync::CancellationToken,
     /// 响应缓存(默认 off;后端默认进程内内存)。
     pub cache: Arc<cache::GatewayCache>,
+    model_groups: model_groups::Groups,
 }
 
 #[tokio::main]
@@ -148,9 +151,11 @@ async fn async_main() {
         limiters: aikun_store::limiter::Limiters::new(),
         shutdown: tokio_util::sync::CancellationToken::new(),
         cache: Arc::new(cache::GatewayCache::from_config(&config)),
+        model_groups: Default::default(),
     };
     // 响应缓存运行时设置(管理端保存的 mode/ttl 覆盖 env 默认值)。
     cache::load_runtime(&state).await;
+    model_groups::load(&state).await;
 
     // --- Auth tag(spec-first 新装配,crates/aikun-admin):裸挂,无鉴权中间件 ---
     // login 的 IP 维度限流与前端响应头归一在中间件层 —— 生成 trait 方法
@@ -314,6 +319,10 @@ async fn async_main() {
     // 响应缓存设置 / 渠道容量快照(手写路由,不进 OpenAPI 生成)
     let capacity_routes = Router::new()
         .route(
+            "/api/settings/model-groups",
+            get(model_groups::get).put(model_groups::update),
+        )
+        .route(
             "/api/cache",
             get(crate::channel::capacity_api::cache_get)
                 .patch(crate::channel::capacity_api::cache_patch),
@@ -415,6 +424,7 @@ async fn async_main() {
     let mut app = Router::new()
         .merge(public_routes)
         .merge(relay_routes)
+        .merge(usage_mcp::routes(state.clone()))
         .merge(admin_routes.with_state(()))
         .merge(minimax_routes)
         .merge(capacity_routes)

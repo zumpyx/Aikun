@@ -221,6 +221,12 @@ export default function Models() {
           <TBody>
             {data.map((m) => {
               const provs = provMap[m.id.toLowerCase()] ?? []
+              if (m.id.startsWith('group/') && provs.length === 0) {
+                return <TR key={m.id}>
+                  <TD><code>{m.id}</code></TD>
+                  <TD colSpan={3} className="text-sm text-muted-foreground">模型组 · 按实际选用的成员计费</TD>
+                </TR>
+              }
               const price = priceMap.get(m.id.toLowerCase())
               return (
                 <TR key={m.id}>

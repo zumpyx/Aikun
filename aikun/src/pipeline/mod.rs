@@ -174,12 +174,45 @@ async fn pipeline_entry(
     let snap = crate::channel::registry::shared()
         .current(&state.store)
         .await;
+    let members = crate::model_groups::members(&state, &requested_model).await;
+    let (target_model, group_error) = match members.as_deref() {
+        Some(members) if !matches!(conversion, Conversion::Passthrough { .. }) => {
+            if !admission::model_allowed(&auth_ctx.allowed_models, &requested_model)
+                || !members
+                    .iter()
+                    .any(|model| admission::model_allowed(&auth_ctx.allowed_models, model))
+            {
+                (
+                    requested_model.as_str(),
+                    Some(GatewayError::ModelNotAllowed(requested_model.clone())),
+                )
+            } else {
+                match crate::model_groups::first_ready_model(
+                    &snap.entries(),
+                    members,
+                    &auth_ctx.allowed_models,
+                    client_protocol,
+                ) {
+                    Some(target) => (target, None),
+                    None => (
+                        requested_model.as_str(),
+                        Some(GatewayError::NoProvider(requested_model.clone())),
+                    ),
+                }
+            }
+        }
+        Some(_) => (
+            requested_model.as_str(),
+            Some(GatewayError::NoProvider(requested_model.clone())),
+        ),
+        None => (requested_model.as_str(), None),
+    };
     let model = snap
-        .canonical_model(&requested_model)
-        .unwrap_or_else(|| requested_model.clone());
+        .canonical_model(target_model)
+        .unwrap_or_else(|| target_model.to_string());
     let mut body = body;
     if model != requested_model {
-        debug!("Model name normalized: '{}' → '{}'", requested_model, model);
+        debug!("Model resolved: '{}' → '{}'", requested_model, model);
         body["model"] = json!(model);
     }
     span.record("model", model.as_str());
@@ -198,6 +231,7 @@ async fn pipeline_entry(
         client_protocol,
         model: model.clone(),
         requested_model,
+        from_model_group: members.is_some(),
         conversion,
         body,
         is_stream,
@@ -216,6 +250,9 @@ async fn pipeline_entry(
     // 空串,合并后取并集)。
     if model.is_empty() || model == "unknown" {
         return admission_reject(&state, &ctx, &span, GatewayError::MissingModel);
+    }
+    if let Some(error) = group_error {
+        return admission_reject(&state, &ctx, &span, error);
     }
     // Enforce the API key's model whitelist (if any): exact match, or prefix
     // match when the entry ends with '*' (e.g. "claude-*" allows claude-*).

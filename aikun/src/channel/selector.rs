@@ -375,14 +375,6 @@ pub async fn cooldown_wait(
         .filter(|_| candidates > 0)
 }
 
-/// List all unique models available across all active providers.
-/// 除 models 列表外,model_mapping 的 key(请求侧模型名)也并入——仅靠
-/// 映射路由的模型调得通却看不到,客户端无法发现。走拓扑快照,与
-/// health 循环的健康态回写同源。
-pub async fn list_available_models(store: &AppStore) -> Vec<String> {
-    registry::shared().current(store).await.available_models()
-}
-
 // ---- EMA 事实写(库内单条原子 UPDATE;公式与旧 SQL 逐句对齐) ----
 //
 // EMA 与连败计数由存储层在同一条 UPDATE 里算(`ChannelStore::record_attempt`,
@@ -649,11 +641,6 @@ pub fn spawn_record_failure_with_reason(
         )
         .await;
     });
-}
-
-/// list_available_models 的等待型包装(/v1/models)。
-pub async fn list_available_models_async(store: Arc<AppStore>) -> Vec<String> {
-    list_available_models(&store).await
 }
 
 #[cfg(test)]

@@ -53,6 +53,7 @@ pub(crate) struct RequestCtx {
     /// 客户端请求的模型名原样(映射前):只用于把响应里的 model 回写成
     /// 用户请求时的写法。
     pub requested_model: String,
+    pub from_model_group: bool,
     /// 转换模式(标准 / 字节级透传)。
     pub conversion: Conversion,
     /// 原始客户端请求体(未转换;每次 attempt 从它派生上游体)。
@@ -115,6 +116,7 @@ mod tests {
             client_protocol: Protocol::OpenAi,
             model: "m".into(),
             requested_model: "m".into(),
+            from_model_group: false,
             conversion,
             body: ctx_body(),
             is_stream: false,

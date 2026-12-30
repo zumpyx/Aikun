@@ -48,6 +48,7 @@ fn ctx(body: Value) -> RequestCtx {
         client_protocol: Protocol::OpenAi,
         model: model.clone(),
         requested_model: model,
+        from_model_group: false,
         conversion: Conversion::Standard,
         body,
         is_stream: false,

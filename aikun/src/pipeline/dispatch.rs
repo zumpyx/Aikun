@@ -53,9 +53,11 @@ pub(crate) async fn attempt_loop(state: AppState, ctx: RequestCtx) -> axum::resp
             ctx.api_key_id.as_deref(),
             &st.per_provider_attempts,
             |p| {
-                !passthrough
-                    || (speaks_openai(p)
-                        && !crate::channel::oauth::TokenManager::shared().is_managed(p))
+                (!ctx.from_model_group
+                    || crate::model_groups::supports_protocol(p, ctx.client_protocol))
+                    && (!passthrough
+                        || (speaks_openai(p)
+                            && !crate::channel::oauth::TokenManager::shared().is_managed(p)))
             },
         )
         .await
