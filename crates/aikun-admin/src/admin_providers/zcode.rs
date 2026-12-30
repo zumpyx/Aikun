@@ -11,10 +11,14 @@ use aikun_openapi::openapi::server::errors::{
 };
 use aikun_openapi::openapi::types::{
     AdminZcodeClaimResult, ProxyTaskList, ProxyTaskRecord, ProxyTaskRecordSource, ZcodeAccountInfo,
-    ZcodeLoginInitRequestEnv, ZcodeLoginInitResult, ZcodeLoginPollRequest,
+    ZcodeLoginInitRequest, ZcodeLoginInitRequestEnv, ZcodeLoginInitResult, ZcodeLoginPollRequest,
     ZcodeLoginPollRequestEnv, ZcodeLoginPollResult, ZcodeLoginPollResultStatus,
 };
 use async_trait::async_trait;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::Mutex;
 
 use aikun_store::postgres::channels_store::ProxyTaskRow;
 
@@ -50,14 +54,33 @@ pub trait ZcodeOAuth: Send + Sync + 'static {
     /// 发起授权流:生成 poll_token(随机)→ POST {base}/oauth/cli/init
     /// (Bearer poll_token,body {"provider":"zai"})。成功返回
     /// (init 结果, poll_token)——poll_token 原样返还前端供 poll 回传,
-    /// 服务端无状态。Err 为网络/上游失败描述。
+    /// 服务端对授权流程做短期绑定。Err 为网络/上游失败描述。
     /// env = "intl"(z.ai 账号,provider=zai)| "cn"(智谱 BigModel 账号,
     /// provider=bigmodel;2026-11-19 实测同一 OAuth 端点,仅 provider 值不同,
     /// 授权页分别为 chat.z.ai / bigmodel.cn)。
     async fn init(&self, env: &str) -> Result<(ZcodeOAuthInit, String), String>;
     /// 轮询:GET {base}/oauth/cli/poll/{flow_id}。网络错误按 Pending
     /// (调用方持续轮询;上游口径)。
-    async fn poll(&self, flow_id: &str, poll_token: &str) -> ZcodePollStatus;
+    async fn poll(&self, flow_id: &str, poll_token: &str, domestic: bool) -> ZcodePollStatus;
+
+    /// 在 OAuth 发行方查询稳定账号标识，用于核对重新签发的 JWT。
+    async fn account_id(&self, jwt: &str) -> Option<String>;
+}
+
+const LOGIN_TTL: Duration = Duration::from_secs(300);
+const MAX_LOGIN_FLOWS: usize = 256;
+
+#[derive(Default)]
+pub(super) struct LoginFlows(Mutex<HashMap<String, Arc<LoginFlow>>>);
+
+struct LoginFlow {
+    expires_at: Instant,
+    user_id: String,
+    flow_id: String,
+    domestic: bool,
+    provider_id: Option<String>,
+    // 串行轮询。上游返回终态后立即消费，避免重复建渠道或覆盖后续授权。
+    complete: Mutex<bool>,
 }
 
 /// ZCode 免费额度领取的可领清单项(billing/preview ∪ marketing/touch)。
@@ -141,42 +164,183 @@ pub trait ZcodeClaimPort: Send + Sync + 'static {
 impl AdminProvidersService {
     /// OAuth 业务 token 加密落库(monitor 域订阅/5h·周额度凭证)。
     /// 空值跳过;失败只留痕——订阅信息是增强能力,不该阻断建渠道。
-    async fn persist_business_token(&self, provider_id: &str, token: Option<&str>) {
+    async fn persist_business_token(
+        &self,
+        row: &aikun_channels::Provider,
+        jwt: &str,
+        token: Option<&str>,
+    ) {
         let Some(token) = token.filter(|t| !t.trim().is_empty()) else {
             return;
         };
         let enc = self.store.encrypt_key(token);
-        if let Err(()) = self.store.upsert_zcode_oauth(provider_id, &enc).await {
-            tracing::warn!("zcode 业务 token 落库失败({provider_id}),订阅/额度查询将不可用");
+        let key_hash = self.store.hash_key(jwt);
+        if !matches!(
+            self.store
+                .update_zcode_oauth_if_current(&row.id, &key_hash, &row.note, &enc)
+                .await,
+            Ok(true)
+        ) {
+            tracing::warn!("ZCode 订阅凭证未保存({})", row.id);
         }
     }
 
-    /// 读回业务 token 明文(zcode_oauth 行解密;无则 None)。
-    async fn business_token_of(&self, provider_id: &str) -> Option<String> {
-        let enc = self.store.find_zcode_oauth(provider_id).await.ok()??;
-        let plain = self.store.decrypt_key(&enc);
-        (!plain.trim().is_empty()).then_some(plain)
+    /// 旧渠道可以没有 monitor 凭证。区分缺失、读取错误和解密错误。
+    async fn business_token_of(
+        &self,
+        row: &aikun_channels::Provider,
+        jwt: &str,
+    ) -> Result<Option<String>, &'static str> {
+        let stored = self
+            .store
+            .find_zcode_oauth(&row.id, &self.store.hash_key(jwt), &row.note)
+            .await
+            .map_err(|_| "订阅凭证读取失败，请稍后刷新")?;
+        let Some(stored) = stored else {
+            return Ok(None);
+        };
+        let token = self.store.decrypt_key(&stored);
+        if token.trim().is_empty() {
+            return Err("订阅凭证无法解密，请核对部署密钥，或为该渠道重新授权");
+        }
+        Ok(Some(token))
+    }
+
+    fn zcode_channel_jwt(&self, row: &aikun_channels::Provider) -> Option<String> {
+        let jwt = self.store.decrypt_key(&row.api_key);
+        (!jwt.trim().is_empty()).then_some(jwt)
+    }
+
+    async fn reconnect_zcode_monitor(
+        &self,
+        row: &aikun_channels::Provider,
+        login_token: &str,
+        business_token: Option<&str>,
+    ) -> Result<(), (&'static str, &'static str)> {
+        let business_token = business_token.ok_or((
+            "missing_monitor_credentials",
+            "本次授权未返回订阅查询凭证，请确认登录渠道对应的 ZCode 账号",
+        ))?;
+        let current_token = self.zcode_channel_jwt(row).ok_or((
+            "channel_credentials_unavailable",
+            "无法读取原渠道凭证，请检查渠道设置",
+        ))?;
+        if login_token != current_token {
+            let (current_account, new_account) = tokio::join!(
+                self.zcode_oauth.account_id(&current_token),
+                self.zcode_oauth.account_id(login_token),
+            );
+            match (current_account, new_account) {
+                (Some(current), Some(new)) if current == new => {}
+                (Some(_), Some(_)) => {
+                    return Err((
+                        "account_mismatch",
+                        "本次授权的账号与原渠道不同，请使用原账号登录",
+                    ));
+                }
+                _ => {
+                    return Err((
+                        "account_unverified",
+                        "无法核对原渠道与本次授权的账号，请确认原渠道凭证仍可查询账号信息",
+                    ));
+                }
+            }
+        }
+        let hash = self.store.hash_key(&current_token);
+        let encrypted = self.store.encrypt_key(business_token);
+        let updated = self
+            .store
+            .update_zcode_oauth_if_current(&row.id, &hash, &row.note, &encrypted)
+            .await
+            .map_err(|_| {
+                (
+                    "monitor_credentials_save_failed",
+                    "订阅查询凭证保存失败，请稍后重试",
+                )
+            })?;
+        if !updated {
+            return Err((
+                "channel_credentials_changed",
+                "渠道凭证在授权期间发生变化，请重试",
+            ));
+        }
+        Ok(())
     }
 
     pub async fn admin_zcode_login_init(
         &self,
-        env: Option<ZcodeLoginInitRequestEnv>,
+        body: Option<ZcodeLoginInitRequest>,
     ) -> AdminZcodeLoginInitResponse {
-        let env = if matches!(env, Some(ZcodeLoginInitRequestEnv::Cn)) {
-            "cn"
-        } else {
-            "intl"
+        let Some(auth) = crate::user::current_auth() else {
+            return AdminZcodeLoginInitResponse::Unauthorized(problem(
+                401,
+                "invalid_token",
+                "需要登录",
+            ));
         };
-        match self.zcode_oauth.init(env).await {
-            Ok((init, poll_token)) => AdminZcodeLoginInitResponse::Ok(ZcodeLoginInitResult {
-                flow_id: init.flow_id,
-                authorize_url: init.authorize_url,
-                poll_token,
-            }),
-            Err(e) => {
-                AdminZcodeLoginInitResponse::BadGateway(problem(502, "oauth_init_failed", &e))
-            }
+        let (env, provider_id) = match body {
+            Some(body) => (body.env, body.provider_id),
+            None => (None, None),
+        };
+        let domestic = matches!(env, Some(ZcodeLoginInitRequestEnv::Cn));
+        if let Some(id) = provider_id.as_deref()
+            && self.zcode_login_target(id, domestic).await.is_none()
+        {
+            return AdminZcodeLoginInitResponse::BadRequest(invalid_target());
         }
+        let env = if domestic { "cn" } else { "intl" };
+        let (init, poll_token) = match self.zcode_oauth.init(env).await {
+            Ok(flow) => flow,
+            Err(e) => {
+                return AdminZcodeLoginInitResponse::BadGateway(problem(
+                    502,
+                    "oauth_init_failed",
+                    &e,
+                ));
+            }
+        };
+        let mut flows = self.zcode_login_flows.0.lock().await;
+        let now = Instant::now();
+        flows.retain(|_, flow| flow.expires_at > now);
+        if flows.len() >= MAX_LOGIN_FLOWS {
+            return AdminZcodeLoginInitResponse::BadGateway(problem(
+                502,
+                "too_many_zcode_authorizations",
+                "待授权流程过多，请稍后重试",
+            ));
+        }
+        flows.insert(
+            self.store.hash_key(&poll_token),
+            Arc::new(LoginFlow {
+                expires_at: now + LOGIN_TTL,
+                user_id: auth.user_id,
+                flow_id: init.flow_id.clone(),
+                domestic,
+                provider_id,
+                complete: Mutex::new(false),
+            }),
+        );
+        AdminZcodeLoginInitResponse::Ok(ZcodeLoginInitResult {
+            flow_id: init.flow_id,
+            authorize_url: init.authorize_url,
+            poll_token,
+        })
+    }
+
+    async fn zcode_login_target(
+        &self,
+        id: &str,
+        domestic: bool,
+    ) -> Option<aikun_channels::Provider> {
+        self.store
+            .find_provider(id)
+            .await
+            .ok()
+            .flatten()
+            .filter(|row| {
+                row.channel_kind == aikun_channels::adapters::zcode::KIND
+                    && zcode_is_domestic(row) == domestic
+            })
     }
 
     /// ZCode 在线登录:轮询;ready → 用 Coding Plan JWT 自动建渠道
@@ -188,22 +352,63 @@ impl AdminProvidersService {
         &self,
         body: ZcodeLoginPollRequest,
     ) -> AdminZcodeLoginPollResponse {
-        if body.flow_id.trim().is_empty() || body.poll_token.trim().is_empty() {
+        let Some(auth) = crate::user::current_auth() else {
+            return AdminZcodeLoginPollResponse::Unauthorized(problem(
+                401,
+                "invalid_token",
+                "需要登录",
+            ));
+        };
+        let flow_id = body.flow_id.trim();
+        let poll_token = body.poll_token.trim();
+        if flow_id.is_empty() || flow_id.len() > 256 || poll_token.len() != 64 {
             return AdminZcodeLoginPollResponse::BadRequest(problem(
                 400,
                 "invalid_request",
-                "flow_id 与 poll_token 必填",
+                "授权流程 ID 或凭证无效",
             ));
         }
-        let env = if matches!(body.env, Some(ZcodeLoginPollRequestEnv::Cn)) {
-            "cn"
-        } else {
-            "intl"
+        let domestic = matches!(body.env, Some(ZcodeLoginPollRequestEnv::Cn));
+        let flow = self
+            .zcode_login_flows
+            .0
+            .lock()
+            .await
+            .get(&self.store.hash_key(poll_token))
+            .cloned();
+        let Some(flow) = flow.filter(|flow| {
+            flow.user_id == auth.user_id
+                && flow.flow_id == flow_id
+                && flow.domestic == domestic
+                && flow.provider_id == body.provider_id
+        }) else {
+            return AdminZcodeLoginPollResponse::BadRequest(problem(
+                400,
+                "invalid_authorization_flow",
+                "授权流程不存在或参数不匹配，请重新发起",
+            ));
         };
-        let status = self
-            .zcode_oauth
-            .poll(body.flow_id.trim(), body.poll_token.trim())
-            .await;
+        let mut complete = flow.complete.lock().await;
+        if *complete || Instant::now() >= flow.expires_at {
+            return AdminZcodeLoginPollResponse::BadRequest(problem(
+                400,
+                "expired_authorization_flow",
+                "授权流程已结束，请重新发起",
+            ));
+        }
+        let existing = if let Some(id) = flow.provider_id.as_deref() {
+            let Some(row) = self.zcode_login_target(id, domestic).await else {
+                return AdminZcodeLoginPollResponse::BadRequest(invalid_target());
+            };
+            Some(row)
+        } else {
+            None
+        };
+        let status = self.zcode_oauth.poll(flow_id, poll_token, domestic).await;
+        if !matches!(status, ZcodePollStatus::Pending) {
+            *complete = true;
+        }
+        let env = if domestic { "cn" } else { "intl" };
         match status {
             ZcodePollStatus::Pending => AdminZcodeLoginPollResponse::Ok(ZcodeLoginPollResult {
                 status: ZcodeLoginPollResultStatus::Pending,
@@ -228,6 +433,26 @@ impl AdminProvidersService {
                 email,
                 business_token,
             } => {
+                if token.trim().is_empty() {
+                    return AdminZcodeLoginPollResponse::BadRequest(problem(
+                        400,
+                        "missing_zcode_credentials",
+                        "授权响应缺少渠道凭证，请重新授权",
+                    ));
+                }
+                if let Some(row) = existing.as_ref() {
+                    if let Err((code, detail)) = self
+                        .reconnect_zcode_monitor(row, &token, business_token.as_deref())
+                        .await
+                    {
+                        return AdminZcodeLoginPollResponse::BadRequest(problem(400, code, detail));
+                    }
+                    return AdminZcodeLoginPollResponse::Ok(ZcodeLoginPollResult {
+                        status: ZcodeLoginPollResultStatus::Ready,
+                        email: Some(email),
+                        provider: Some(to_api_provider(row)),
+                    });
+                }
                 // name 不依赖授权响应里的 email/phone(国内手机号账号常为
                 // 空串,踩过 400 坑;用户裁决 2026-11-19):显式 name →
                 // 自动生成 zcode-{6 hex},后续管理员自行改名标记;账号
@@ -282,7 +507,7 @@ impl AdminProvidersService {
                     Ok(config) => match insert_checked(self.store.as_ref(), &cand, config).await {
                         Ok(row) => {
                             // 业务 token(monitor 域订阅/5h·周额度凭证)加密落库
-                            self.persist_business_token(&row.id, business_token.as_deref())
+                            self.persist_business_token(&row, &token, business_token.as_deref())
                                 .await;
                             // 免费额度不会自动到账:建好渠道后台自动领取一遍
                             // (fire-and-forget,结果入 proxy_task 快照;失败可随时手动再领)。
@@ -332,8 +557,20 @@ impl AdminProvidersService {
                                 .flatten();
                             match existing {
                                 Some(pid) => {
-                                    self.persist_business_token(&pid, business_token.as_deref())
-                                        .await;
+                                    if let Some(row) = self.zcode_login_target(&pid, domestic).await
+                                        && let Some(business_token) = business_token.as_deref()
+                                        && let Err((code, detail)) = self
+                                            .reconnect_zcode_monitor(
+                                                &row,
+                                                &token,
+                                                Some(business_token),
+                                            )
+                                            .await
+                                    {
+                                        return AdminZcodeLoginPollResponse::BadRequest(problem(
+                                            400, code, detail,
+                                        ));
+                                    }
                                     let svc = self.clone();
                                     let pid2 = pid.clone();
                                     tokio::spawn(async move {
@@ -440,22 +677,12 @@ impl AdminProvidersService {
         } else {
             row.anthropic_base_url.trim().to_string()
         };
-        let (jwt, _) = match self.store.find_provider_credentials(&id).await {
-            Ok(Some(c)) => c,
-            Ok(None) => {
-                return AdminZcodeAccountInfoResponse::NotFound(problem(
-                    404,
-                    "not_found",
-                    "渠道不存在",
-                ));
-            }
-            Err(()) => {
-                return AdminZcodeAccountInfoResponse::BadRequest(problem(
-                    502,
-                    "store_error",
-                    "渠道凭证读取失败",
-                ));
-            }
+        let Some(jwt) = self.zcode_channel_jwt(&row) else {
+            return AdminZcodeAccountInfoResponse::BadRequest(problem(
+                400,
+                "channel_credentials_unavailable",
+                "渠道凭证缺失或无法解密",
+            ));
         };
 
         let balance = match self.zcode_claim.fetch_balance(&base, &jwt).await {
@@ -473,8 +700,21 @@ impl AdminProvidersService {
         // monitor 域按渠道归组选家族:[国内] → bigmodel,否则 zai)。
         // 失败降级 null + warnings 说明,不阻断主响应。
         let mut warnings: Vec<String> = Vec::new();
-        let domestic = row.note.trim().starts_with("[国内]");
-        let token = self.business_token_of(&id).await;
+        let domestic = zcode_is_domestic(&row);
+        let token = match self.business_token_of(&row, &jwt).await {
+            Ok(Some(token)) => Some(token),
+            Ok(None) => {
+                warnings.push(
+                    "缺少订阅查询凭证。请为此渠道重新授权，恢复订阅和 5 小时／每周额度查询。"
+                        .to_string(),
+                );
+                None
+            }
+            Err(message) => {
+                warnings.push(message.to_string());
+                None
+            }
+        };
         let reset_res = self.zcode_claim.reset_status(&base, &jwt).await;
         // 无业务 token:订阅/额度一并跳过,单条说明(不报两条空错误)。
         let (sub_res, quota_res) = match &token {
@@ -482,13 +722,7 @@ impl AdminProvidersService {
                 self.zcode_claim.fetch_subscription(domestic, t).await,
                 self.zcode_claim.fetch_quota(domestic, t).await,
             ),
-            None => {
-                warnings.push(
-                    "订阅与 5h/周额度未查询:该渠道无 monitor 业务 token(重新在线登录即可补全)"
-                        .to_string(),
-                );
-                (Ok(serde_json::Value::Null), Ok(serde_json::Value::Null))
-            }
+            None => (Ok(serde_json::Value::Null), Ok(serde_json::Value::Null)),
         };
         let reset_status = match reset_res {
             Ok(v) => Some(Some(v)),
@@ -539,7 +773,7 @@ impl AdminProvidersService {
                     .map(str::to_string)
             })
         };
-        let account_id = pick(&["account_id", "accountId", "user_id", "id"]);
+        let account_id = zcode_account_id(&balance);
         let display = pick(&["email", "phone", "username", "name"]);
         let plan_name = balance["plans"]
             .as_array()
@@ -602,10 +836,23 @@ impl AdminProvidersService {
             warnings,
         };
         // 持久化缓存(详情窗口 GET 读;失败只留痕不影响响应)
-        if let Ok(json) = serde_json::to_string(&info)
-            && let Err(()) = self.store.upsert_zcode_account(&id, &json).await
-        {
-            tracing::warn!("zcode 账号信息缓存写入失败({id})");
+        if let Ok(json) = serde_json::to_string(&info) {
+            let hash = self.store.hash_key(&jwt);
+            match self
+                .store
+                .update_zcode_account_if_current(&id, &hash, &row.note, &json)
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => {
+                    return AdminZcodeAccountInfoResponse::BadRequest(problem(
+                        400,
+                        "channel_credentials_changed",
+                        "查询期间渠道配置已变化，请重新刷新",
+                    ));
+                }
+                Err(()) => tracing::warn!("ZCode 账号信息缓存写入失败({id})"),
+            }
         }
         AdminZcodeAccountInfoResponse::Ok(info)
     }
@@ -708,22 +955,12 @@ impl AdminProvidersService {
         } else {
             row.anthropic_base_url.trim().to_string()
         };
-        let (jwt, _) = match self.store.find_provider_credentials(&id).await {
-            Ok(Some(c)) => c,
-            Ok(None) => {
-                return AdminZcodeResetQuotaResponse::NotFound(problem(
-                    404,
-                    "not_found",
-                    "渠道不存在",
-                ));
-            }
-            Err(()) => {
-                return AdminZcodeResetQuotaResponse::BadRequest(problem(
-                    502,
-                    "store_error",
-                    "渠道凭证读取失败",
-                ));
-            }
+        let Some(jwt) = self.zcode_channel_jwt(&row) else {
+            return AdminZcodeResetQuotaResponse::BadRequest(problem(
+                400,
+                "channel_credentials_unavailable",
+                "渠道凭证缺失或无法解密",
+            ));
         };
         let data = match self.zcode_claim.reset_use(&base, &jwt, reset_type).await {
             Ok(v) => v,
@@ -782,22 +1019,12 @@ impl AdminProvidersService {
         } else {
             row.anthropic_base_url.trim().to_string()
         };
-        let (jwt, _) = match self.store.find_provider_credentials(&id).await {
-            Ok(Some(c)) => c,
-            Ok(None) => {
-                return AdminZcodeClaimQuotaResponse::NotFound(problem(
-                    404,
-                    "not_found",
-                    "渠道不存在",
-                ));
-            }
-            Err(()) => {
-                return AdminZcodeClaimQuotaResponse::BadRequest(problem(
-                    502,
-                    "store_error",
-                    "渠道凭证读取失败",
-                ));
-            }
+        let Some(jwt) = self.zcode_channel_jwt(&row) else {
+            return AdminZcodeClaimQuotaResponse::BadRequest(problem(
+                400,
+                "channel_credentials_unavailable",
+                "渠道凭证缺失或无法解密",
+            ));
         };
         let result = self.claim_quota_sequence(&base, &jwt).await;
         let ok = result.problems.is_empty();
@@ -918,6 +1145,44 @@ impl AdminProvidersService {
             problems,
         }
     }
+}
+
+fn invalid_target() -> aikun_openapi::openapi::types::Problem {
+    problem(
+        400,
+        "invalid_reauthorization_target",
+        "请选择存在且地区匹配的 ZCode 渠道",
+    )
+}
+
+fn zcode_is_domestic(row: &aikun_channels::Provider) -> bool {
+    row.note.trim().starts_with("[国内]")
+}
+
+fn read_account_field(balance: &serde_json::Value, keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|key| {
+        let value = &balance[key];
+        if let Some(id) = value.as_str().map(str::trim).filter(|id| !id.is_empty()) {
+            Some(id.to_string())
+        } else {
+            value.as_u64().map(|id| id.to_string())
+        }
+    })
+}
+
+pub fn zcode_account_identity(balance: &serde_json::Value) -> Option<String> {
+    read_account_field(balance, &["account_id", "accountId"])
+        .map(|id| format!("account:{id}"))
+        .or_else(|| {
+            read_account_field(balance, &["user_id", "userId"]).map(|id| format!("user:{id}"))
+        })
+}
+
+fn zcode_account_id(balance: &serde_json::Value) -> Option<String> {
+    read_account_field(
+        balance,
+        &["account_id", "accountId", "user_id", "userId", "id"],
+    )
 }
 
 /// 渠道自动命名的短随机后缀(rand 已是 crate 依赖的等价物:这里手写

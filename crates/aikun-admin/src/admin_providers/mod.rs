@@ -311,14 +311,32 @@ pub trait ProviderStore: Send + Sync + 'static {
     /// 编辑态回退用:库存 (api_key 原文, proxy_url)。
     async fn find_provider_credentials(&self, id: &str) -> Result<Option<(String, String)>, ()>;
     /// zcode OAuth 业务 token 落库(密文;monitor 域订阅/5h·周额度凭证)。
-    async fn upsert_zcode_oauth(&self, provider_id: &str, token_enc: &str) -> Result<(), ()>;
+    /// 只有渠道的推理凭证仍是核验时的那一份才更新 monitor 凭证。
+    async fn update_zcode_oauth_if_current(
+        &self,
+        provider_id: &str,
+        key_hash: &str,
+        note: &str,
+        token_enc: &str,
+    ) -> Result<bool, ()>;
     /// zcode OAuth 业务 token 读取(密文原样;无则 None,解密在调用方)。
-    async fn find_zcode_oauth(&self, provider_id: &str) -> Result<Option<String>, ()>;
+    async fn find_zcode_oauth(
+        &self,
+        provider_id: &str,
+        key_hash: &str,
+        note: &str,
+    ) -> Result<Option<String>, ()>;
     /// key_hash → 渠道 id(在线登录遇到重复 JWT 时,定位既有渠道回填
     /// 业务 token 而不是报 409)。
     async fn find_provider_id_by_key_hash(&self, key_hash: &str) -> Result<Option<String>, ()>;
     /// zcode 账号信息缓存 UPSERT(POST 获取成功即覆盖刷新)。
-    async fn upsert_zcode_account(&self, provider_id: &str, info_json: &str) -> Result<(), ()>;
+    async fn update_zcode_account_if_current(
+        &self,
+        provider_id: &str,
+        key_hash: &str,
+        note: &str,
+        info_json: &str,
+    ) -> Result<bool, ()>;
     /// zcode 账号信息缓存读取(返回 (info JSON, fetched_at);无则 None)。
     async fn find_zcode_account(&self, provider_id: &str) -> Result<Option<(String, String)>, ()>;
 }
@@ -431,6 +449,7 @@ pub struct AdminProvidersService {
     probes: Arc<dyn ProviderProbes>,
     /// ZCode OAuth 在线登录端口(HTTP 经装配层注入,crate 纯净度)。
     zcode_oauth: Arc<dyn ZcodeOAuth>,
+    zcode_login_flows: Arc<zcode::LoginFlows>,
     /// ZCode 免费额度领取端口(同上注入)。
     zcode_claim: Arc<dyn ZcodeClaimPort>,
     /// PATCH 读-改-写串行锁(见文件头):并发 PATCH 经同一服务实例排队,
@@ -452,6 +471,7 @@ impl AdminProvidersService {
             store,
             probes,
             zcode_oauth,
+            zcode_login_flows: Default::default(),
             zcode_claim,
             patch_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
@@ -464,6 +484,7 @@ impl Clone for AdminProvidersService {
             store: Arc::clone(&self.store),
             probes: Arc::clone(&self.probes),
             zcode_oauth: Arc::clone(&self.zcode_oauth),
+            zcode_login_flows: Arc::clone(&self.zcode_login_flows),
             zcode_claim: Arc::clone(&self.zcode_claim),
             patch_lock: Arc::clone(&self.patch_lock),
         }

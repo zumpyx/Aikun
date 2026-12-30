@@ -240,6 +240,7 @@ async fn bm_json(
     body: Option<&Value>,
 ) -> Result<(u16, Value), String> {
     let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(20))
         .build()
         .map_err(|e| format!("构建 HTTP 客户端失败: {e}"))?;

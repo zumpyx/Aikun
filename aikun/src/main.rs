@@ -238,6 +238,9 @@ async fn async_main() {
     crate::channel::qoder::spawn_scheduler(store.clone());
     let admin_routes =
         aikun_openapi::openapi::server::router::admin_api_router(admin_service.clone())
+            .layer(middleware::from_fn(no_store_admin_response))
+            .layer(middleware::from_fn(aikun_admin::user::user_auth_scope))
+            .layer(middleware::from_fn(claims_to_user_auth))
             .layer(middleware::from_fn(require_admin))
             .layer(middleware::from_fn_with_state(
                 state.clone(),
@@ -532,6 +535,19 @@ async fn health_check() -> impl IntoResponse {
 // ============================================================================
 // 过渡期端口适配器(aikun-store 就位后整体收编,plan 步骤 8)
 // ============================================================================
+
+/// 管理接口可能返回短期授权凭证或敏感配置，禁止代理与浏览器缓存。
+async fn no_store_admin_response(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let mut response = next.run(request).await;
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    response
+}
 
 /// User tag 中间件:auth_middleware 已验证并把 `crate::auth::Claims` 放进
 /// request extensions;此处映射为 `aikun_admin::user::UserAuth` 塞回
@@ -1917,23 +1933,30 @@ impl providers_port::ProviderStore for PgProviderStore {
             }))
     }
 
-    async fn upsert_zcode_oauth(&self, provider_id: &str, token_enc: &str) -> Result<(), ()> {
+    async fn update_zcode_oauth_if_current(
+        &self,
+        provider_id: &str,
+        key_hash: &str,
+        note: &str,
+        token_enc: &str,
+    ) -> Result<bool, ()> {
         self.store
             .channels
-            .upsert_zcode_oauth(aikun_store::postgres::channels_store::ZcodeOauthRow {
-                provider_id: provider_id.to_string(),
-                business_token: token_enc.to_string(),
-                refreshed_at: String::new(),
-            })
+            .update_zcode_oauth_if_current(provider_id, key_hash, note, token_enc)
             .await
-            .map_err(|e| tracing::error!("PgProviderStore::upsert_zcode_oauth: {e}"))
+            .map_err(|e| tracing::error!("保存 ZCode 订阅查询凭证失败: {e}"))
     }
 
-    async fn find_zcode_oauth(&self, provider_id: &str) -> Result<Option<String>, ()> {
+    async fn find_zcode_oauth(
+        &self,
+        provider_id: &str,
+        key_hash: &str,
+        note: &str,
+    ) -> Result<Option<String>, ()> {
         Ok(self
             .store
             .channels
-            .find_zcode_oauth(provider_id)
+            .find_zcode_oauth_for_binding(provider_id, key_hash, note)
             .await
             .map_err(|e| tracing::error!("PgProviderStore::find_zcode_oauth: {e}"))?
             .map(|r| r.business_token))
@@ -1947,20 +1970,33 @@ impl providers_port::ProviderStore for PgProviderStore {
             .map_err(|e| tracing::error!("PgProviderStore::find_provider_id_by_key_hash: {e}"))
     }
 
-    async fn upsert_zcode_account(&self, provider_id: &str, info_json: &str) -> Result<(), ()> {
-        self.store
+    async fn update_zcode_account_if_current(
+        &self,
+        provider_id: &str,
+        key_hash: &str,
+        note: &str,
+        info_json: &str,
+    ) -> Result<bool, ()> {
+        let updated = self
+            .store
             .channels
-            .upsert_zcode_account(aikun_store::postgres::channels_store::ZcodeAccountRow {
-                provider_id: provider_id.to_string(),
-                info: info_json.to_string(),
-                fetched_at: String::new(),
-            })
+            .update_zcode_account_if_current(
+                aikun_store::postgres::channels_store::ZcodeAccountRow {
+                    provider_id: provider_id.to_string(),
+                    info: info_json.to_string(),
+                    fetched_at: String::new(),
+                },
+                key_hash,
+                note,
+            )
             .await
-            .map_err(|e| tracing::error!("PgProviderStore::upsert_zcode_account: {e}"))?;
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(info_json) {
+            .map_err(|e| {
+                tracing::error!("PgProviderStore::update_zcode_account_if_current: {e}")
+            })?;
+        if updated && let Ok(v) = serde_json::from_str::<serde_json::Value>(info_json) {
             crate::channel::capacity::observe_account_info(provider_id, "zcode", &v);
         }
-        Ok(())
+        Ok(updated)
     }
 
     async fn find_zcode_account(&self, provider_id: &str) -> Result<Option<(String, String)>, ()> {

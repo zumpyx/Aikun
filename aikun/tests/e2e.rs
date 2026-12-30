@@ -3325,11 +3325,12 @@ async fn zcode_oauth_login_cn_env() {
         .await
         .unwrap();
     assert_eq!(r.status(), 200, "login-init(env=cn)");
+    let init: Value = r.json().await.unwrap();
     let r = app
         .client()
         .post(format!("{}/api/providers/zcode/login-poll", app.base))
         .bearer_auth(&admin)
-        .json(&json!({"flow_id": "flow-cn", "poll_token": "any", "env": "cn"}))
+        .json(&json!({"flow_id": "flow-cn", "poll_token": init["poll_token"], "env": "cn"}))
         .send()
         .await
         .unwrap();
@@ -3394,11 +3395,12 @@ async fn zcode_oauth_login_cn_empty_email_falls_back() {
         .await
         .unwrap();
     assert_eq!(r.status(), 200);
+    let init: Value = r.json().await.unwrap();
     let r = app
         .client()
         .post(format!("{}/api/providers/zcode/login-poll", app.base))
         .bearer_auth(&admin)
-        .json(&json!({"flow_id": "f2", "poll_token": "any", "env": "cn"}))
+        .json(&json!({"flow_id": "f2", "poll_token": init["poll_token"], "env": "cn"}))
         .send()
         .await
         .unwrap();
@@ -3414,16 +3416,30 @@ async fn zcode_oauth_login_cn_empty_email_falls_back() {
         v["provider"]["name"]
     );
 
-    // email/phone 全空:兜底 zcode-user(直接 poll,不再消费 init 响应)
+    // email/phone 全空:兜底 zcode-user。
+    oauth.push_json(
+        200,
+        json!({"data": {"flow_id": "f3", "authorize_url": "https://zcode.z.ai/authorize"}}),
+    );
     oauth.push_json(
         200,
         json!({"data": {"status": "ready", "token": "jwt-x", "user": {"email": ""}}}),
     );
+    let init = app
+        .client()
+        .post(format!("{}/api/providers/zcode/login-init", app.base))
+        .bearer_auth(&admin)
+        .json(&json!({"env": "intl"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(init.status(), 200);
+    let init: Value = init.json().await.unwrap();
     let r = app
         .client()
         .post(format!("{}/api/providers/zcode/login-poll", app.base))
         .bearer_auth(&admin)
-        .json(&json!({"flow_id": "f3", "poll_token": "any", "env": "intl"}))
+        .json(&json!({"flow_id": "f3", "poll_token": init["poll_token"], "env": "intl"}))
         .send()
         .await
         .unwrap();
@@ -3472,11 +3488,12 @@ async fn zcode_account_info_fetch_and_backfill() {
         .await
         .unwrap();
     assert_eq!(r.status(), 200);
+    let init: Value = r.json().await.unwrap();
     let r = app
         .client()
         .post(format!("{}/api/providers/zcode/login-poll", app.base))
         .bearer_auth(&admin)
-        .json(&json!({"flow_id": "f9", "poll_token": "any", "env": "intl"}))
+        .json(&json!({"flow_id": "f9", "poll_token": init["poll_token"], "env": "intl"}))
         .send()
         .await
         .unwrap();
@@ -3770,11 +3787,12 @@ async fn zcode_plan_subscription_and_reset() {
         .await
         .unwrap();
     assert_eq!(r.status(), 200, "login-init");
+    let init: Value = r.json().await.unwrap();
     let r = app
         .client()
         .post(format!("{}/api/providers/zcode/login-poll", app.base))
         .bearer_auth(&admin)
-        .json(&json!({"flow_id": "f1", "poll_token": "any", "env": "cn"}))
+        .json(&json!({"flow_id": "f1", "poll_token": init["poll_token"], "env": "cn"}))
         .send()
         .await
         .unwrap();
@@ -3960,11 +3978,12 @@ async fn zcode_plan_subscription_and_reset() {
         .await
         .unwrap();
     assert_eq!(r.status(), 200);
+    let init: Value = r.json().await.unwrap();
     let r = app
         .client()
         .post(format!("{}/api/providers/zcode/login-poll", app.base))
         .bearer_auth(&admin)
-        .json(&json!({"flow_id": "f2", "poll_token": "any", "env": "cn"}))
+        .json(&json!({"flow_id": "f2", "poll_token": init["poll_token"], "env": "cn"}))
         .send()
         .await
         .unwrap();
@@ -4130,4 +4149,188 @@ mod readiness {
         let _ = child.kill();
         let _ = child.wait();
     }
+}
+
+#[tokio::test]
+async fn zcode_reauthorization_repairs_existing_channel_with_rotated_jwt() {
+    let mock = MockUpstream::start().await;
+    let app = TestApp::spawn_with_env(&[
+        ("AIKUN_ZCODE_OAUTH_BASE", &mock.base),
+        ("AIKUN_ZCODE_BIGMODEL_HOST", &mock.base),
+        ("AIKUN_HEALTH_CHECK_INTERVAL", "3600"),
+        ("AIKUN_ACCOUNT_INFO_REFRESH_SECS", "0"),
+    ])
+    .await;
+    let admin = app.admin_token().await;
+    let root = format!("{}/api/providers", app.base);
+    let response = app
+        .client()
+        .post(&root)
+        .bearer_auth(&admin)
+        .json(&json!({
+            "name": "已有 ZCode",
+            "channel_kind": "zcode",
+            "note": "[国内] 保留备注",
+            "api_key": "previous-zcode-jwt",
+            "anthropic_base_url": mock.base,
+            "protocols": ["anthropic"],
+            "models": ["glm-5.4"],
+            "model_mapping": {"glm-alias": "glm-5.4"}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 201, "{:?}", response.text().await);
+    let created: Value = response.json().await.unwrap();
+    let id = created["id"].as_str().unwrap();
+    let start = async || {
+        mock.push_json(
+            200,
+            json!({"data": {"flow_id": "flow", "authorize_url": "https://bigmodel.cn/authorize"}}),
+        );
+        let response = app
+            .client()
+            .post(format!("{root}/zcode/login-init"))
+            .bearer_auth(&admin)
+            .json(&json!({"env": "cn", "provider_id": id}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        response.json::<Value>().await.unwrap()
+    };
+    let poll = |flow: &Value| {
+        app.client()
+            .post(format!("{root}/zcode/login-poll"))
+            .bearer_auth(&admin)
+            .json(&json!({"flow_id": flow["flow_id"], "poll_token": flow["poll_token"], "env": "cn", "provider_id": id}))
+    };
+
+    let flow = start().await;
+    mock.push_json(
+        200,
+        json!({"data": {"status": "ready", "token": "fresh-zcode-jwt",
+            "zai": {"access_token": "wrong-region-monitor"}}}),
+    );
+    let response = poll(&flow).send().await.unwrap();
+    assert_eq!(response.status(), 400);
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["code"],
+        "missing_monitor_credentials"
+    );
+
+    let ready = json!({"data": {"status": "ready", "token": "fresh-zcode-jwt",
+        "bigmodel": {"access_token": "fresh-monitor-token"}}});
+    let flow = start().await;
+    mock.push_json(200, ready.clone());
+    mock.push_json(200, json!({"code": 0, "data": {"account_id": 101}}));
+    mock.push_json(200, json!({"code": 0, "data": {"account_id": 202}}));
+    let response = poll(&flow).send().await.unwrap();
+    assert_eq!(response.status(), 400);
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["code"],
+        "account_mismatch"
+    );
+
+    let flow = start().await;
+    mock.push_json(200, ready);
+    mock.push_json(200, json!({"code": 0, "data": {"account_id": 101}}));
+    mock.push_json(200, json!({"code": 0, "data": {"account_id": "101"}}));
+    let response = poll(&flow).send().await.unwrap();
+    assert_eq!(response.status(), 200, "{:?}", response.text().await);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["provider"]["id"], id);
+    assert_eq!(body["provider"]["models"], json!(["glm-5.4"]));
+    assert_eq!(
+        body["provider"]["model_mapping"],
+        json!({"glm-alias": "glm-5.4"})
+    );
+    assert_eq!(app.admin_get("/api/providers").await["total"], 1);
+    let completed = poll(&flow).send().await.unwrap();
+    assert_eq!(completed.status(), 400);
+    assert_eq!(
+        completed.json::<Value>().await.unwrap()["code"],
+        "expired_authorization_flow"
+    );
+
+    mock.push_json(200, json!({"code": 0, "data": {"account_id": 101}}));
+    mock.push_json(200, json!({"code": 0, "data": {}}));
+    mock.push_json(200, json!({"code": 0, "data": [{"productId": "plan"}]}));
+    mock.push_json(200, json!({"code": 0, "data": {"limits": [{"type": "TIME_LIMIT_5H", "remaining": 90},{"type": "TIME_LIMIT_WEEK", "remaining": 500}]}}));
+    let response = app
+        .client()
+        .post(format!("{root}/{id}/zcode/account-info"))
+        .bearer_auth(&admin)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200, "{:?}", response.text().await);
+    let info: Value = response.json().await.unwrap();
+    assert_eq!(info["plan_credentials"], true);
+    assert_eq!(info["subscription"][0]["productId"], "plan");
+    assert_eq!(info["quota"]["limits"][0]["remaining"], 90);
+    assert_eq!(info["quota"]["limits"][1]["remaining"], 500);
+    let requests = mock.requests();
+    let monitor = requests
+        .iter()
+        .filter(|r| {
+            r.path.ends_with("/api/biz/subscription/list")
+                || r.path.ends_with("/api/monitor/usage/quota/limit")
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(monitor.len(), 2);
+    assert!(
+        monitor
+            .iter()
+            .all(|request| request.authorization.as_deref() == Some("fresh-monitor-token"))
+    );
+    let last_balance = requests
+        .iter()
+        .rev()
+        .find(|r| r.path.contains("/billing/balance"))
+        .unwrap();
+    assert!(
+        last_balance
+            .headers
+            .iter()
+            .any(|(_, value)| value.contains("previous-zcode-jwt")),
+        "重新授权只更新订阅凭证"
+    );
+    // 同一个频道仍属原账号，普通备注编辑不应清掉凭证。
+    let patch = |body: Value| {
+        app.client()
+            .patch(format!("{root}/{id}"))
+            .bearer_auth(&admin)
+            .json(&body)
+    };
+    let response = patch(json!({"note": "[国内] 修改名称备注"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let cache_path = format!("/api/providers/{id}/zcode/account-info");
+    assert_eq!(
+        app.admin_get(&cache_path).await["info"]["plan_credentials"],
+        true
+    );
+    // 更换账号时，旧查询凭证及旧账号快照必须在同一事务内清理。
+    let response = patch(json!({"api_key": "replacement-channel-jwt"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert!(app.admin_get(&cache_path).await["info"].is_null());
+    let pool = app.db_pool().await;
+    let stored = pool
+        .client()
+        .await
+        .unwrap()
+        .query_one(
+            "SELECT EXISTS(SELECT 1 FROM zcode_oauth WHERE provider_id = $1)",
+            &[&id],
+        )
+        .await
+        .unwrap();
+    assert!(!stored.get::<_, bool>(0));
 }

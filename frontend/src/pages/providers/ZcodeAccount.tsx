@@ -122,7 +122,7 @@ function ResetBlock({ title, count, lastUsed, expires, busy, onUse }: {
   )
 }
 
-export function ZcodeAccountPanel({ info, loading, fetching, fetchedAt, domestic, claiming, resetBusy, onRefresh, onClaim, onReset }: {
+export function ZcodeAccountPanel({ info, loading, fetching, fetchedAt, domestic, claiming, resetBusy, onRefresh, onAuthorize, onClaim, onReset }: {
   info: ZcodeAccountInfo | null | undefined
   /** 第一次读取还没回来 */
   loading: boolean
@@ -132,6 +132,7 @@ export function ZcodeAccountPanel({ info, loading, fetching, fetchedAt, domestic
   claiming: boolean
   resetBusy: string | null
   onRefresh: () => void
+  onAuthorize: () => void
   onClaim: () => void
   onReset: (t: 'FIVE_HOUR' | 'WEEK') => void
 }) {
@@ -144,7 +145,7 @@ export function ZcodeAccountPanel({ info, loading, fetching, fetchedAt, domestic
 
   const planName = activeSub
     ? String(activeSub.productName ?? activeSub.productId ?? '-')
-    : d?.plan_name || '无有效订阅记录'
+    : d?.plan_name || (d?.subscription != null ? '无有效订阅记录' : '订阅信息暂不可用')
   const planBadge = !d?.plan_credentials
     ? <Tag>无订阅凭证</Tag>
     : activeSub
@@ -161,18 +162,21 @@ export function ZcodeAccountPanel({ info, loading, fetching, fetchedAt, domestic
     <section className="space-y-3">
       <SectionHeader
         meta={d && <span title="后台自动更新">更新于 {fmtClock(fetchedAt ?? '') || '—'}</span>}
-        actions={d && (
+        actions={
           <>
-            {domestic && (
+            <Button size="sm" variant="outline" disabled={fetching || claiming || !!resetBusy} onClick={onAuthorize}>
+              {d?.plan_credentials ? '重新授权' : '授权订阅查询'}
+            </Button>
+            {d && domestic && (
               <Button size="sm" variant="outline" disabled={claiming || fetching || !!resetBusy} onClick={onClaim} title="周末窗口（周五 23:00–周一 09:00）GLM-5.4 1 亿 tokens。GLM-5.3-Flash 活动已结束。">
                 {claiming ? '领取中…' : '领取闲时额度'}
               </Button>
             )}
-            <Button size="sm" variant="outline" disabled={fetching || claiming || !!resetBusy} onClick={onRefresh}>
+            {d && <Button size="sm" variant="outline" disabled={fetching || claiming || !!resetBusy} onClick={onRefresh}>
               {fetching ? '获取中…' : '更新账号与额度'}
-            </Button>
+            </Button>}
           </>
-        )}
+        }
       />
 
       {loading ? (
@@ -231,12 +235,6 @@ export function ZcodeAccountPanel({ info, loading, fetching, fetchedAt, domestic
               )}
             </div>
           </PanelCard>
-
-          {!d.plan_credentials && (
-            <p className="rounded-lg border border-dashed p-3 text-xs leading-relaxed text-muted-foreground">
-              这条渠道没有订阅查询凭证(批量粘贴的 JWT):重新「在线登录」一次即可补全订阅与 5 小时 / 每周额度。
-            </p>
-          )}
 
           {d.plan_credentials && !d.quota && (
             <p className="text-xs leading-relaxed text-amber-700">5 小时 / 每周额度没取到{d.warnings?.length ? ',原因见上方提示' : ''}。</p>

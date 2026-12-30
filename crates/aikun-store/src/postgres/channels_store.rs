@@ -316,11 +316,25 @@ pub trait ChannelStore: Send + Sync {
     /// zcode 渠道的 OAuth 业务 token UPSERT(每渠道一行;token 为 admin
     /// 层加密后的密文)。
     async fn upsert_zcode_oauth(&self, row: ZcodeOauthRow) -> Result<(), StoreError>;
+    async fn update_zcode_oauth_if_current(
+        &self,
+        provider_id: &str,
+        key_hash: &str,
+        note: &str,
+        token: &str,
+    ) -> Result<bool, StoreError>;
 
     /// zcode 业务 token 读取(无则 None;解密在 admin 层)。
     async fn find_zcode_oauth(
         &self,
         provider_id: &str,
+    ) -> Result<Option<ZcodeOauthRow>, StoreError>;
+
+    async fn find_zcode_oauth_for_binding(
+        &self,
+        provider_id: &str,
+        key_hash: &str,
+        note: &str,
     ) -> Result<Option<ZcodeOauthRow>, StoreError>;
 
     /// key_hash → 渠道 id(在线登录重复建渠道时的回填定位;zcode_oauth
@@ -332,6 +346,12 @@ pub trait ChannelStore: Send + Sync {
 
     /// zcode 账号信息缓存 UPSERT(POST 获取成功即覆盖刷新)。
     async fn upsert_zcode_account(&self, row: ZcodeAccountRow) -> Result<(), StoreError>;
+    async fn update_zcode_account_if_current(
+        &self,
+        row: ZcodeAccountRow,
+        key_hash: &str,
+        note: &str,
+    ) -> Result<bool, StoreError>;
 
     /// zcode 账号信息缓存读取(无则 None)。
     async fn find_zcode_account(
@@ -674,6 +694,7 @@ impl PgChannels {
         &self,
         id: &str,
         mut sets: SetClause,
+        binding_may_change: bool,
     ) -> Result<Option<Provider>, StoreError> {
         sets.set("updated_at", "timestamptz", Utc::now());
         let id_param = sets.bindings.push(id.to_string());
@@ -681,14 +702,44 @@ impl PgChannels {
             "UPDATE providers SET {} WHERE id = ${id_param} RETURNING *",
             sets.assignments.join(", ")
         );
-        let row = self
-            .pool
-            .client()
-            .await?
-            .query_opt(&sql, &sets.bindings.refs())
-            .await?;
+        let bindings = sets.bindings.refs();
+        let mut client = self.pool.client().await?;
+        let row =
+            if binding_may_change {
+                let tx = client.transaction().await?;
+                let before = tx.query_opt(
+                "SELECT channel_kind, key_hash, note FROM providers WHERE id = $1 FOR UPDATE",
+                &[&id],
+            ).await?;
+                let after = tx.query_opt(&sql, &bindings).await?;
+                if let (Some(before), Some(after)) = (&before, &after)
+                    && zcode_binding_changed(before, after)?
+                {
+                    tx.execute("DELETE FROM zcode_oauth WHERE provider_id = $1", &[&id])
+                        .await?;
+                    tx.execute("DELETE FROM zcode_accounts WHERE provider_id = $1", &[&id])
+                        .await?;
+                }
+                tx.commit().await?;
+                after
+            } else {
+                client.query_opt(&sql, &bindings).await?
+            };
         Ok(row.as_ref().map(provider_from_row).transpose()?)
     }
+}
+
+fn zcode_binding_changed(before: &Row, after: &Row) -> Result<bool, tokio_postgres::Error> {
+    let previous_kind: &str = before.try_get("channel_kind")?;
+    let current_kind: &str = after.try_get("channel_kind")?;
+    let zcode = aikun_channels::adapters::zcode::KIND;
+    if previous_kind != zcode && current_kind != zcode {
+        return Ok(false);
+    }
+    let domestic = |note: &str| note.trim().starts_with("[国内]");
+    Ok(previous_kind != current_kind
+        || before.try_get::<_, &str>("key_hash")? != after.try_get::<_, &str>("key_hash")?
+        || domestic(before.try_get("note")?) != domestic(after.try_get("note")?))
 }
 
 // ---------- 内部:行映射(读侧) ----------
@@ -1088,6 +1139,8 @@ impl ChannelStore for PgChannels {
         id: &str,
         patch: ProviderPatch,
     ) -> Result<Option<Provider>, StoreError> {
+        let binding_may_change =
+            patch.api_key_plain.is_some() || patch.channel_kind.is_some() || patch.note.is_some();
         let mut sets = SetClause::default();
         if let Some(v) = patch.name {
             sets.set("name", "text", v);
@@ -1175,7 +1228,7 @@ impl ChannelStore for PgChannels {
         if patch.reset_state {
             Self::apply_reset_state(&mut sets);
         }
-        self.apply_sets(id, sets).await
+        self.apply_sets(id, sets, binding_may_change).await
     }
 
     async fn delete_provider(&self, id: &str) -> Result<bool, StoreError> {
@@ -1713,6 +1766,8 @@ impl ChannelStore for PgChannels {
         id: &str,
         patch: StoredProviderPatch,
     ) -> Result<Option<Provider>, StoreError> {
+        let binding_may_change =
+            patch.key_hash.is_some() || patch.channel_kind.is_some() || patch.note.is_some();
         // 本次若改了模型清单:先记下新清单(下面的 if let 会把字段 move 掉),
         // 更新成功后据此清掉已不在清单里的模型的健康记录。
         let new_models = patch
@@ -1814,7 +1869,7 @@ impl ChannelStore for PgChannels {
         if patch.reset_state {
             Self::apply_reset_state(&mut sets);
         }
-        let updated = self.apply_sets(id, sets).await?;
+        let updated = self.apply_sets(id, sets, binding_may_change).await?;
         if let (Some(_), Some(keep)) = (&updated, new_models.as_deref()) {
             // 模型清单变了:已不在清单里的模型,健康记录一并清掉——否则面板上
             // 一直挂着已下架模型的红叉,实测轮次也不会再去更新它。
@@ -1970,6 +2025,31 @@ impl ChannelStore for PgChannels {
         Ok(())
     }
 
+    async fn update_zcode_oauth_if_current(
+        &self,
+        provider_id: &str,
+        key_hash: &str,
+        note: &str,
+        token: &str,
+    ) -> Result<bool, StoreError> {
+        // 锁住核验过的渠道行，避免并发编辑在核验与写入之间换掉账号。
+        let changed = self
+            .pool
+            .client()
+            .await?
+            .execute(
+                "INSERT INTO zcode_oauth (provider_id, business_token, refreshed_at)
+             SELECT id, $4, $5 FROM providers
+             WHERE id = $1 AND key_hash = $2 AND note = $3 AND channel_kind = 'zcode' FOR SHARE
+             ON CONFLICT (provider_id) DO UPDATE SET
+                 business_token = EXCLUDED.business_token,
+                 refreshed_at = EXCLUDED.refreshed_at",
+                &[&provider_id, &key_hash, &note, &token, &Utc::now()],
+            )
+            .await?;
+        Ok(changed == 1)
+    }
+
     async fn find_zcode_oauth(
         &self,
         provider_id: &str,
@@ -1988,6 +2068,31 @@ impl ChannelStore for PgChannels {
             Some(found) if !found.business_token.is_empty() => Some(found),
             _ => None,
         })
+    }
+
+    async fn find_zcode_oauth_for_binding(
+        &self,
+        provider_id: &str,
+        key_hash: &str,
+        note: &str,
+    ) -> Result<Option<ZcodeOauthRow>, StoreError> {
+        let row = self
+            .pool
+            .client()
+            .await?
+            .query_opt(
+                "SELECT z.provider_id, z.business_token, z.refreshed_at
+             FROM zcode_oauth z JOIN providers p ON z.provider_id = p.id
+             WHERE z.provider_id = $1 AND p.key_hash = $2
+               AND p.note = $3 AND p.channel_kind = 'zcode'",
+                &[&provider_id, &key_hash, &note],
+            )
+            .await?;
+        Ok(row
+            .as_ref()
+            .map(zcode_oauth_from_row)
+            .transpose()?
+            .filter(|row| !row.business_token.is_empty()))
     }
 
     async fn find_provider_id_by_key_hash(
@@ -2027,6 +2132,35 @@ impl ChannelStore for PgChannels {
             )
             .await?;
         Ok(())
+    }
+
+    async fn update_zcode_account_if_current(
+        &self,
+        row: ZcodeAccountRow,
+        key_hash: &str,
+        note: &str,
+    ) -> Result<bool, StoreError> {
+        let changed = self
+            .pool
+            .client()
+            .await?
+            .execute(
+                "INSERT INTO zcode_accounts (provider_id, info, fetched_at)
+             SELECT id, $4, $5 FROM providers
+             WHERE id = $1 AND key_hash = $2 AND note = $3 AND channel_kind = 'zcode' FOR SHARE
+             ON CONFLICT (provider_id) DO UPDATE SET
+                 info = EXCLUDED.info,
+                 fetched_at = EXCLUDED.fetched_at",
+                &[
+                    &row.provider_id,
+                    &key_hash,
+                    &note,
+                    &info_to_db(&row.info),
+                    &Utc::now(),
+                ],
+            )
+            .await?;
+        Ok(changed == 1)
     }
 
     async fn find_zcode_account(

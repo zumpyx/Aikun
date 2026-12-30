@@ -68,6 +68,7 @@ impl ZcodeClaimImpl {
     ) -> Result<(u16, serde_json::Value), String> {
         use aikun_channels::adapters::zcode::{billing_request_headers, device_mid_for};
         let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(std::time::Duration::from_secs(20))
             .build()
             .map_err(|e| format!("构建 HTTP 客户端失败: {e}"))?;
@@ -103,6 +104,7 @@ impl ZcodeClaimImpl {
     ) -> Result<serde_json::Value, String> {
         let url = Self::url_for(host, path);
         let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(std::time::Duration::from_secs(20))
             .build()
             .map_err(|e| format!("构建 HTTP 客户端失败: {e}"))?;
@@ -117,18 +119,14 @@ impl ZcodeClaimImpl {
         let status = resp.status().as_u16();
         let body: serde_json::Value = resp.json().await.unwrap_or(serde_json::Value::Null);
         if status != 200 {
-            return Err(format!(
-                "monitor HTTP {status} {}",
-                body["msg"].as_str().unwrap_or_default()
-            ));
+            return Err(format!("monitor HTTP {status}"));
         }
         if body["success"].as_bool() == Some(false)
             || !matches!(body["code"].as_i64(), None | Some(0) | Some(200))
         {
             return Err(format!(
-                "monitor code {} {}",
-                body["code"].as_i64().unwrap_or(-1),
-                body["msg"].as_str().unwrap_or_default()
+                "monitor code {}",
+                body["code"].as_i64().unwrap_or(-1)
             ));
         }
         Ok(body["data"].clone())

@@ -86,6 +86,7 @@ async fn request_json(
     use aikun_channels::adapters::zcode::CLIENT_VERSION;
     let url = format!("{}{path}{}", origin_of(base), query.unwrap_or(""));
     let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(120))
         .build()
         .map_err(|e| format!("构建 HTTP 客户端失败: {e}"))?;
@@ -361,6 +362,7 @@ pub async fn chat(
         b["metadata"]["user_id"] = Value::String(m.to_string());
     }
     let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(300))
         .build()
         .map_err(|e| format!("构建 HTTP 客户端失败: {e}"))?;

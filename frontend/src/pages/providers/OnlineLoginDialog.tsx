@@ -46,13 +46,16 @@ const OAUTH_API_MS = 60000
 /** 设备码流程轮询遇传输故障(网络 / 网关到上游)时后端保留登录流,等下一拍重试;连续这么多次才放弃。 */
 const MAX_TRANSIENT_FAILURES = 5
 
-export function OnlineLoginDialog({ def, onClose, onDone }: {
+export function OnlineLoginDialog({ def, zcodeTarget, onClose, onDone }: {
+  zcodeTarget?: { id: string; name: string; domestic: boolean }
   def: BuiltinDef
   onClose: () => void
   onDone: () => void
 }) {
   const flow = def.onlineLogin
   const isZcode = flow === 'zcode'
+  const zcodeEnv = zcodeTarget?.domestic === false ? 'intl' : 'cn'
+  const zcodeAccount = zcodeEnv === 'cn' ? '智谱 BigModel' : 'Z.ai'
   const isDevice = flow === 'grok' || flow === 'kimi' || flow === 'workbuddy' || flow === 'qoder'
   // Grok Build:登录与建出的渠道走同一个出网代理,初值取内置定义(默认 7897)
   const [proxyUrl, setProxyUrl] = useState(def.defaultProxy ?? '')
@@ -75,7 +78,7 @@ export function OnlineLoginDialog({ def, onClose, onDone }: {
     let r: ApiResult<LoginInit>
     switch (flow) {
       case 'zcode':
-        r = await api<LoginInit>('POST', '/api/providers/zcode/login-init', { env: 'cn' })
+        r = await api<LoginInit>('POST', '/api/providers/zcode/login-init', { env: zcodeEnv, provider_id: zcodeTarget?.id })
         break
       case 'minimax':
         r = await api<LoginInit>('POST', '/api/providers/minimax/login-init', { env: 'cn' })
@@ -107,7 +110,7 @@ export function OnlineLoginDialog({ def, onClose, onDone }: {
       state: 'waiting',
       authorizeUrl: init.authorize_url,
       message: isZcode
-        ? `已打开授权窗口(智谱 BigModel 账号),完成授权后自动创建渠道并领取免费额度…`
+        ? `已打开 ${zcodeAccount} 授权窗口。${zcodeTarget ? '请使用原渠道的账号完成授权。' : '完成授权后会自动创建渠道。'}`
         : `已打开授权窗口${init.user_code ? `,用户码 ${init.user_code}` : ''},完成后自动创建渠道`,
     })
     // 轮询间隔与总超时:设备码流程用 init 返回的 interval / expires_in(多给 30s 余量),
@@ -124,8 +127,9 @@ export function OnlineLoginDialog({ def, onClose, onDone }: {
       }
       const p = isZcode
         ? await api<LoginPoll>('POST', '/api/providers/zcode/login-poll', {
-          flow_id: init.flow_id, poll_token: init.poll_token, env: 'cn',
-        })
+          flow_id: init.flow_id, poll_token: init.poll_token, env: zcodeEnv,
+          provider_id: zcodeTarget?.id,
+        }, OAUTH_API_MS)
         : await api<LoginPoll>('POST', `/api/providers/${flow}/login-poll`, { flow_id: init.flow_id }, isDevice ? OAUTH_API_MS : undefined)
       if (!alive.current) return
       if (!p.ok) {
@@ -147,7 +151,10 @@ export function OnlineLoginDialog({ def, onClose, onDone }: {
       }
       transientFailures = 0
       if (p.data.status === 'ready') {
-        if (isZcode) {
+        if (isZcode && zcodeTarget) {
+          sonnerToast.success('原渠道的订阅查询凭证已更新')
+          setLogin({ state: 'done', message: '授权成功，正在更新订阅与额度。' })
+        } else if (isZcode) {
           sonnerToast.success(`授权成功(${p.data.email ?? 'zcode'}),渠道已创建并在后台领取免费额度`)
           setLogin({ state: 'done', message: '授权成功,渠道已创建,正在后台领取免费额度。' })
         } else {
@@ -181,12 +188,14 @@ export function OnlineLoginDialog({ def, onClose, onDone }: {
 
   return (
     <Dialog open onOpenChange={(v) => { if (!v) onClose() }}>
-      <DialogContent title={`${def.label} 在线登录`}>
+      <DialogContent title={zcodeTarget ? `重新授权 · ${zcodeTarget.name}` : `${def.label} 在线登录`}>
         <div className="space-y-3 text-sm">
           <p className="leading-relaxed text-muted-foreground">
-            在打开的官方页面完成授权后,渠道会自动创建{isZcode ? '并领取免费额度' : ''}。
+            {zcodeTarget
+              ? `使用此渠道原有的 ${zcodeAccount} 账号授权，以恢复订阅和 5 小时／每周额度查询。`
+              : `在打开的官方页面完成授权后，渠道会自动创建${isZcode ? '并领取免费额度' : ''}。`}
           </p>
-          {def.loginNote && <p className="text-xs leading-relaxed text-muted-foreground">{def.loginNote}</p>}
+          {!zcodeTarget && def.loginNote && <p className="text-xs leading-relaxed text-muted-foreground">{def.loginNote}</p>}
           {def.defaultProxy !== undefined && (
             <div className="space-y-1.5">
               <Label htmlFor="login-proxy">出网代理</Label>

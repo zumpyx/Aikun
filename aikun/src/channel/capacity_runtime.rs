@@ -332,10 +332,15 @@ pub async fn sync_once(state: &AppState) -> Result<(), String> {
 async fn observe_stored_snapshot(state: &AppState, p: &Provider) {
     let kind = p.channel_kind.trim();
     if kind == "zcode" {
-        if let Ok(Some(row)) = state.store.channels.find_zcode_account(&p.id).await
-            && let Ok(v) = serde_json::from_str::<serde_json::Value>(&row.info)
-        {
-            capacity::restore_account_info(&p.id, "zcode", &v, &row.fetched_at);
+        let read_started_at = Utc::now();
+        match state.store.channels.find_zcode_account(&p.id).await {
+            Ok(Some(row)) => {
+                if let Ok(payload) = serde_json::from_str::<serde_json::Value>(&row.info) {
+                    capacity::restore_account_info(&p.id, "zcode", &payload, &row.fetched_at);
+                }
+            }
+            Ok(None) => capacity::clear_account_quota_before(&p.id, read_started_at),
+            Err(_) => {}
         }
         return;
     }

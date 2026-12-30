@@ -107,6 +107,9 @@ pub struct ZcodeLoginPollRequest {
     pub poll_token: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub priority: Option<i64>,
+    ///要补齐订阅凭证的现有 ZCode 渠道 ID，省略时按新增渠道处理。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub weight: Option<f64>,
 }
@@ -119,6 +122,7 @@ impl ZcodeLoginPollRequest {
             env: None,
             name: None,
             priority: None,
+            provider_id: None,
             weight: None,
         }
     }
@@ -156,6 +160,12 @@ impl ZcodeLoginPollRequestBuilder {
     #[must_use]
     pub fn priority(mut self, priority: i64) -> Self {
         self.value.priority = Some(priority);
+        self
+    }
+    #[doc = concat!("Set the optional `", "provider_id", "` request field.")]
+    #[must_use]
+    pub fn provider_id(mut self, provider_id: String) -> Self {
+        self.value.provider_id = Some(provider_id);
         self
     }
     #[doc = concat!("Set the optional `", "weight", "` request field.")]
@@ -200,6 +210,9 @@ impl AsRef<str> for ZcodeLoginPollRequestEnv {
 pub struct ZcodeLoginInitRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub env: Option<ZcodeLoginInitRequestEnv>,
+    ///重新授权时传入已有 ZCode 渠道 ID。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_id: Option<String>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, Default)]
 pub enum ZcodeLoginInitRequestEnv {

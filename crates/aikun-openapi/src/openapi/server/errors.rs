@@ -2651,6 +2651,7 @@ impl IntoResponse for AdminImportProvidersResponse {
 /// Response for `POST /api/providers/zcode/login-init` (operationId `adminZcodeLoginInit`).
 pub enum AdminZcodeLoginInitResponse {
     Ok(ZcodeLoginInitResult),
+    BadRequest(Problem),
     Unauthorized(Problem),
     Forbidden(Problem),
     BadGateway(Problem),
@@ -2662,6 +2663,18 @@ impl IntoResponse for AdminZcodeLoginInitResponse {
                 let mut response = (StatusCode::OK, Json(body)).into_response();
                 let Ok(content_type) =
                     ::axum::http::HeaderValue::from_bytes("application/json".as_bytes())
+                else {
+                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                };
+                response
+                    .headers_mut()
+                    .insert(::axum::http::header::CONTENT_TYPE, content_type);
+                response
+            }
+            Self::BadRequest(body) => {
+                let mut response = (StatusCode::BAD_REQUEST, Json(body)).into_response();
+                let Ok(content_type) =
+                    ::axum::http::HeaderValue::from_bytes("application/problem+json".as_bytes())
                 else {
                     return StatusCode::INTERNAL_SERVER_ERROR.into_response();
                 };

@@ -215,9 +215,7 @@ impl AdminApi for AdminService {
         &self,
         body: ::std::option::Option<aikun_openapi::openapi::types::ZcodeLoginInitRequest>,
     ) -> aikun_openapi::openapi::server::errors::AdminZcodeLoginInitResponse {
-        self.providers
-            .admin_zcode_login_init(body.and_then(|b| b.env))
-            .await
+        self.providers.admin_zcode_login_init(body).await
     }
     async fn admin_zcode_login_poll(
         &self,

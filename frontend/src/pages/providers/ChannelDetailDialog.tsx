@@ -8,7 +8,8 @@ import { api, errMsg, readData } from '@/lib/api'
 import { Badge } from '@/components/ui/badge'
 import { Dialog } from '@/components/ui/dialog'
 import { sonnerToast } from '@/lib/toast'
-import { isDomestic } from './registry'
+import { isDomestic, ZCODE_CN } from './registry'
+import { OnlineLoginDialog } from './OnlineLoginDialog'
 import { MiniMaxAccountPanel } from './MiniMaxAccount'
 import { GrokAccountPanel } from './GrokAccount'
 import { KimiAccountPanel } from './KimiAccount'
@@ -90,6 +91,7 @@ export function ChannelDetailDialog({ target, cap, management, onClose, onDone, 
   )
   const [resetBusy, setResetBusy] = useState<string | null>(null)
   const [fetching, setFetching] = useState(false)
+  const [authorizingZcode, setAuthorizingZcode] = useState(false)
   const [pullingModels, setPullingModels] = useState(false)
   // 拉到上游目录后弹出的勾选窗(确认后才写回渠道)
   const [modelPicker, setModelPicker] = useState<string[] | null>(null)
@@ -253,7 +255,11 @@ export function ChannelDetailDialog({ target, cap, management, onClose, onDone, 
         if (!silent) {
           // 刷新账号信息不改动模型清单(用户删掉的模型不该刷一下就回来);上游目录只进
           // 缓存,「模型」区会提醒有哪些没加入,要加就在「获取模型」里勾选。
-          sonnerToast.success(`${target.name}:账号信息已更新${r.data.name_updated ? ',名称已回填' : ''}`)
+          if (r.data.warnings?.length) {
+            sonnerToast.warning('部分账号信息未能更新，请查看渠道详情中的提示')
+          } else {
+            sonnerToast.success(`${target.name} 的账号与额度已更新`)
+          }
         }
         void qc.invalidateQueries({ queryKey: ['zcode-account-cached', target.id] })
         invalidate()
@@ -440,6 +446,7 @@ export function ChannelDetailDialog({ target, cap, management, onClose, onDone, 
       info={info} loading={cached.isLoading} fetching={fetching} fetchedAt={cached.data?.fetched_at}
       domestic={domestic} claiming={claiming.has(target.id)} resetBusy={resetBusy}
       onRefresh={() => void refreshInfo()}
+      onAuthorize={() => setAuthorizingZcode(true)}
       onClaim={async () => { if (await onClaim(target.id, target.name)) await refreshInfo(true) }}
       onReset={(t) => void useReset(t)}
     />
@@ -486,6 +493,17 @@ export function ChannelDetailDialog({ target, cap, management, onClose, onDone, 
           note={domestic ? '周末窗口（周五 23:00–周一 09:00）GLM-5.4 优先用 1 亿额度' : undefined}
         />
       </DetailLayout>
+      {authorizingZcode && (
+        <OnlineLoginDialog
+          def={ZCODE_CN}
+          zcodeTarget={{ id: target.id, name: target.name, domestic }}
+          onClose={() => setAuthorizingZcode(false)}
+          onDone={() => {
+            setAuthorizingZcode(false)
+            void refreshInfo()
+          }}
+        />
+      )}
       {modelPicker && (
         <ModelPickerDialog
           open

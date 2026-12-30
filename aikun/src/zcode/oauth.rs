@@ -24,6 +24,7 @@ impl aikun_admin::admin_providers::ZcodeOAuth for ZcodeOAuthImpl {
             buf.iter().map(|b| format!("{b:02x}")).collect()
         };
         let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(std::time::Duration::from_secs(20))
             .build()
             .map_err(|e| format!("构建 HTTP 客户端失败: {e}"))?;
@@ -47,8 +48,18 @@ impl aikun_admin::admin_providers::ZcodeOAuth for ZcodeOAuthImpl {
             .as_str()
             .unwrap_or_default()
             .to_string();
-        if flow_id.is_empty() || authorize_url.is_empty() {
-            return Err("oauth init 响应缺少 flow_id / authorize_url".to_string());
+        let valid_url = reqwest::Url::parse(&authorize_url).is_ok_and(|url| {
+            url.scheme() == "https"
+                && url.host().is_some()
+                && url.username().is_empty()
+                && url.password().is_none()
+        });
+        if flow_id.is_empty()
+            || flow_id.len() > 256
+            || matches!(flow_id.as_str(), "." | "..")
+            || !valid_url
+        {
+            return Err("OAuth 返回的流程 ID 或 HTTPS 授权链接无效".to_string());
         }
         Ok((
             aikun_admin::admin_providers::ZcodeOAuthInit {
@@ -63,9 +74,11 @@ impl aikun_admin::admin_providers::ZcodeOAuth for ZcodeOAuthImpl {
         &self,
         flow_id: &str,
         poll_token: &str,
+        domestic: bool,
     ) -> aikun_admin::admin_providers::ZcodePollStatus {
         use aikun_admin::admin_providers::ZcodePollStatus;
         let client = match reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(std::time::Duration::from_secs(20))
             .build()
         {
@@ -73,12 +86,18 @@ impl aikun_admin::admin_providers::ZcodeOAuth for ZcodeOAuthImpl {
             Err(_) => return ZcodePollStatus::Pending,
         };
         // poll_token 作 Bearer(与 init 同凭证链);网络错误按 Pending。
-        let resp = match client
-            .get(format!("{}/oauth/cli/poll/{flow_id}", self.base))
-            .bearer_auth(poll_token)
-            .send()
-            .await
-        {
+        let Ok(mut url) = reqwest::Url::parse(&format!(
+            "{}/oauth/cli/poll",
+            self.base.trim_end_matches('/')
+        )) else {
+            return ZcodePollStatus::Failed("OAuth 服务地址无效".into());
+        };
+        if let Ok(mut path) = url.path_segments_mut() {
+            path.push(flow_id);
+        } else {
+            return ZcodePollStatus::Failed("OAuth 服务地址无效".into());
+        }
+        let resp = match client.get(url).bearer_auth(poll_token).send().await {
             Ok(r) => r,
             Err(_) => return ZcodePollStatus::Pending,
         };
@@ -103,21 +122,25 @@ impl aikun_admin::admin_providers::ZcodeOAuth for ZcodeOAuthImpl {
                     .to_string(),
                 // 家族业务 token(monitor 域订阅/5h·周额度查询用;国内
                 // bigmodel / 国际 zai 各自的 access_token,命名两种口径都收)。
-                business_token: ["bigmodel", "zai"].iter().find_map(|family| {
-                    let f = &data[family];
-                    ["access_token", "accessToken"].iter().find_map(|k| {
-                        f[*k]
-                            .as_str()
-                            .filter(|v| !v.trim().is_empty())
-                            .map(str::to_string)
-                    })
+                business_token: ["access_token", "accessToken"].iter().find_map(|key| {
+                    let family = if domestic { "bigmodel" } else { "zai" };
+                    data[family][*key]
+                        .as_str()
+                        .filter(|token| !token.trim().is_empty())
+                        .map(str::to_string)
                 }),
             },
             "expired" => ZcodePollStatus::Expired,
-            "failed" => {
-                ZcodePollStatus::Failed(data["error"].as_str().unwrap_or("授权失败").to_string())
-            }
+            "failed" => ZcodePollStatus::Failed("上游拒绝授权".into()),
             _ => ZcodePollStatus::Pending,
         }
+    }
+    async fn account_id(&self, jwt: &str) -> Option<String> {
+        use aikun_admin::admin_providers::ZcodeClaimPort;
+        let balance = super::claim::ZcodeClaimImpl
+            .fetch_balance(&self.base, jwt)
+            .await
+            .ok()?;
+        aikun_admin::admin_providers::zcode::zcode_account_identity(&balance)
     }
 }

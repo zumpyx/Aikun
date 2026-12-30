@@ -614,6 +614,15 @@ pub fn restore_account_info(provider_id: &str, kind: &str, payload: &Value, fetc
     });
 }
 
+/// 账号已解绑且无落库快照时，清除读取前的额度。同期完成的新刷新仍有效。
+pub fn clear_account_quota_before(provider_id: &str, read_started_at: DateTime<Utc>) {
+    with_state(provider_id, |state| {
+        if state.quota.as_ref().and_then(|quota| quota.updated_at) <= Some(read_started_at) {
+            state.quota = None;
+        }
+    });
+}
+
 // ---------- 用量聚合 ----------
 
 /// 一次 DB 聚合的结果(per-provider)。

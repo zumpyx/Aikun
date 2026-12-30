@@ -154,7 +154,7 @@ pub trait AdminApi: Send + Sync + 'static {
         &self,
         body: Option<ZcodeLoginInitRequest>,
     ) -> AdminZcodeLoginInitResponse;
-    /// 在线登录——轮询授权结果,ready 即建渠道
+    /// 在线登录——轮询授权结果并创建渠道或补齐订阅凭证
     ///
     /// `POST /api/providers/zcode/login-poll`
     async fn admin_zcode_login_poll(

@@ -116,7 +116,7 @@ tokio::task_local! {
 
 /// 取当前请求的鉴权上下文;None = 中间件未注入(装配缺失/直调),
 /// 全部方法按 fail-closed 401 处理。
-fn current_auth() -> Option<UserAuth> {
+pub(crate) fn current_auth() -> Option<UserAuth> {
     CURRENT_USER_AUTH.try_with(|a| a.clone()).ok()
 }
 
