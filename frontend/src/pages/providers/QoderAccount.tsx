@@ -2,14 +2,16 @@
 // 与三项领取操作(每日积分 / 全部可领 / Pro 包)的结果。数据是
 // GET /api/providers/{id}/qoder/account-info 读到的缓存(后台自动刷新);网关不代做
 // 桌面任务,只领取已经可领的东西。
-import { useEffect, useState } from 'react'
+import { useState } from 'react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { useQueryClient } from '@tanstack/react-query'
 import { api, errMsg } from '@/lib/api'
 import {
   Missing, OperationResult, PanelCard, PanelEmpty, PanelSkeleton, SectionHeader,
-  hasData, isRecord, readAccountCache, str, writeAccountCache, type ResultStep,
+  hasData, isRecord, str, type ResultStep,
 } from './AccountPanelShared'
+import { refreshAccountViews, useAccountSnapshot } from './accountSnapshot'
 import { fmtClock } from './types'
 
 /** 与后端选路的积分闸门同值:低于它这条渠道不再参与选路。 */
@@ -90,55 +92,20 @@ function CreditsCard({ credits, total }: { credits: number; total: unknown }) {
 }
 
 export function QoderAccountPanel({ id, onUpdated }: { id: string; onUpdated: () => void }) {
-  const cached = readAccountCache('qoder', id)
-  const [info, setInfo] = useState<Info | null>(cached)
-  const [loading, setLoading] = useState(!cached)
-  const [fetchedAt, setFetchedAt] = useState(() => str(cached?.fetched_at))
+  const qc = useQueryClient()
+  const snapshot = useAccountSnapshot<Info>(id, 'qoder')
+  const info = hasData(snapshot.data) ? snapshot.data : null
+  const loading = snapshot.isLoading
+  const fetchedAt = str(info?.fetched_at)
   const [busy, setBusy] = useState(false)
   const [result, setResult] = useState<{ title: string; steps: ResultStep[] } | null>(null)
-
-  const apply = (data: Info) => {
-    writeAccountCache('qoder', id, data)
-    setInfo(data)
-    setFetchedAt(str(data.fetched_at) || new Date().toISOString())
-  }
-
-  // 打开详情先读缓存(零上游调用);之后每 30s 轮询缓存,后台自动刷新的结果会自己出现。
-  useEffect(() => {
-    let alive = true
-    let inflight = false
-    let first = true
-    const path = `/api/providers/${id}/qoder/account-info`
-    const load = async () => {
-      if (inflight) return
-      inflight = true
-      try {
-        const r = await api<Info>('GET', path)
-        if (alive && r.ok && hasData(r.data)) apply(r.data)
-      } catch {
-        // 轮询出错不打扰:下一轮再试
-      } finally {
-        inflight = false
-        if (first) {
-          first = false
-          if (alive) setLoading(false)
-        }
-      }
-    }
-    void load()
-    const t = window.setInterval(() => { void load() }, 30000)
-    return () => {
-      alive = false
-      window.clearInterval(t)
-    }
-  }, [id])
 
   const refresh = async () => {
     setBusy(true)
     try {
       const r = await api<Info>('POST', `/api/providers/${id}/qoder/account-info`, undefined, 60000)
       if (r.ok && hasData(r.data)) {
-        apply(r.data)
+        await snapshot.apply({ ...r.data, fetched_at: str(r.data.fetched_at) || new Date().toISOString() })
         onUpdated()
         setResult(null)
       } else {
@@ -158,12 +125,12 @@ export function QoderAccountPanel({ id, onUpdated }: { id: string; onUpdated: ()
         setResult({ title, steps: [{ label: '请求', ok: false, text: errMsg(r) }] })
         return
       }
-      await refresh()
+      refreshAccountViews(qc, id)
       const all = claimSteps(r.data)
       const want = mode === 'pro' ? 'Pro 包' : mode === 'daily' ? '积分' : ''
       const steps = all.filter((s) => !want || s.label === want)
       const reported = steps.length ? steps : all.length ? all : [{ label: '请求', ok: true, text: '上游没有返回结果' }]
-      setResult(previous => ({ title, steps: [...reported, ...(previous?.steps ?? [])] }))
+      setResult({ title, steps: reported })
     } finally {
       setBusy(false)
     }

@@ -987,14 +987,12 @@ pub fn parse_billing(body: &Value) -> Value {
     let monthly_limit = num(&["monthlyLimit", "monthly_limit"]);
     let on_demand_cap = num(&["onDemandCap", "on_demand_cap", "maxAmountPerMonth"]);
     let on_demand_used = num(&["onDemandUsed", "on_demand_used"]);
-    let mut usage_percent = num(&["creditUsagePercent", "credit_usage_percent"]).unwrap_or(0.0);
-    if usage_percent == 0.0 {
-        if on_demand_cap.unwrap_or(0.0) > 0.0 {
-            usage_percent = on_demand_used.unwrap_or(0.0) / on_demand_cap.unwrap_or(1.0) * 100.0;
-        } else if monthly_limit.unwrap_or(0.0) > 0.0 {
-            usage_percent = used.unwrap_or(0.0) / monthly_limit.unwrap_or(1.0) * 100.0;
-        }
-    }
+    let percent = |used: Option<f64>, limit: Option<f64>| {
+        Some(used? / limit.filter(|limit| *limit > 0.0)? * 100.0)
+    };
+    let usage_percent = num(&["creditUsagePercent", "credit_usage_percent"])
+        .or_else(|| percent(on_demand_used, on_demand_cap))
+        .or_else(|| percent(used, monthly_limit));
     // 用量周期优先 currentPeriod(周额度窗口),没有再退回计费周期
     let current_period = |edge: &str| -> Option<String> {
         let pick = |v: &Value| v["currentPeriod"][edge].as_str().map(str::to_string);
@@ -1020,7 +1018,9 @@ pub fn parse_billing(body: &Value) -> Value {
 /// 后台定时刷新账号额度快照(容量与界面自动更新用):静默刷新,**不改**渠道的
 /// 模型清单;失败只留痕。
 pub(crate) async fn refresh_account_info(state: &crate::AppState, id: &str) -> bool {
-    fetch_and_save_account_info(state, id).await.is_ok()
+    fetch_and_save_account_info(state, id)
+        .await
+        .is_ok_and(|Json(info)| info.get("billing").is_some())
 }
 
 /// `GET|POST /api/providers/{id}/grok/account-info`:换好 access token 后拉三节。
@@ -1047,6 +1047,7 @@ async fn account_info_handler(
 /// 账号信息三节落库。**不碰渠道的模型清单**(手动刷新与后台刷新一样):清单只在
 /// 登录时填一次,之后由用户自己增删,或走「获取模型」勾选同步。
 async fn fetch_and_save_account_info(state: &AppState, id: &str) -> Result<Json<Value>, Problem> {
+    let _refresh = state.account_refresh.lock(id).await;
     let mut p = state
         .store
         .channels

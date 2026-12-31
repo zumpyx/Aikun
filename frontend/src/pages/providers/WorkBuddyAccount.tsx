@@ -7,15 +7,17 @@
 //
 // 页面只给看得懂的结果:积分按来源分块并标出到期,签到只看「今天签没签」,连登
 // 画成阶梯,活动只报状态;操作结果写回面板顶部,不摆原始 JSON。
-import { useEffect, useState } from 'react'
+import { useState } from 'react'
 import { Dices, Gift, ListChecks, Plane, type LucideIcon } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { useQueryClient } from '@tanstack/react-query'
 import { api, errMsg } from '@/lib/api'
 import {
   Missing, OperationResult, PanelCard as Card, PanelEmpty, PanelSkeleton, SectionHeader, Stat, Tag,
-  hasData, isRecord, num, readAccountCache, str, writeAccountCache, type ResultStep,
+  hasData, isRecord, num, str, type ResultStep,
 } from './AccountPanelShared'
+import { refreshAccountViews, useAccountSnapshot } from './accountSnapshot'
 import { fmtClock } from './types'
 import { fmtRun, useWorkbuddySchedule, workbuddyPlan } from './workbuddySchedule'
 
@@ -597,70 +599,33 @@ function Tasks({ tasks }: { tasks: Info }) {
 }
 
 export function WorkBuddyAccountPanel({ id, onUpdated }: { id: string; onUpdated: () => void }) {
-  const cached = readAccountCache('workbuddy', id)
-  const [info, setInfo] = useState<Info | null>(cached)
-  const [loading, setLoading] = useState(!cached)
-  const [fetchedAt, setFetchedAt] = useState(() => str(cached?.fetched_at))
+  const qc = useQueryClient()
+  const snapshot = useAccountSnapshot<Info>(id, 'workbuddy')
+  const info = hasData(snapshot.data) ? snapshot.data : null
+  const loading = snapshot.isLoading
+  const fetchedAt = str(info?.fetched_at)
   const [busy, setBusy] = useState<'refresh' | 'benefits' | 'tasks' | null>(null)
   const [result, setResult] = useState<{ title: string; steps: Step[] } | null>(null)
   // 自动领取的排程(渠道页设的):标题旁标出每天几点自动领
   const schedule = useWorkbuddySchedule()
 
-  const apply = (data: Info) => {
-    writeAccountCache('workbuddy', id, data)
-    setInfo(data)
-    setFetchedAt(str(data.fetched_at) || new Date().toISOString())
-  }
-
-  // 打开详情先读缓存(零上游调用);之后每 30s 轮询缓存,后台自动刷新的结果会自己出现。
-  useEffect(() => {
-    let alive = true
-    let inflight = false
-    let first = true
-    const path = `/api/providers/${id}/workbuddy/account-info`
-    const load = async () => {
-      if (inflight) return
-      inflight = true
-      try {
-        const r = await api<Info>('GET', path)
-        if (alive && r.ok && hasData(r.data)) apply(r.data)
-      } catch {
-        // 轮询出错不打扰:下一轮再试
-      } finally {
-        inflight = false
-        // 首次读完就撤骨架:没快照的话下面显示空态与「立即刷新」
-        if (first) {
-          first = false
-          if (alive) setLoading(false)
-        }
-      }
-    }
-    void load()
-    const t = window.setInterval(() => { void load() }, 30000)
-    return () => {
-      alive = false
-      window.clearInterval(t)
-    }
-  }, [id])
-
-  const refresh = async (afterClaim = false): Promise<boolean> => {
-    if (!afterClaim) setResult(null)
+  const refresh = async (): Promise<void> => {
+    setResult(null)
     setBusy('refresh')
     try {
       const r = await api<Info>('POST', `/api/providers/${id}/workbuddy/account-info`, undefined, 60000)
       if (r.ok && hasData(r.data)) {
-        apply(r.data)
+        await snapshot.apply({ ...r.data, fetched_at: str(r.data.fetched_at) || new Date().toISOString() })
         onUpdated()
-        return true
+        return
       }
       setResult(prev => ({ title: prev?.title || '更新账号与额度', steps: [...(prev?.steps ?? []), { label: '账号信息', ok: false, text: errMsg(r) }] }))
-      return false
     } finally {
       setBusy(null)
     }
   }
 
-  // 活动(签到与旅行 / 成长任务)要串行打多个上游接口,给 60s;跑完重新拉一次快照让各卡片跟上。
+  // 后端活动完成后会刷新落库快照，页面跟进缓存。
   const run = async (kind: 'benefits' | 'tasks') => {
     setBusy(kind)
     try {
@@ -677,7 +642,7 @@ export function WorkBuddyAccountPanel({ id, onUpdated }: { id: string; onUpdated
         title: kind === 'benefits' ? '签到与旅行' : '成长任务',
         steps: steps.length > 0 ? steps : [{ label: '请求', ok: true, text: '上游没有返回步骤结果' }],
       })
-      await refresh(true)
+      refreshAccountViews(qc, id)
     } finally {
       setBusy(null)
     }
@@ -700,7 +665,7 @@ export function WorkBuddyAccountPanel({ id, onUpdated }: { id: string; onUpdated
           <>
             <span title="后台自动刷新">更新于 {fmtClock(fetchedAt) || '—'}</span>
             {personal && schedule && (
-              <span title={schedule.enabled ? `上次自动领取:${fmtRun(schedule.last_runs?.benefits) || '还没有记录'};时间在渠道页「自动领取」里改` : '在渠道页「自动领取」里打开'}>
+              <span title={schedule.enabled ? `上次自动领取:${fmtRun(schedule.last_runs?.benefits) || '还没有记录'};时间在渠道页「自动签到」里改` : '在渠道页「自动签到」里打开'}>
                 · {schedule.enabled ? `自动领取 ${workbuddyPlan(schedule).claim.join(' / ')}` : '自动领取已关'}
               </span>
             )}

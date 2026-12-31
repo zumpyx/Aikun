@@ -325,6 +325,7 @@ fn num(v: &Value) -> Option<f64> {
         Value::String(s) => s.trim().parse().ok(),
         _ => None,
     }
+    .filter(|value: &f64| value.is_finite())
 }
 
 /// 从错误/额度时间字符串解析(支持 RFC3339、epoch 秒/毫秒)。
@@ -394,11 +395,25 @@ pub fn quota_from_payload(kind: &str, payload: &Value) -> Option<QuotaInfo> {
         })
     };
     match kind.trim() {
+        "api-balance" => {
+            let unit = payload["unit"].as_str()?;
+            let mut quota = mk(
+                "api-balance",
+                payload.get("remaining").and_then(num),
+                payload.get("total").and_then(num),
+                unit,
+                payload.get("reset_at").and_then(parse_time_value),
+            )?;
+            quota.exhausted |= payload["exhausted"] == true;
+            Some(quota)
+        }
         "zcode" => {
-            let limits = payload.pointer("/quota/limits")?.as_array()?;
             // 分子、分母与重置时间必须来自同一个窗口。
-            limits
-                .iter()
+            let subscription = payload
+                .pointer("/quota/limits")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
                 .filter_map(|l| {
                     let remaining = l.get("remaining").and_then(num)?;
                     // 新旧响应的 usage 分别可能是总额、已用。number 也可能是窗口长度，
@@ -430,7 +445,49 @@ pub fn quota_from_payload(kind: &str, payload: &Value) -> Option<QuotaInfo> {
                 .min_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)))
                 .and_then(|(_, remaining, total, reset)| {
                     mk("zcode", Some(remaining), total, "credits", reset)
-                })
+                });
+            subscription.or_else(|| {
+                let balances = payload.pointer("/balance/balances")?.as_array()?;
+                let (remaining, total) = balances
+                    .iter()
+                    .filter_map(|bucket| {
+                        if bucket
+                            .get("expires_at")
+                            .and_then(parse_time_value)
+                            .is_some_and(|at| at <= now)
+                        {
+                            return None;
+                        }
+                        let total = bucket
+                            .get("total_units")
+                            .and_then(num)
+                            .filter(|n| *n > 0.0)?;
+                        let remaining = bucket
+                            .get("remaining_units")
+                            .and_then(num)
+                            .or_else(|| Some(total - bucket.get("used_units").and_then(num)?))?;
+                        Some((remaining.clamp(0.0, total), total))
+                    })
+                    .fold(
+                        (0.0, 0.0),
+                        |(remaining, total), (next_remaining, next_total)| {
+                            (remaining + next_remaining, total + next_total)
+                        },
+                    );
+                if total <= 0.0 {
+                    return None;
+                }
+                let mut quota = mk(
+                    "zcode-reward",
+                    Some(remaining),
+                    Some(total),
+                    "奖励 Token",
+                    None,
+                )?;
+                // Rewards only apply to specific models, so they cannot gate the whole channel.
+                quota.exhausted = false;
+                Some(quota)
+            })
         }
         "minimax-code" => {
             let remains = payload.pointer("/quota/model_remains")?.as_array()?;
@@ -574,7 +631,7 @@ pub fn quota_from_payload(kind: &str, payload: &Value) -> Option<QuotaInfo> {
                 return Some(q);
             }
             let limit = billing.get("monthly_limit").and_then(num)?;
-            let used = billing.get("used").and_then(num).unwrap_or(0.0);
+            let used = billing.get("used").and_then(num)?;
             let remaining = (limit - used).max(0.0);
             let mut q = mk("grok", Some(remaining), Some(limit), "credits", reset)?;
             q.exhausted = remaining <= 0.0;
@@ -720,7 +777,9 @@ pub fn evaluate_state(
             consider_exhaust(until, format!("上游 {label} 余量为 0"));
         }
     }
-    if let Some(q) = &st.quota {
+    if let Some(q) = &st.quota
+        && q.source != "zcode-reward"
+    {
         let empty = q.exhausted || q.remaining.is_some_and(|r| r <= 0.0);
         if empty {
             let until = q
@@ -750,6 +809,7 @@ pub fn evaluate_state(
         }
     }
     if let Some(q) = &st.quota
+        && q.source != "zcode-reward"
         && let (Some(rem), Some(total)) = (q.remaining, q.total)
         && total > 0.0
     {

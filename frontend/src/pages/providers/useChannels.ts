@@ -12,7 +12,7 @@ export function useChannels() {
   const capacity = useQuery({
     queryKey: ['channel-capacity'],
     queryFn: async () => (await readData<{ items: ChannelCapacity[] }>('/api/channels/capacity')).items,
-    refetchInterval: 15_000,
+    refetchInterval: 10_000,
     enabled: allRows.length > 0,
   })
   const capMap = new Map((capacity.data ?? []).map(c => [c.provider_id, c]))

@@ -8,6 +8,9 @@ test('订阅额度独立于限流比例，未知余额不能显示成零，预�
   assert.deepEqual(balance(cap), { ratio: 0.9, note: '日预算' })
   assert.equal(balance({remaining_ratio:0}).ratio, null)
   assert.equal(balance({quota:{remaining:0, unit:'%'}}).ratio, 0)
+  const limits = { rate_limit: { requests: { remaining: 2, limit: 10 } } }
+  assert.deepEqual(balance(limits), { ratio: 0.2, note: '请求限流余量 2' })
+  assert.deepEqual(balance({ ...limits, ...cap }), { ratio: 0.9, note: '日预算' })
 })
 
 test('调度状态优先展示停用与冷却，并识别降权和积分不足', () => {

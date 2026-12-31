@@ -53,6 +53,7 @@ pub struct AppState {
     pub shutdown: tokio_util::sync::CancellationToken,
     /// 响应缓存(默认 off;后端默认进程内内存)。
     pub cache: Arc<cache::GatewayCache>,
+    pub account_refresh: Arc<channel::capacity_runtime::RefreshRequests>,
     model_groups: model_groups::Groups,
 }
 
@@ -151,6 +152,7 @@ async fn async_main() {
         limiters: aikun_store::limiter::Limiters::new(),
         shutdown: tokio_util::sync::CancellationToken::new(),
         cache: Arc::new(cache::GatewayCache::from_config(&config)),
+        account_refresh: Default::default(),
         model_groups: Default::default(),
     };
     // 响应缓存运行时设置(管理端保存的 mode/ttl 覆盖 env 默认值)。
@@ -206,6 +208,7 @@ async fn async_main() {
         providers: aikun_admin::admin_providers::AdminProvidersService::new(
             Arc::new(PgProviderStore {
                 store: store.clone(),
+                account_refresh: state.account_refresh.clone(),
             }),
             Arc::new(GatewayProbes {
                 store: store.clone(),
@@ -233,9 +236,9 @@ async fn async_main() {
     // zcode 每日自动领取(签到任务;AIKUN_ZCODE_AUTO_CLAIM 可关)
     crate::zcode::scheduler::spawn_auto_claim(store.clone(), admin_service.clone(), &config);
     // MiniMax 每日自动签到(时刻和抖动可在页面改)
-    crate::channel::minimax_code::spawn_auto_checkin(store.clone(), &config);
-    crate::channel::workbuddy::spawn_scheduler(store.clone());
-    crate::channel::qoder::spawn_scheduler(store.clone());
+    crate::channel::minimax_code::spawn_auto_checkin(&state);
+    crate::channel::workbuddy::spawn_scheduler(&state);
+    crate::channel::qoder::spawn_scheduler(&state);
     let admin_routes =
         aikun_openapi::openapi::server::router::admin_api_router(admin_service.clone())
             .layer(middleware::from_fn(no_store_admin_response))
@@ -1418,6 +1421,7 @@ use aikun_store::postgres::channels_store as schannels;
 
 struct PgProviderStore {
     store: Arc<AppStore>,
+    account_refresh: Arc<channel::capacity_runtime::RefreshRequests>,
 }
 
 struct GatewayProbes {
@@ -1654,6 +1658,14 @@ impl providers_port::ProviderStore for PgProviderStore {
             .upsert_proxy_task(row)
             .await
             .map_err(|e| tracing::error!("PgProviderStore::upsert_proxy_task: {e}"))
+    }
+
+    fn request_account_refresh(&self, id: &str) {
+        self.account_refresh.request(id);
+    }
+
+    async fn lock_account_refresh(&self, id: &str) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        Some(self.account_refresh.lock(id).await)
     }
 
     async fn list_proxy_tasks(
@@ -2834,6 +2846,7 @@ async fn refresh_minimax_account_info(
     state: &AppState,
     id: &str,
 ) -> Result<serde_json::Value, MinimaxError> {
+    let _refresh = state.account_refresh.lock(id).await;
     let (row, token, client, region) = minimax_provider_token(state, id).await?;
     let mut info = crate::channel::minimax_code::account_info(&client, &token, region).await;
     // 账号接口回 401(access token 被上游提前吊销,见 `TokenManager::note_rejected`):
@@ -2871,7 +2884,10 @@ async fn minimax_checkin(
 ) -> Result<axum::Json<serde_json::Value>, MinimaxError> {
     let (_row, token, client, region) = minimax_provider_token(&state, &id).await?;
     match crate::channel::minimax_code::claim_signin(&client, &token, region).await {
-        Ok(v) => Ok(axum::Json(v)),
+        Ok(v) => {
+            state.account_refresh.request(&id);
+            Ok(axum::Json(v))
+        }
         Err(e) => Err(minimax_error(
             axum::http::StatusCode::BAD_GATEWAY,
             "minimax_checkin_failed",

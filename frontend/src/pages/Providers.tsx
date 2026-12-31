@@ -1,5 +1,6 @@
 import { useSearchParams } from 'react-router-dom'
 import { useChannels } from './providers/useChannels'
+import { refreshAccountViews } from './providers/accountSnapshot'
 import { Dialog, DialogContent } from '@/components/ui/dialog'
 import { useEffect, useState, type ComponentProps } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
@@ -179,14 +180,14 @@ export default function Providers() {
   const doClaim = async (id: string, name: string) => {
     setClaiming((prev) => new Set(prev).add(id))
     const r = await api<{ claimed: string[]; skipped: string[]; problems: string[] }>('POST', `/api/providers/${id}/zcode/claim`)
-    setClaiming((prev) => {
-      const next = new Set(prev)
-      next.delete(id)
-      return next
-    })
+      .finally(() => setClaiming((prev) => {
+        const next = new Set(prev)
+        next.delete(id)
+        return next
+      }))
     if (!r.ok) {
       sonnerToast.error(`${name} 领取失败:${errMsg(r)}`)
-      return false
+      return
     }
     if (r.data.problems.length > 0) sonnerToast.warning(`${name} 领取存在问题:${r.data.problems.join(';')}`)
     const parts: string[] = []
@@ -194,7 +195,7 @@ export default function Providers() {
     if (r.data.skipped.length > 0) parts.push(`已持有 ${r.data.skipped.join('、')}`)
     if (parts.length > 0) sonnerToast.success(`${name}:${parts.join(' · ')}`)
     else if (r.data.problems.length === 0) sonnerToast.info(`${name}:当前没有可领的额度`)
-    return r.data.claimed.length > 0
+    refreshAccountViews(qc, id)
   }
   const claimAll = async () => {
     const targets = chosen.filter(p => sectionOf(p) === 'zcode-cn')

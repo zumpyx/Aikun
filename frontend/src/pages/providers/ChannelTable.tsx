@@ -5,10 +5,13 @@ import { balance, fmtAmount, fmtClock, schedule, scheduleLabels, type ChannelCap
 
 export function Quota({ cap }: { cap?: ChannelCapacity }) {
   const { ratio, note } = balance(cap)
-  if (ratio == null) return <span className="subtle">{note}</span>
+  const observedAt = cap?.quota?.updated_at
+    ?? (note.includes('限流余量') ? cap?.rate_limit?.updated_at : cap?.usage_updated_at)
+  const title = observedAt ? '上次更新 ' + fmtClock(observedAt) : undefined
+  if (ratio == null) return <span className="subtle" title={title}>{note}</span>
   const n = Math.max(0, Math.min(100, ratio * 100))
   const value = n > 0 && n < 1 ? '<1' : n < 100 && n > 99 ? '>99' : Math.round(n)
-  return <div className="max-w-[212px]" title={cap?.quota ? '额度更新 ' + (fmtClock(cap.quota.updated_at) || '时间未知') : '本地 Token 预算'}>
+  return <div className="max-w-[212px]" title={title}>
     <div className="flex items-center gap-2.5">
       <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-slate-100">
         <div style={{ width: n + '%' }} className={'h-full rounded-full ' + (n <= 15 ? 'bg-rose-500' : n < 35 ? 'bg-amber-400' : 'bg-indigo-500')}/>

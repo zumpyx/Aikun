@@ -32,6 +32,7 @@ export function ActivitySchedule({ path, label, describe }: {
   const query = useQuery({
     queryKey: activityScheduleKey(path),
     queryFn: () => readData<ScheduleView>(path),
+    refetchInterval: 15_000,
   })
   const save = useMutation({
     mutationFn: async (changes: Schedule) => {
@@ -39,7 +40,8 @@ export function ActivitySchedule({ path, label, describe }: {
       if (!response.ok) throw new Error(errMsg(response))
       return response.data
     },
-    onSuccess: (saved) => {
+    onSuccess: async (saved) => {
+      await qc.cancelQueries({ queryKey: activityScheduleKey(path) })
       qc.setQueryData<ScheduleView>(activityScheduleKey(path), (current) => ({ ...current, ...saved }))
       setDraft(undefined)
     },

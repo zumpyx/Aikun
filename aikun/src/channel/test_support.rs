@@ -159,6 +159,7 @@ pub(crate) fn app_state(store: &Arc<AppStore>) -> crate::AppState {
         store: Arc::clone(store),
         cache: Arc::new(crate::cache::GatewayCache::from_config(&config)),
         model_groups: Default::default(),
+        account_refresh: Default::default(),
         config,
         clients: Arc::new(Mutex::new(std::collections::HashMap::new())),
         limiters: aikun_store::limiter::Limiters::new(),

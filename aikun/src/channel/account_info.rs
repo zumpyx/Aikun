@@ -7,6 +7,117 @@
 use serde_json::Value;
 
 use crate::AppState;
+use crate::models::Provider;
+
+const DEEPSEEK_BALANCE: &str = "https://api.deepseek.com/user/balance";
+
+pub(crate) fn is_official_deepseek(p: &Provider) -> bool {
+    reqwest::Url::parse(&p.openai_base_url)
+        .is_ok_and(|url| url.scheme() == "https" && url.host_str() == Some("api.deepseek.com"))
+}
+
+pub(crate) async fn refresh_balance(state: &AppState, p: &Provider) -> bool {
+    let _refresh = state.account_refresh.lock(&p.id).await;
+    if crate::channel::oauth::TokenManager::shared().is_managed(p) {
+        return false;
+    }
+    let url = match p.balance_url.trim() {
+        "" if is_official_deepseek(p) => DEEPSEEK_BALANCE,
+        url => url,
+    };
+    let Ok(url) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return false;
+    }
+    let key = crate::crypto::decrypt_or_plain(&state.store.cipher, &p.api_key);
+    if key.trim().is_empty() {
+        return false;
+    }
+    let client = super::transport::cached_client(
+        &state.clients,
+        &p.proxy_url,
+        "balance",
+        15,
+        state.config.connect_timeout_secs,
+    );
+    let Ok(mut response) = client.get(url).bearer_auth(key).send().await else {
+        return false;
+    };
+    if !response.status().is_success() {
+        return false;
+    }
+    let mut body = Vec::new();
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) if body.len() + chunk.len() <= 65_536 => body.extend_from_slice(&chunk),
+            Ok(None) => break,
+            _ => return false,
+        }
+    }
+    let Ok(payload) = serde_json::from_slice(&body) else {
+        return false;
+    };
+    let Some(quota) = balance_snapshot(&payload) else {
+        return false;
+    };
+    let Ok(Some(current)) = state.store.channels.get_provider(&p.id).await else {
+        return false;
+    };
+    if current.api_key != p.api_key
+        || current.balance_url != p.balance_url
+        || current.openai_base_url != p.openai_base_url
+        || current.channel_kind != p.channel_kind
+        || current.proxy_url != p.proxy_url
+    {
+        return false;
+    }
+    save(state, &p.id, "api-balance", &quota).await
+}
+
+fn balance_snapshot(payload: &Value) -> Option<Value> {
+    let number = |v: &Value| {
+        v.as_f64()
+            .or_else(|| v.as_str()?.trim().parse().ok())
+            .filter(|n| n.is_finite())
+    };
+    if let Some(infos) = payload["balance_infos"].as_array() {
+        let (currency, remaining) = infos
+            .iter()
+            .filter_map(|item| {
+                let currency = item["currency"].as_str()?;
+                matches!(currency, "CNY" | "USD")
+                    .then_some((currency, number(&item["total_balance"])?))
+            })
+            .max_by_key(|(currency, remaining)| (*remaining > 0.0, *currency == "CNY"))?;
+        return Some(serde_json::json!({
+            "remaining": remaining,
+            "unit": currency,
+            "exhausted": payload["is_available"] == false || remaining <= 0.0,
+        }));
+    }
+    let object = payload
+        .get("data")
+        .filter(|v| v.is_object())
+        .unwrap_or(payload);
+    let remaining = number(&object["remaining"]).or_else(|| number(&object["balance"]))?;
+    let unit = object
+        .get("unit")
+        .or_else(|| object.get("currency"))
+        .and_then(Value::as_str)
+        .filter(|s| s.chars().count() <= 16)
+        .unwrap_or("额度");
+    Some(serde_json::json!({
+        "remaining": remaining,
+        "total": number(&object["total"]).filter(|n| *n > 0.0),
+        "unit": unit,
+        "reset_at": object["reset_at"],
+    }))
+}
 
 /// 各渠道账号信息里「可用积分」的取法;解析不出返回 None(不参与闸门)。
 pub fn credits_of(kind: &str, payload: &Value) -> Option<f64> {
@@ -44,9 +155,7 @@ pub fn credits_of(kind: &str, payload: &Value) -> Option<f64> {
 }
 
 /// 把一次账号信息抓取结果落库(含积分回写)。尽力而为,失败只留痕。
-pub async fn save(state: &AppState, provider_id: &str, kind: &str, payload: &Value) {
-    // 额度快照进进程内容量状态:选路据此估算剩余量,管理端展示。
-    crate::channel::capacity::observe_account_info(provider_id, kind, payload);
+pub async fn save(state: &AppState, provider_id: &str, kind: &str, payload: &Value) -> bool {
     let credits = credits_of(kind, payload);
     if let Err(e) = state
         .store
@@ -55,7 +164,10 @@ pub async fn save(state: &AppState, provider_id: &str, kind: &str, payload: &Val
         .await
     {
         tracing::warn!("账号信息落库失败 provider={provider_id}: {e}");
+        return false;
     }
+    crate::channel::capacity::observe_account_info(provider_id, kind, payload);
+    true
 }
 
 /// 上次落库的账号信息(带 fetched_at);没抓过返回 None。

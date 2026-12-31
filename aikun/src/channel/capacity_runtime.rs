@@ -7,14 +7,61 @@
 //! 只读 DB + 轻量上游额度查询,不参与请求热路径。
 
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Datelike, TimeZone, Utc};
+use tokio::sync::Notify;
 use tracing::{info, warn};
 
 use crate::AppState;
 use crate::channel::{capacity, cooldown};
 use crate::models::Provider;
+
+/// Activity completions share the same refresh worker as periodic reads.
+#[derive(Default)]
+pub struct RefreshRequests {
+    pending: Mutex<HashSet<String>>,
+    wake: Notify,
+    locks: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
+}
+
+impl RefreshRequests {
+    pub(crate) fn request(&self, id: &str) {
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.to_owned());
+        self.wake.notify_one();
+    }
+
+    /// A manually requested snapshot and the worker must publish in fetch order.
+    pub(crate) async fn lock(&self, id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = {
+            let mut locks = self.locks.lock().unwrap_or_else(|e| e.into_inner());
+            locks.retain(|_, lock| lock.strong_count() != 0);
+            if let Some(lock) = locks.get(id).and_then(Weak::upgrade) {
+                lock
+            } else {
+                let lock = Arc::new(tokio::sync::Mutex::new(()));
+                locks.insert(id.to_owned(), Arc::downgrade(&lock));
+                lock
+            }
+        };
+        lock.lock_owned().await
+    }
+
+    fn drain(&self) -> HashSet<String> {
+        std::mem::take(&mut *self.pending.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    fn requeue(&self, ids: HashSet<String>) {
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend(ids);
+    }
+}
 
 fn env_secs(name: &str, default: u64) -> u64 {
     std::env::var(name)
@@ -100,18 +147,22 @@ async fn account_refresh_loop(
         if state.shutdown.is_cancelled() {
             break;
         }
+        let requested_ids = state.account_refresh.drain();
         match state
             .store
             .channels
             .list_providers("", None, i64::MAX, 0)
             .await
         {
-            Ok((_, providers)) => {
+            Ok((_, mut providers)) => {
                 let seen: HashSet<String> = providers.iter().map(|p| p.id.clone()).collect();
                 book.retain(|id, _| seen.contains(id));
+                if !requested_ids.is_empty() {
+                    providers.sort_by_key(|p| !requested_ids.contains(&p.id));
+                }
                 for p in &providers {
                     let kind = p.channel_kind.trim();
-                    if !is_refreshable(kind) {
+                    if !is_refreshable(kind) && !supports_balance(p) {
                         continue;
                     }
                     let st = match book.get_mut(&p.id) {
@@ -135,7 +186,8 @@ async fn account_refresh_loop(
                             book.get_mut(&p.id).expect("刚插入")
                         }
                     };
-                    if Instant::now() < st.next_due {
+                    let requested = requested_ids.contains(&p.id);
+                    if !requested && Instant::now() < st.next_due {
                         continue;
                     }
                     // 全局最小间隔:串行刷新,不并发打上游。
@@ -156,8 +208,13 @@ async fn account_refresh_loop(
                     } else {
                         st.failures.saturating_add(1).min(6)
                     };
-                    let interval = account_refresh_interval_secs(base_secs, st.failures)
-                        + refresh_jitter_secs(&p.id, base_secs);
+                    let interval = if requested && !ok {
+                        // An activity may precede upstream quota propagation or a transient error.
+                        base_secs.min(15)
+                    } else {
+                        account_refresh_interval_secs(base_secs, st.failures)
+                            + refresh_jitter_secs(&p.id, base_secs)
+                    };
                     st.next_due = Instant::now() + Duration::from_secs(interval);
                     if ok {
                         info!(
@@ -180,12 +237,18 @@ async fn account_refresh_loop(
                     }
                 }
             }
-            Err(e) => warn!("account refresh: list providers failed: {e}"),
+            Err(e) => {
+                state.account_refresh.requeue(requested_ids);
+                warn!("account refresh: list providers failed: {e}");
+            }
         }
         if state.shutdown.is_cancelled() {
             break;
         }
-        sleep_or_shutdown(&state, tick).await;
+        tokio::select! {
+            () = state.account_refresh.wake.notified() => {},
+            () = sleep_or_shutdown(&state, tick) => {},
+        }
     }
 }
 
@@ -257,24 +320,39 @@ async fn refresh_one_account_info(
     p: &Provider,
 ) -> bool {
     match p.channel_kind.trim() {
-        "zcode" => matches!(
-            admin
+        "zcode" => {
+            let result = admin
                 .providers
                 .admin_zcode_account_info_silent(p.id.clone())
-                .await,
-            aikun_openapi::openapi::server::errors::AdminZcodeAccountInfoResponse::Ok(_)
-        ),
+                .await;
+            if matches!(
+                result,
+                aikun_openapi::openapi::server::errors::AdminZcodeAccountInfoResponse::Ok(_)
+            ) {
+                observe_stored_snapshot(state, p).await;
+                true
+            } else {
+                false
+            }
+        }
         "minimax-code" => crate::refresh_minimax_account_info(state, &p.id)
             .await
-            .is_ok(),
+            .is_ok_and(|info| info.get("quota").is_some() && info.get("quota_error").is_none()),
         "workbuddy" => crate::channel::workbuddy::refresh_account_info(state, &p.id).await,
         "qoder" => crate::channel::qoder::refresh_account_info(state, &p.id).await,
         "kimi-code" => crate::channel::kimi_code::refresh_account_info(state, &p.id).await,
         "grok-build" | "grok" => {
             crate::channel::grok_build::refresh_account_info(state, &p.id).await
         }
+        _ if supports_balance(p) => crate::channel::account_info::refresh_balance(state, p).await,
         _ => false,
     }
+}
+
+pub(crate) fn supports_balance(p: &Provider) -> bool {
+    !is_refreshable(&p.channel_kind)
+        && (!p.balance_url.trim().is_empty()
+            || crate::channel::account_info::is_official_deepseek(p))
 }
 
 /// 一轮同步:DB 用量聚合 + 快照解析 + 明确耗尽写冷却。
@@ -344,14 +422,17 @@ async fn observe_stored_snapshot(state: &AppState, p: &Provider) {
         }
         return;
     }
-    if !matches!(
-        kind,
-        "minimax-code" | "workbuddy" | "qoder" | "kimi-code" | "grok-build" | "grok"
-    ) {
+    if !is_refreshable(kind) && !supports_balance(p) {
+        capacity::clear_account_quota_before(&p.id, Utc::now());
         return;
     }
     if let Ok(Some(row)) = state.store.channels.find_account_info(&p.id).await {
-        capacity::restore_account_info(&p.id, kind, &row.payload, &row.fetched_at);
+        let source = if is_refreshable(kind) {
+            kind
+        } else {
+            "api-balance"
+        };
+        capacity::restore_account_info(&p.id, source, &row.payload, &row.fetched_at);
     }
 }
 

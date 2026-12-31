@@ -2800,6 +2800,15 @@ async fn zcode_claim_free_quota() {
     mock.push_json(200, json!({"code": 0}));
     mock.push_json(200, json!({"code": 0}));
 
+    // Successful claims trigger an account refresh even with no browser open.
+    mock.push_json(
+        200,
+        json!({"code": 0, "data": {
+            "plans": [{"plan_id": "daily_free", "name": "每日免费额度"}],
+            "balances": [{"total_units": 1000000, "used_units": 0}]
+        }}),
+    );
+    mock.push_json(200, json!({"code": 0, "data": {}}));
     let r = app
         .client()
         .post(format!("{}/api/providers/{pid}/zcode/claim", app.base))
@@ -2873,6 +2882,24 @@ async fn zcode_claim_free_quota() {
             .any(|q| q.path.ends_with("/marketing/touch/action")),
         "campaigned plan 领取后 confirm"
     );
+    app.wait_admin(
+        &format!("/api/providers/{pid}/zcode/account-info"),
+        std::time::Duration::from_secs(8),
+        |cached| cached["info"]["balance"]["plans"][0]["plan_id"] == "daily_free",
+    )
+    .await;
+    app.wait_admin(
+        "/api/channels/capacity",
+        std::time::Duration::from_secs(5),
+        |list| {
+            list["items"].as_array().unwrap().iter().any(|item| {
+                item["provider_id"] == pid
+                    && item["quota"]["source"] == "zcode-reward"
+                    && item["quota"]["remaining"].as_f64() == Some(1_000_000.0)
+            })
+        },
+    )
+    .await;
 }
 
 /// MCP 远程工具透传:GET /v1/mcp 目录 + POST /v1/mcp/{server_key}
@@ -3921,6 +3948,20 @@ async fn zcode_plan_subscription_and_reset() {
         json!({"code": 0, "data": {"available_five_hour_resets": [],
                "available_week_resets": []}}),
     );
+    // The reset queues a fresh account snapshot after returning the reset status.
+    mock.push_json(
+        200,
+        json!({"code": 0, "data": {"plans": [], "balances": []}}),
+    );
+    mock.push_json(
+        200,
+        json!({"code": 0, "data": {"available_week_resets": []}}),
+    );
+    mock.push_json(200, json!({"code": 0, "data": []}));
+    mock.push_json(
+        200,
+        json!({"code": 0, "data": {"limits": [{"remaining": 123, "usage": 200}]}}),
+    );
     let r = app
         .client()
         .post(format!(
@@ -3935,6 +3976,12 @@ async fn zcode_plan_subscription_and_reset() {
     assert_eq!(r.status(), 200, "reset-quota 200");
     let v: Value = r.json().await.unwrap();
     assert_eq!(v["used"], true);
+    app.wait_admin(
+        &format!("/api/providers/{pid}/zcode/account-info"),
+        std::time::Duration::from_secs(8),
+        |cached| cached["info"]["quota"]["limits"][0]["remaining"] == 123,
+    )
+    .await;
     let reqs = mock.requests();
     let use_req = reqs
         .iter()

@@ -68,5 +68,6 @@ export function useWorkbuddySchedule(): WorkbuddyScheduleView | null {
   return useQuery({
     queryKey: activityScheduleKey(WORKBUDDY_SCHEDULE_PATH),
     queryFn: () => readData<WorkbuddyScheduleView>(WORKBUDDY_SCHEDULE_PATH),
+    refetchInterval: 15_000,
   }).data ?? null
 }

@@ -282,7 +282,11 @@ fn parse_billing_two_shapes() {
     assert_eq!(flat["plan_name"], json!("P"));
     assert_eq!(flat["monthly_limit"], json!(200.0));
     assert_eq!(flat["usage_percent"], json!(25.0));
-    assert_eq!(parse_billing(&json!({}))["usage_percent"], json!(0.0));
+    assert!(parse_billing(&json!({}))["usage_percent"].is_null());
+    assert_eq!(
+        parse_billing(&json!({"creditUsagePercent": 0}))["usage_percent"],
+        json!(0.0)
+    );
 }
 
 /// 模型目录:id 优先,依次回退 model / modelId / _meta;hidden 跳过;去重保序。

@@ -648,6 +648,7 @@ impl AdminProvidersService {
         id: String,
         fetch: AccountFetch,
     ) -> AdminZcodeAccountInfoResponse {
+        let _refresh = self.store.lock_account_refresh(&id).await;
         let row = match self.store.find_provider(&id).await {
             Ok(Some(r)) => r,
             Ok(None) => {
@@ -979,6 +980,9 @@ impl AdminProvidersService {
             .reset_status(&base, &jwt)
             .await
             .unwrap_or(serde_json::Value::Null);
+        if used {
+            self.store.request_account_refresh(&id);
+        }
         AdminZcodeResetQuotaResponse::Ok(ZcodeResetResult { used, reset_status })
     }
 
@@ -1027,7 +1031,9 @@ impl AdminProvidersService {
             ));
         };
         let result = self.claim_quota_sequence(&base, &jwt).await;
-        let ok = result.problems.is_empty();
+        if result.problems.is_empty() || !result.claimed.is_empty() || !result.skipped.is_empty() {
+            self.store.request_account_refresh(&id);
+        }
         if let Err(()) = self
             .store
             .upsert_proxy_task(ProxyTaskRow {
@@ -1043,7 +1049,6 @@ impl AdminProvidersService {
         {
             tracing::warn!("proxy_task 快照写入失败(provider={id})");
         }
-        let _ = ok;
         AdminZcodeClaimQuotaResponse::Ok(result)
     }
 

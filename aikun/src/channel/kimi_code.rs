@@ -1061,7 +1061,9 @@ pub fn parse_wallet(body: &Value) -> Option<Value> {
 /// 后台定时刷新账号额度快照(容量与界面自动更新用):静默刷新,**不改**渠道的
 /// 模型清单;失败只留痕。
 pub(crate) async fn refresh_account_info(state: &crate::AppState, id: &str) -> bool {
-    fetch_and_save_account_info(state, id).await.is_ok()
+    fetch_and_save_account_info(state, id)
+        .await
+        .is_ok_and(|Json(info)| info.get("usage").is_some())
 }
 
 /// `GET|POST /api/providers/{id}/kimi/account-info`:换好 access token 后拉三节。
@@ -1088,6 +1090,7 @@ async fn account_info_handler(
 /// 账号信息三节落库。**不碰渠道的模型清单**(手动刷新与后台刷新一样):清单只在
 /// 登录时填一次,之后由用户自己增删,或走「获取模型」勾选同步。
 async fn fetch_and_save_account_info(state: &AppState, id: &str) -> Result<Json<Value>, Problem> {
+    let _refresh = state.account_refresh.lock(id).await;
     let mut p = state
         .store
         .channels

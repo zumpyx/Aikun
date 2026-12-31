@@ -946,7 +946,8 @@ pub fn set_login_initial_fetch_base(base: String) {
 /// 默认就是官方根(渠道地址常量)。单独留这个覆盖口是因为首拉发生在渠道落库
 /// **之前**,请求里带着设备码流程刚发的 access token:端到端测试只能把 OAuth
 /// 端点指到模拟服务,首拉却仍会带 token 打到真实上游——Kimi 更是强制直连,
-/// 出口代理也拦不住。覆盖只改这两次请求的目标,渠道行的地址不受影响。
+/// 出口代理也拦不住。MiniMax 的账号和签到接口也复用此覆盖供端到端测试，
+/// 已保存的渠道推理地址不受影响。
 pub(crate) fn login_initial_fetch_base(official: &str) -> String {
     let overridden = login_initial_fetch_cell()
         .lock()

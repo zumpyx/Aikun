@@ -126,7 +126,10 @@ pub async fn account_info(client: &reqwest::Client, token: &str, region: Region)
         }
     }
     match client
-        .get(format!("{}{REMAINS}", region.open_platform()))
+        .get(format!(
+            "{}{REMAINS}",
+            super::oauth::login_initial_fetch_base(region.open_platform())
+        ))
         .header("Authorization", format!("Bearer {token}"))
         .header("Accept", "application/json")
         .send()
@@ -138,8 +141,9 @@ pub async fn account_info(client: &reqwest::Client, token: &str, region: Region)
                 TokenManager::shared().note_rejected(token);
             }
             match r.json::<Value>().await {
-                // 401 的错误体不是额度数据:报错,别把 `{base_resp: …}` 当 quota 展示。
-                Ok(v) if status != 401 => out["quota"] = v,
+                Ok(v) if (200..300).contains(&status) && status_msg(&v).is_empty() => {
+                    out["quota"] = v
+                }
                 Ok(v) => {
                     out["quota_error"] = Value::String(format!("HTTP {status}{}", status_msg(&v)))
                 }
@@ -200,6 +204,9 @@ pub async fn claim_signin(
     let msg = status_msg(&body);
     if !msg.is_empty() {
         return Err(format!("签到失败:{msg}"));
+    }
+    if !matches!(body["data"]["claim_result"].as_i64(), Some(1 | 2)) {
+        return Err("上游未确认签到结果".into());
     }
     Ok(body["data"].clone())
 }
@@ -281,7 +288,12 @@ pub async fn fetch_models(
     token: &str,
     region: Region,
 ) -> Result<Vec<String>, String> {
-    fetch_models_from(client, token, region.gateway()).await
+    fetch_models_from(
+        client,
+        token,
+        &super::oauth::login_initial_fetch_base(region.gateway()),
+    )
+    .await
 }
 
 /// 同 [`fetch_models`],网关根由调用方给:登录成功后的首拉在端到端测试里要改指
@@ -407,7 +419,13 @@ async fn gateway_request(
     let (yy, second, signature) = sign_headers(&path_with_query, body, now_ms);
     let method = reqwest::Method::from_bytes(method.as_bytes()).map_err(|e| e.to_string())?;
     let mut req = client
-        .request(method, format!("{}{path_with_query}", region.gateway()))
+        .request(
+            method,
+            format!(
+                "{}{path_with_query}",
+                super::oauth::login_initial_fetch_base(region.gateway())
+            ),
+        )
         .header("Accept", "application/json")
         .header("Content-Type", "application/json")
         .header("User-Agent", "MiniMaxCode")
@@ -629,21 +647,26 @@ pub(crate) async fn schedule_set(
     .await
 }
 
-pub fn spawn_auto_checkin(
-    store: std::sync::Arc<crate::store::AppStore>,
-    config: &crate::config::AppConfig,
-) {
+pub fn spawn_auto_checkin(state: &crate::AppState) {
+    let refresh = state.account_refresh.clone();
     activity_schedule::spawn(
-        store,
+        state.store.clone(),
         SETTING_KEY,
         "minimax_checkin_runs",
-        schedule_defaults(config),
+        schedule_defaults(&state.config),
         &[("checkin", 0)],
-        |store, _, jitter| run_checkins(store, jitter),
+        move |store, _, jitter| {
+            let refresh = refresh.clone();
+            async move { run_checkins(store, &refresh, jitter).await }
+        },
     );
 }
 
-async fn run_checkins(store: std::sync::Arc<crate::store::AppStore>, jitter_secs: u64) {
+async fn run_checkins(
+    store: std::sync::Arc<crate::store::AppStore>,
+    refresh: &super::capacity_runtime::RefreshRequests,
+    jitter_secs: u64,
+) {
     let providers = match store.channels.active_channels().await {
         Ok(v) => v,
         Err(e) => {
@@ -685,12 +708,15 @@ async fn run_checkins(store: std::sync::Arc<crate::store::AppStore>, jitter_secs
         let client =
             crate::channel::transport::cached_client(&clients, &row.proxy_url, "minimax", 30, 15);
         match claim_signin(&client, &token, region).await {
-            Ok(v) => tracing::info!(
-                "minimax 自动签到({}) 完成:第 {} 天 +{} 积分",
-                row.id,
-                v["day_no"].as_i64().unwrap_or(0),
-                v["points"].as_i64().unwrap_or(0)
-            ),
+            Ok(v) => {
+                refresh.request(&row.id);
+                tracing::info!(
+                    "minimax 自动签到({}) 完成:第 {} 天 +{} 积分",
+                    row.id,
+                    v["day_no"].as_i64().unwrap_or(0),
+                    v["points"].as_i64().unwrap_or(0)
+                );
+            }
             Err(e) => tracing::warn!("minimax 自动签到({}) 失败: {e}", row.id),
         }
     }

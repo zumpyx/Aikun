@@ -248,6 +248,10 @@ pub trait ProviderStore: Send + Sync + 'static {
 
     /// 反代应用任务快照 UPSERT(覆盖式;签到/领取面板)。
     async fn upsert_proxy_task(&self, row: ProxyTaskRow) -> Result<(), ()>;
+    fn request_account_refresh(&self, _id: &str) {}
+    async fn lock_account_refresh(&self, _id: &str) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        None
+    }
 
     /// 任务快照全量(小表;task_type 过滤,None = 全部)。
     async fn list_proxy_tasks(&self, task_type: Option<&str>) -> Result<Vec<ProxyTaskRow>, ()>;

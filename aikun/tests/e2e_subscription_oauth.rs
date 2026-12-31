@@ -3892,8 +3892,8 @@ async fn q5_claim_only_claimable_and_backs_off_on_same_person() {
     );
     assert_eq!(mock.to("/sash/api/v1/me/pro-upgrade/eligibility").len(), 1);
 
-    // 退避期内零上游请求
-    let mark = mock.request_count();
+    // 退避期内不再调用领取接口，后台仍能读取新的账户额度。
+    let campaign_hits = mock.to("/sash/api/v1/me/campaigns").len();
     let skipped = qoder_claim_mode(&app, &jwt, &pid, "all").await;
     assert!(
         skipped["skipped"]
@@ -3902,7 +3902,7 @@ async fn q5_claim_only_claimable_and_backs_off_on_same_person() {
             .contains("6 小时"),
         "{skipped}"
     );
-    assert_eq!(mock.request_count(), mark, "退避期内零上游请求");
+    assert_eq!(mock.to("/sash/api/v1/me/campaigns").len(), campaign_hits);
 }
 
 /// Q6:账号信息三段(用户 / 额度 / 套餐)各打各的端点,带的是换来的 access token;
@@ -4038,4 +4038,217 @@ async fn daily_checkin_schedule_preserves_saved_values_across_restart() {
             json!({"enabled": false, "hour": 12, "minute": 25, "jitter_secs": 90})
         );
     }
+}
+
+#[tokio::test]
+async fn activity_refreshes_account_and_capacity_without_a_second_post() {
+    let mock = Mock::start().await;
+    let app = spawn_app(&mock, None).await;
+    let jwt = app.admin_token().await;
+    let minimax = create_channel(
+        &app,
+        json!({
+            "name": "minimax-checkin", "channel_kind": "minimax-code", "api_key": "refresh-mm-0",
+            "openai_base_url": mock.base, "models": ["MiniMax-M3"], "note": "[国内]",
+        }),
+    )
+    .await;
+    let qoder = seed_qoder(&app, "drt-refresh-0").await;
+    let workbuddy = seed_workbuddy(&app, &mock, "refresh-0", "[国内] uid=wb_uid_1").await;
+    mock.on("/oauth2/token", vec![Step::always(200, json!({
+        "access_token": "minimax-access", "refresh_token": "refresh-mm-1", "expires_in": 3600
+    }))]);
+    mock.on(
+        "/v1/api/user/info",
+        vec![Step::always(
+            200,
+            json!({
+                "data": {"userInfo": {"realUserID": "minimax-mock"}}
+            }),
+        )],
+    );
+    mock.on(
+        "/minimax-cloud/api/v1/signin/claim",
+        vec![Step::always(
+            200,
+            json!({
+                "data": {"claim_result": 1, "day_no": 1, "points": 20}
+            }),
+        )],
+    );
+    mock.on(
+        "/minimax-cloud/api/v1/signin/status",
+        vec![Step::always(
+            200,
+            json!({
+                "data": {"panel": [{"status": 3}]}
+            }),
+        )],
+    );
+    mock.on("/v1/api/openplatform/coding_plan/remains", vec![Step::always(200, json!({
+        "model_remains": [{"model_name": "MiniMax-M3", "current_interval_remaining_percent": 61}]
+    }))]);
+    mock.on(
+        "/api/v2/quota/usage",
+        vec![
+            Step::once(200, json!({"userQuota": {"remaining": 130, "total": 500}})),
+            Step::always(200, json!({"userQuota": {"remaining": 248, "total": 500}})),
+        ],
+    );
+    mock.on(
+        "/sash/api/v1/me/campaigns",
+        vec![Step::always(
+            200,
+            json!({"campaigns": [
+                {"campaignId": "daily", "claimStatus": "CLAIMABLE", "benefit": {"kind": "CREDITS"}}
+            ]}),
+        )],
+    );
+    mock.on(
+        "/sash/api/v1/me/campaigns/daily/claim",
+        vec![Step::always(200, json!({}))],
+    );
+    mock.on(
+        "/v2/billing/meter/get-user-resource",
+        vec![Step::always(
+            200,
+            json!({
+                "code": 0, "data": {"Response": {"Data": {"Accounts": [
+                    {"CycleCapacityRemainPrecise": "280", "CycleCapacity": 500}
+                ]}}}
+            }),
+        )],
+    );
+    mock.on(
+        "/v2/billing/meter/checkin-activity-status",
+        vec![Step::always(
+            200,
+            json!({
+                "code": 0, "data": {"today_checked_in": true}
+            }),
+        )],
+    );
+
+    assert_eq!(
+        account_info(&app, &qoder, "qoder").await["quota"]["userQuota"]["remaining"],
+        130
+    );
+    assert_eq!(
+        admin_post(
+            &app,
+            &jwt,
+            &format!("/api/providers/{minimax}/minimax/checkin"),
+            json!({})
+        )
+        .await["claim_result"],
+        1
+    );
+    assert_eq!(
+        qoder_claim_mode(&app, &jwt, &qoder, "daily").await["claimed"],
+        json!(["daily"])
+    );
+    assert_eq!(
+        admin_post(
+            &app,
+            &jwt,
+            &format!("/api/providers/{workbuddy}/workbuddy/benefits"),
+            json!({})
+        )
+        .await["steps"][0]["ok"],
+        true
+    );
+
+    let wait = Duration::from_secs(15);
+    for (id, kind, field, expected) in [
+        (&minimax, "minimax", "/signin/panel/0/status", json!(3)),
+        (&qoder, "qoder", "/quota/userQuota/remaining", json!(248)),
+        (
+            &workbuddy,
+            "workbuddy",
+            "/checkin/today_checked_in",
+            json!(true),
+        ),
+    ] {
+        app.wait_admin(
+            &format!("/api/providers/{id}/{kind}/account-info"),
+            wait,
+            |value| value.pointer(field) == Some(&expected) && value["fetched_at"].is_string(),
+        )
+        .await;
+    }
+    let cap = app.admin_get("/api/channels/capacity").await;
+    for (id, remaining) in [(minimax, 61.0), (qoder, 248.0), (workbuddy, 280.0)] {
+        let item = cap["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|value| value["provider_id"] == id)
+            .unwrap();
+        assert_eq!(
+            item["quota"]["remaining"].as_f64(),
+            Some(remaining),
+            "{item}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn configured_api_balance_refreshes_and_keeps_the_last_success_on_failure() {
+    let mock = Mock::start().await;
+    let app = TestApp::spawn_with_env(&[
+        ("AIKUN_ACCOUNT_INFO_REFRESH_SECS", "1"),
+        ("AIKUN_ACCOUNT_INFO_MIN_GAP_MS", "0"),
+    ])
+    .await;
+    let balance_url = format!("{}/user/balance", mock.base);
+    mock.on("/user/balance", vec![Step::always(200, json!({
+        "is_available": true, "balance_infos": [{"currency": "CNY", "total_balance": "4.25"}]
+    }))]);
+    let id = create_channel(
+        &app,
+        json!({
+            "name": "API balance", "channel_kind": "deepseek", "api_key": "fixture-balance-key",
+            "openai_base_url": mock.base, "balance_url": balance_url, "models": ["deepseek-chat"],
+        }),
+    )
+    .await;
+    let wait_for = |remaining: f64| {
+        let id = id.clone();
+        let app = &app;
+        async move {
+            app.wait_admin("/api/channels/capacity", WAIT_ADMIN, |value| {
+                value["items"].as_array().unwrap().iter().any(|item| {
+                    item["provider_id"] == id
+                        && item["quota"]["remaining"].as_f64() == Some(remaining)
+                })
+            })
+            .await
+        }
+    };
+    wait_for(4.25).await;
+    mock.on("/user/balance", vec![Step::always(200, json!({
+        "is_available": true, "balance_infos": [{"currency": "CNY", "total_balance": "9.75"}]
+    }))]);
+    wait_for(9.75).await;
+    mock.on(
+        "/user/balance",
+        vec![Step::always(502, json!({"message": "retry later"}))],
+    );
+    let hits = mock.to("/user/balance").len();
+    tokio::time::timeout(WAIT_ADMIN, async {
+        while mock.to("/user/balance").len() <= hits {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let after_failure = wait_for(9.75).await;
+    let quota = &after_failure["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["provider_id"] == id)
+        .unwrap()["quota"];
+    assert_eq!(quota["unit"], "CNY");
+    assert!(mock.to("/user/balance").iter().all(|req| req.header("authorization").as_deref() == Some("Bearer fixture-balance-key")));
 }

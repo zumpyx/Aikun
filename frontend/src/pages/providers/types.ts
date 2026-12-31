@@ -197,5 +197,14 @@ export function balance(c?: ChannelCapacity) {
     ].filter(b => b.total > 0).map(b => ({ ratio: Math.max(0, 1 - b.used / b.total), note: b.note }))
     if (budgets.length) return budgets.sort((a,b) => a.ratio - b.ratio)[0]
   }
+  const windows = [
+    { window: c?.rate_limit?.tokens, label: 'Token 限流余量' },
+    { window: c?.rate_limit?.requests, label: '请求限流余量' },
+  ].flatMap(({ window, label }) => {
+    if (window?.remaining == null) return []
+    const ratio = window.limit && window.limit > 0 ? window.remaining / window.limit : null
+    return [{ ratio, note: label + ' ' + fmtAmount(window.remaining) }]
+  })
+  if (windows.length) return windows.sort((a, b) => (a.ratio ?? 1) - (b.ratio ?? 1))[0]
   return { ratio: null, note: c ? '额度未上报' : '暂无数据' }
 }

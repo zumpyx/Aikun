@@ -3,8 +3,8 @@
 // (运行状态带 + 折叠的渠道配置)与 DetailModels(模型区),中间的账号区各类型一个面板:
 // ZCode / MiniMax / Grok Build / Kimi Code / WorkBuddy / Qoder,其余类型没有账号区。
 import { useEffect, useRef, useState } from 'react'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { api, errMsg, readData } from '@/lib/api'
+import { useQueryClient } from '@tanstack/react-query'
+import { api, errMsg } from '@/lib/api'
 import { Badge } from '@/components/ui/badge'
 import { Dialog } from '@/components/ui/dialog'
 import { sonnerToast } from '@/lib/toast'
@@ -19,8 +19,9 @@ import { ZcodeAccountPanel, type ZcodeAccountInfo } from './ZcodeAccount'
 import { DetailLayout } from './DetailLayout'
 import { ModelsSection } from './DetailModels'
 import {
-  Tag, hasData, readAccountCache, writeAccountCache, type AccountPanelError,
+  Tag, hasData, type AccountPanelError,
 } from './AccountPanelShared'
+import { refreshAccountViews, useAccountSnapshot } from './accountSnapshot'
 import { ModelPickerDialog, mergeModels } from './ModelPicker'
 import { toMapping, type ModelMapping, type ModelTest } from './ModelMapping'
 import { type ChannelCapacity, type ProviderDetail } from './types'
@@ -60,7 +61,7 @@ export function ChannelDetailDialog({ target, cap, management, onClose, onDone, 
   target: ProviderDetail
   onClose: () => void
   onDone: () => void
-  onClaim: (id: string, name: string) => Promise<boolean>
+  onClaim: (id: string, name: string) => Promise<void>
   claiming: Set<string>
 }) {
   const qc = useQueryClient()
@@ -73,22 +74,15 @@ export function ChannelDetailDialog({ target, cap, management, onClose, onDone, 
   const isWorkBuddy = kind === 'workbuddy'
   const isQoder = kind === 'qoder'
   const oauthKind = isGrok || isKimi
-  const [mmInfo, setMmInfo] = useState<Record<string, unknown> | null>(() =>
-    isMiniMax ? readAccountCache('minimax', target.id) : null,
-  )
+  const prefix = isMiniMax ? 'minimax' : isGrok ? 'grok' : 'kimi'
+  const snapshot = useAccountSnapshot<Record<string, unknown>>(target.id, prefix, isMiniMax || oauthKind)
+  const accountInfo = hasData(snapshot.data) ? snapshot.data : null
+  const mmInfo = isMiniMax ? accountInfo : null
+  const oauthInfo = oauthKind ? accountInfo : null
+  const accountLoaded = !snapshot.isLoading
   const [mmBusy, setMmBusy] = useState(false)
-  const [oauthInfo, setOauthInfo] = useState<Record<string, unknown> | null>(() =>
-    isGrok || isKimi ? readAccountCache(isGrok ? 'grok' : 'kimi', target.id) : null,
-  )
   const [oauthError, setOauthError] = useState<AccountPanelError | null>(null)
   const [oauthBusy, setOauthBusy] = useState(false)
-  // MiniMax / Grok / Kimi:第一次读缓存还没回来时面板画骨架
-  const [accountLoaded, setAccountLoaded] = useState(() =>
-    isMiniMax ? !!readAccountCache('minimax', target.id)
-      : isGrok ? !!readAccountCache('grok', target.id)
-        : isKimi ? !!readAccountCache('kimi', target.id)
-          : true,
-  )
   const [resetBusy, setResetBusy] = useState<string | null>(null)
   const [fetching, setFetching] = useState(false)
   const [authorizingZcode, setAuthorizingZcode] = useState(false)
@@ -122,16 +116,13 @@ export function ChannelDetailDialog({ target, cap, management, onClose, onDone, 
 
   const invalidate = onDone
 
-  // silent:签到后紧接着的静默刷新(结果已经由签到本身的 toast 报告)。拉之前可能
-  // 先换一次 access token(refresh token 续期),再串行打三个上游接口:给 60s。
-  const refreshMiniMax = async (silent = false) => {
+  const refreshMiniMax = async () => {
     setMmBusy(true)
     try {
       const r = await api<Record<string, unknown>>('POST', `/api/providers/${target.id}/minimax/account-info`, undefined, 60000)
       if (r.ok) {
-        setMmInfo(r.data)
-        writeAccountCache('minimax', target.id, r.data)
-        if (!silent) sonnerToast.success('已拉取账号信息、额度与签到状态')
+        await snapshot.apply(r.data)
+        sonnerToast.success('已拉取账号信息、额度与签到状态')
         invalidate()
       } else sonnerToast.error(`获取失败:${errMsg(r)}`)
     } finally { setMmBusy(false) }
@@ -146,7 +137,7 @@ export function ChannelDetailDialog({ target, cap, management, onClose, onDone, 
         const d = r.data
         if (d.claim_result === 2) sonnerToast.info('今天已经签到过了')
         else sonnerToast.success(`签到成功:第 ${d.day_no ?? '-'} 天,领取 ${d.points ?? '-'} 积分`)
-        await refreshMiniMax(true)
+        refreshAccountViews(qc, target.id)
       } else sonnerToast.error(`签到失败:${errMsg(r)}`)
     } finally { setMmBusy(false) }
   }
@@ -161,8 +152,7 @@ export function ChannelDetailDialog({ target, cap, management, onClose, onDone, 
     try {
       const r = await api<Record<string, unknown>>('POST', `/api/providers/${target.id}/${prefix}/account-info`, undefined, 60000)
       if (r.ok) {
-        setOauthInfo(r.data)
-        writeAccountCache(prefix, target.id, r.data)
+        await snapshot.apply(r.data)
         setOauthError(null)
         if (r.data.revoked === true) sonnerToast.warning('登录已失效,请重新在线登录')
         else sonnerToast.success('已拉取账号信息')
@@ -176,59 +166,9 @@ export function ChannelDetailDialog({ target, cap, management, onClose, onDone, 
 
   const domestic = isZcode && isDomestic(target)
 
-  // 缓存读(GET 零上游调用);「获取/重新获取」走 POST 拉新并刷新缓存
-  const cached = useQuery({
-    queryKey: ['zcode-account-cached', target.id],
-    queryFn: () => readData<{ fetched_at?: string | null; info?: ZcodeAccountInfo | null }>(
-      `/api/providers/${target.id}/zcode/account-info`),
-    enabled: isZcode, retry: false,
-    // 后台自动刷新完成后,开着的详情页自动跟着更新(只读缓存,零上游调用);
-    // 关闭详情后保留缓存一小时,重开先显示上次结果再静默校准。
-    refetchInterval: 20000,
-    gcTime: 60 * 60_000,
-  })
-
-  // 打开详情自动读缓存(MiniMax / Grok / Kimi 以前要点「获取」才显示):
-  // GET 只读缓存(零上游调用);之后每 30s 轮询,后台自动刷新完成后结果
-  // 会自己出现。单飞 + 出错不弹窗,避免打扰。
-  useEffect(() => {
-    if (!isMiniMax && !oauthKind) return
-    let alive = true
-    let inflight = false
-    let first = true
-    const prefix = isMiniMax ? 'minimax' : isGrok ? 'grok' : 'kimi'
-    const path = `/api/providers/${target.id}/${prefix}/account-info`
-    const load = async () => {
-      if (inflight) return
-      inflight = true
-      try {
-        // 只读缓存(零上游调用);后台调度刷新完成后轮询自动更新。
-        const r = await api<Record<string, unknown>>('GET', path)
-        if (!alive || !r.ok || !hasData(r.data)) return
-        writeAccountCache(prefix, target.id, r.data)
-        if (isMiniMax) setMmInfo(r.data)
-        else {
-          setOauthInfo(r.data)
-          setOauthError(null)
-        }
-      } catch {
-        // 轮询出错不打扰:下一轮再试
-      } finally {
-        inflight = false
-        // 首次读完就撤骨架:没数据的话面板显示空态与「获取账号信息」
-        if (first) {
-          first = false
-          if (alive) setAccountLoaded(true)
-        }
-      }
-    }
-    void load()
-    const t = window.setInterval(() => { void load() }, 30000)
-    return () => {
-      alive = false
-      window.clearInterval(t)
-    }
-  }, [isMiniMax, oauthKind, isGrok, target.id])
+  const cached = useAccountSnapshot<{ fetched_at?: string | null; info?: ZcodeAccountInfo | null }>(
+    target.id, 'zcode', isZcode,
+  )
 
   // 上游目录里还没加入渠道清单的模型:只提醒,不自动改渠道 models(刷新账号
   // 信息也不改);要同步就点「获取模型」勾选——勾选窗默认只勾现有的,删掉的不会
@@ -246,24 +186,19 @@ export function ChannelDetailDialog({ target, cap, management, onClose, onDone, 
   const currentModelsLower = new Set((target.models ?? []).map((m) => m.toLowerCase()))
   const newUpstreamModels = upstreamModels.filter((m) => !currentModelsLower.has(m.toLowerCase()))
 
-  const refreshInfo = async (silent = false) => {
+  const refreshInfo = async () => {
     setFetching(true)
     try {
       const r = await api<ZcodeAccountInfo & { name_updated: boolean }>(
         'POST', `/api/providers/${target.id}/zcode/account-info`)
       if (r.ok) {
-        if (!silent) {
-          // 刷新账号信息不改动模型清单(用户删掉的模型不该刷一下就回来);上游目录只进
-          // 缓存,「模型」区会提醒有哪些没加入,要加就在「获取模型」里勾选。
-          if (r.data.warnings?.length) {
-            sonnerToast.warning('部分账号信息未能更新，请查看渠道详情中的提示')
-          } else {
-            sonnerToast.success(`${target.name} 的账号与额度已更新`)
-          }
+        if (r.data.warnings?.length) {
+          sonnerToast.warning('部分账号信息未能更新，请查看渠道详情中的提示')
+        } else {
+          sonnerToast.success(`${target.name} 的账号与额度已更新`)
         }
-        void qc.invalidateQueries({ queryKey: ['zcode-account-cached', target.id] })
-        invalidate()
-      } else if (!silent) {
+        refreshAccountViews(qc, target.id)
+      } else {
         sonnerToast.error(`${target.name} 获取失败:${errMsg(r)}`)
       }
     } finally {
@@ -383,7 +318,7 @@ export function ChannelDetailDialog({ target, cap, management, onClose, onDone, 
         'POST', `/api/providers/${target.id}/zcode/reset-quota`, { reset_type: resetType })
       if (r.ok && r.data.used) {
         sonnerToast.success(`${target.name}:${label}额度已重置`)
-        void refreshInfo()
+        refreshAccountViews(qc, target.id)
       } else if (r.ok) {
         sonnerToast.warning(`${target.name}:上游未确认重置(used=false)`)
       } else {
@@ -447,7 +382,7 @@ export function ChannelDetailDialog({ target, cap, management, onClose, onDone, 
       domestic={domestic} claiming={claiming.has(target.id)} resetBusy={resetBusy}
       onRefresh={() => void refreshInfo()}
       onAuthorize={() => setAuthorizingZcode(true)}
-      onClaim={async () => { if (await onClaim(target.id, target.name)) await refreshInfo(true) }}
+      onClaim={() => void onClaim(target.id, target.name)}
       onReset={(t) => void useReset(t)}
     />
   ) : isMiniMax ? (

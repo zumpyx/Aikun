@@ -1258,7 +1258,7 @@ pub(crate) async fn refresh_account_info(state: &crate::AppState, id: &str) -> b
         axum::http::Method::POST,
     )
     .await
-    .is_ok()
+    .is_ok_and(|Json(info)| info.get("quota").is_some())
 }
 
 async fn account_info(
@@ -1275,6 +1275,7 @@ async fn account_info(
                 .unwrap_or(serde_json::Value::Null),
         ));
     }
+    let _refresh = state.account_refresh.lock(&id).await;
     let l = load_provider(&state, &id).await?;
     if !is_personal(l.enterprise, &l.token) && l.uid.is_empty() {
         return Ok(Json(json!({ "personal": false })));
@@ -1303,9 +1304,11 @@ async fn benefits(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, (axum::http::StatusCode, Json<Value>)> {
     let l = load_provider(&state, &id).await?;
-    Ok(Json(
-        run_benefits(&l.client, &l.token, &l.uid, l.enterprise).await,
-    ))
+    let result = run_benefits(&l.client, &l.token, &l.uid, l.enterprise).await;
+    if result.get("steps").is_some() {
+        state.account_refresh.request(&id);
+    }
+    Ok(Json(result))
 }
 
 async fn tasks(
@@ -1315,6 +1318,9 @@ async fn tasks(
     let l = load_provider(&state, &id).await?;
     let report = report_activity(&l.client, &l.token, &l.uid, l.enterprise).await;
     let claimed = claim_ready_tasks(&l.client, &l.token, &l.uid, l.enterprise).await;
+    if is_personal(l.enterprise, &l.token) {
+        state.account_refresh.request(&id);
+    }
     Ok(Json(json!({ "report": report, "tasks": claimed })))
 }
 
@@ -1345,21 +1351,24 @@ async fn schedule_set(
     activity_schedule::save(&state.store, SETTING_KEY, patch, Schedule::DEFAULT).await
 }
 
-pub fn spawn_scheduler(store: std::sync::Arc<crate::store::AppStore>) {
+pub fn spawn_scheduler(state: &AppState) {
+    let refresh = state.account_refresh.clone();
     activity_schedule::spawn(
-        store,
+        state.store.clone(),
         SETTING_KEY,
         RUNS_KEY,
         Schedule::DEFAULT,
         PLAN,
-        |store, job, jitter| async move {
-            run_scheduled(&store, job, jitter).await;
+        move |store, job, jitter| {
+            let refresh = refresh.clone();
+            async move { run_scheduled(&store, &refresh, job, jitter).await }
         },
     );
 }
 
 async fn run_scheduled(
     store: &std::sync::Arc<crate::store::AppStore>,
+    refresh: &super::capacity_runtime::RefreshRequests,
     job: &str,
     jitter_secs: u64,
 ) {
@@ -1412,6 +1421,9 @@ async fn run_scheduled(
             }
             _ => Value::Null,
         };
+        if matches!(job, "benefits" | "report" | "tasks") {
+            refresh.request(&row.id);
+        }
         tracing::info!("workbuddy {job} ({}): {}", row.id, result);
     }
 }

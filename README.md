@@ -91,7 +91,7 @@ docker compose logs aikun   # 首次启动查看初始管理员密码，登录�
 | `aikun-db` | `postgres` | PostgreSQL 默认 18，支持用 `AIKUN_POSTGRES_TAG` 指定 19 等主版本。数据在 `./aikun-data`，不对宿主机发布 5432 |
 | `aikun-init` | `init` | 首次生成凭据，后续检查数据目录与凭据，正常退出码为 0 |
 
-同机多套实例请分别使用独立目录、不同的 `COMPOSE_PROJECT_NAME` 和 `AIKUN_PORT`。仅本机或同机反向代理访问时，在 `.env` 设置 `AIKUN_BIND_IP=127.0.0.1`。发布附件默认使用对应版本，仓库中的 Compose 默认跟踪 `latest`，均可通过 `AIKUN_TAG=0.13.0` 指定版本。镜像 `ghcr.io/zumpyx/aikun` 支持 linux/amd64 和 linux/arm64，内置 `aikun-migrate`。
+同机多套实例请分别使用独立目录、不同的 `COMPOSE_PROJECT_NAME` 和 `AIKUN_PORT`。仅本机或同机反向代理访问时，在 `.env` 设置 `AIKUN_BIND_IP=127.0.0.1`。发布附件默认使用对应版本，仓库中的 Compose 默认跟踪 `latest`，均可通过 `AIKUN_TAG=0.13.1` 指定版本。镜像 `ghcr.io/zumpyx/aikun` 支持 linux/amd64 和 linux/arm64，内置 `aikun-migrate`。
 
 **备份与恢复**
 
@@ -224,6 +224,8 @@ API Key 的 `expires_at` 建议传带时区的 RFC3339;无时区的输入(如 `2
 ### 自动签到与领取
 
 在「渠道管理 → 自动签到」可以为 MiniMax、WorkBuddy、Qoder 和国内 ZCode 分别设置开关、北京时间和最大抖动。默认每天 10:00 开始，随机延迟 0 到 300 秒。WorkBuddy 和 Qoder 的第二轮领取在起始时间 12 小时后，其他活动时刻见面板。已保存的设置优先，调整后无需重启。
+
+签到、领取或重置额度完成后，后台会优先刷新该渠道。渠道管理、运营总览和详情页会自动读取快照。订阅、DeepSeek 官方 API 和配置了余额查询地址的渠道也会按 `AIKUN_ACCOUNT_INFO_REFRESH_SECS` 错峰更新，默认基础间隔为 300 秒。自定义余额地址应支持使用渠道 API Key 的 GET 请求，返回数字或数字字符串字段 `remaining` 或 `balance`，可选 `total`、`unit` 和 `reset_at`。余额未知时，页面会在有数据时显示本地预算或上游限流余量。
 
 ### 模型组与 MCP
 

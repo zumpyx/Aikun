@@ -1213,7 +1213,7 @@ pub(crate) async fn refresh_account_info(state: &crate::AppState, id: &str) -> b
         axum::http::Method::POST,
     )
     .await
-    .is_ok()
+    .is_ok_and(|Json(info)| info.get("quota").is_some_and(Value::is_object))
 }
 
 async fn account_info(
@@ -1230,6 +1230,7 @@ async fn account_info(
                 .unwrap_or(serde_json::Value::Null),
         ));
     }
+    let _refresh = state.account_refresh.lock(&id).await;
     let (p, token, client) = with_token(&state, &id).await?;
     let mut info = account_snapshot(&client, &token).await;
     // 账号接口回 401(access token 被上游提前吊销,见 `TokenManager::note_rejected`):
@@ -1257,7 +1258,20 @@ async fn claim_handler(
 ) -> Result<Json<Value>, (axum::http::StatusCode, Json<Value>)> {
     let mode = body.get("mode").and_then(|m| m.as_str()).unwrap_or("all");
     let (p, token, client) = with_token(&state, &id).await?;
-    Ok(Json(claim(&client, &p.id, &token, mode).await))
+    let result = claim(&client, &p.id, &token, mode).await;
+    request_after_claim(&state.account_refresh, &p.id, &result);
+    Ok(Json(result))
+}
+
+fn request_after_claim(
+    refresh: &super::capacity_runtime::RefreshRequests,
+    id: &str,
+    result: &Value,
+) {
+    if (result["ok"] == true || result.get("claimed").is_some()) && result.get("skipped").is_none()
+    {
+        refresh.request(id);
+    }
 }
 
 const PLAN: activity_schedule::Plan = &[("claim", 0), ("claim", 43_200), ("keepalive", 46_800)];
@@ -1275,20 +1289,26 @@ async fn schedule_set(
     activity_schedule::save(&state.store, SETTING_KEY, patch, Schedule::DEFAULT).await
 }
 
-pub fn spawn_scheduler(store: std::sync::Arc<crate::store::AppStore>) {
+pub fn spawn_scheduler(state: &AppState) {
+    let refresh = state.account_refresh.clone();
     activity_schedule::spawn(
-        store,
+        state.store.clone(),
         SETTING_KEY,
         "qoder_activity_runs",
         Schedule::DEFAULT,
         PLAN,
-        |store, job, _| async move {
-            run_job(&store, job).await;
+        move |store, job, _| {
+            let refresh = refresh.clone();
+            async move { run_job(&store, &refresh, job).await }
         },
     );
 }
 
-async fn run_job(store: &std::sync::Arc<crate::store::AppStore>, job: &str) {
+async fn run_job(
+    store: &std::sync::Arc<crate::store::AppStore>,
+    refresh: &super::capacity_runtime::RefreshRequests,
+    job: &str,
+) {
     let Ok(rows) = store.channels.active_channels().await else {
         return;
     };
@@ -1313,6 +1333,7 @@ async fn run_job(store: &std::sync::Arc<crate::store::AppStore>, job: &str) {
                 .await;
         } else {
             let result = claim(&client, &row.id, &token, "all").await;
+            request_after_claim(refresh, &row.id, &result);
             tracing::info!("qoder claim ({}): {}", row.id, result);
         }
     }
