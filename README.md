@@ -91,7 +91,7 @@ docker compose logs aikun   # 首次启动查看初始管理员密码，登录�
 | `aikun-db` | `postgres` | PostgreSQL 默认 18，支持用 `AIKUN_POSTGRES_TAG` 指定 19 等主版本。数据在 `./aikun-data`，不对宿主机发布 5432 |
 | `aikun-init` | `init` | 首次生成凭据，后续检查数据目录与凭据，正常退出码为 0 |
 
-同机多套实例请分别使用独立目录、不同的 `COMPOSE_PROJECT_NAME` 和 `AIKUN_PORT`。仅本机或同机反向代理访问时，在 `.env` 设置 `AIKUN_BIND_IP=127.0.0.1`。发布附件默认使用对应版本，仓库中的 Compose 默认跟踪 `latest`，均可通过 `AIKUN_TAG=0.12.1` 指定版本。镜像 `ghcr.io/zumpyx/aikun` 支持 linux/amd64 和 linux/arm64，内置 `aikun-migrate`。
+同机多套实例请分别使用独立目录、不同的 `COMPOSE_PROJECT_NAME` 和 `AIKUN_PORT`。仅本机或同机反向代理访问时，在 `.env` 设置 `AIKUN_BIND_IP=127.0.0.1`。发布附件默认使用对应版本，仓库中的 Compose 默认跟踪 `latest`，均可通过 `AIKUN_TAG=0.13.0` 指定版本。镜像 `ghcr.io/zumpyx/aikun` 支持 linux/amd64 和 linux/arm64，内置 `aikun-migrate`。
 
 **备份与恢复**
 
