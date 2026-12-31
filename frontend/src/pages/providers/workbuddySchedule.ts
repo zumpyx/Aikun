@@ -2,17 +2,11 @@
 // 一个「起始时刻」加抖动,领奖在起始时刻与 12 小时后各一轮,上报活跃 +1 小时,
 // 领成长任务 +2 小时,续期 +13 小时。这里把起始时刻展开成几点干什么,设置行和
 // 详情页共用。
-import { useEffect, useState } from 'react'
-import { api } from '@/lib/api'
+import { useQuery } from '@tanstack/react-query'
+import { readData } from '@/lib/api'
+import { activityScheduleKey, type Schedule } from './ActivitySchedule'
 
-export interface WorkbuddySchedule {
-  enabled: boolean
-  /** 北京时间 */
-  hour: number
-  minute: number
-  /** 到点后的随机抖动秒数 */
-  jitter_secs: number
-}
+type WorkbuddySchedule = Schedule
 
 /** 各任务最近一次自动执行的时刻(unix 秒;没跑过是 null)。 */
 export type WorkbuddyLastRuns = Record<string, number | null> | null | undefined
@@ -23,8 +17,6 @@ export interface WorkbuddyScheduleView extends WorkbuddySchedule {
 }
 
 export const WORKBUDDY_SCHEDULE_PATH = '/api/settings/workbuddy-activities'
-/** 与服务端的上限一致。 */
-export const MAX_JITTER_SECS = 3600
 
 const pad = (n: number) => String(n).padStart(2, '0')
 
@@ -73,16 +65,8 @@ export function workbuddyPlanText(s: WorkbuddySchedule, lastRuns: WorkbuddyLastR
 
 /** 读一次自动领取的排程与上次执行(详情页标出「几点自动领」用;读不到就什么都不标)。 */
 export function useWorkbuddySchedule(): WorkbuddyScheduleView | null {
-  const [view, setView] = useState<WorkbuddyScheduleView | null>(null)
-  useEffect(() => {
-    let alive = true
-    void (async () => {
-      const r = await api<WorkbuddyScheduleView>('GET', WORKBUDDY_SCHEDULE_PATH)
-      if (alive && r.ok) setView(r.data)
-    })()
-    return () => {
-      alive = false
-    }
-  }, [])
-  return view
+  return useQuery({
+    queryKey: activityScheduleKey(WORKBUDDY_SCHEDULE_PATH),
+    queryFn: () => readData<WorkbuddyScheduleView>(WORKBUDDY_SCHEDULE_PATH),
+  }).data ?? null
 }

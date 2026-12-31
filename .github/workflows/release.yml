@@ -106,7 +106,7 @@ jobs:
           sed "s/AIKUN_TAG:-latest/AIKUN_TAG:-${VERSION#v}/" docker-compose.yml > pkg/docker-compose.yml
           cp env.example pkg/
           docker compose -f pkg/docker-compose.yml config --quiet
-          (cd pkg && sha256sum * > SHA256SUMS)
+          (cd pkg && sha256sum -- * > SHA256SUMS)
           awk -v heading="## [${VERSION#v}]" '
             index($0, heading) == 1 { show=1; next }
             /^## / && show { exit }

@@ -1,10 +1,10 @@
 import { useSearchParams } from 'react-router-dom'
 import { useChannels } from './providers/useChannels'
 import { Dialog, DialogContent } from '@/components/ui/dialog'
-import { useEffect, useState } from 'react'
+import { useEffect, useState, type ComponentProps } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { QueryFailure } from '@/lib/pagination'
-import { Plus, Search, SlidersHorizontal, RefreshCw, Ellipsis } from 'lucide-react'
+import { Plus, Search, SlidersHorizontal, RefreshCw, Ellipsis, CalendarClock } from 'lucide-react'
 import { api, errMsg, readData } from '@/lib/api'
 import { Button } from '@/components/ui/button'
 import { sonnerToast } from '@/lib/toast'
@@ -20,14 +20,32 @@ import {
   typeLabel, builtinDefFor, sectionOf, type BuiltinDef,
 } from './providers/registry'
 import { ActivitySchedule } from './providers/ActivitySchedule'
-import { WORKBUDDY_SCHEDULE_PATH, workbuddyPlanText, type WorkbuddyLastRuns } from './providers/workbuddySchedule'
+import { WORKBUDDY_SCHEDULE_PATH, hhmm, workbuddyPlanText, type WorkbuddyLastRuns } from './providers/workbuddySchedule'
 import { balance, schedule, scheduleLabels, type Schedule, matchesStatusFilter, STATUS_FILTER_LABELS, type ChannelStatusFilter, type ChannelCapacity, type ProviderDetail } from './providers/types'
 
 /** 「领取闲时额度」的悬停说明(不占版面)。 */
-const ZCODE_OFFPEAK_NOTE = '周末窗口（周五 23:00–周一 09:00）GLM-5.4 1 亿 tokens；GLM-5.3-Flash 活动已结束。每天 07:10 自动领取官方投放'
+const ZCODE_OFFPEAK_NOTE = '周末窗口（周五 23:00–周一 09:00）GLM-5.4 1 亿 tokens；GLM-5.3-Flash 活动已结束'
+
+const ACTIVITY_SCHEDULES: Record<string, ComponentProps<typeof ActivitySchedule>> = {
+  zcode: { path: '/api/settings/zcode-claim', label: 'ZCode 自动领取', describe: () => '适用于活跃的国内 ZCode 订阅。' },
+  'minimax-code': { path: '/api/settings/minimax-checkin', label: 'MiniMax 自动签到' },
+  workbuddy: {
+    path: WORKBUDDY_SCHEDULE_PATH,
+    label: 'WorkBuddy 自动签到与领奖',
+    describe: (schedule, last) => workbuddyPlanText(schedule, last as WorkbuddyLastRuns),
+  },
+  qoder: {
+    path: '/api/settings/qoder-activities',
+    label: 'Qoder 自动领取',
+    describe: ({ hour, minute }) => {
+      const at = hour * 3600 + minute * 60
+      return `每日领取 ${hhmm(at)} / ${hhmm(at + 12 * 3600)} · 续期 ${hhmm(at + 13 * 3600)}`
+    },
+  },
+}
 
 type Dialog =
-  | { kind: 'picker' | 'settings' | 'tools' | 'model-groups' }
+  | { kind: 'picker' | 'settings' | 'tools' | 'model-groups' | 'activity' }
   | { kind: 'account'; def: BuiltinDef }
   | { kind: 'form'; def: BuiltinDef | null; batch: boolean; editing: ProviderDetail | null }
   | { kind: 'login'; def: BuiltinDef }
@@ -265,9 +283,10 @@ export default function Providers() {
       {['custom','deepseek'].includes(sectionOf(p)) && <Button size="sm" variant="outline" disabled={duplicate.isPending} onClick={() => duplicate.mutate(p.id)}>复制</Button>}
       <div className="ml-auto">{deleteBtn(p)}</div>
     </div>
-    {p.channel_kind === 'minimax-code' && <ActivitySchedule path="/api/settings/minimax-checkin" label="所有 MiniMax 账号自动签到" timed/>}
-    {p.channel_kind === 'workbuddy' && <ActivitySchedule path={WORKBUDDY_SCHEDULE_PATH} label="所有 WorkBuddy 账号自动领取" timed describe={(s,last) => workbuddyPlanText(s,last as WorkbuddyLastRuns)}/>}
-    {p.channel_kind === 'qoder' && <ActivitySchedule path="/api/settings/qoder-activities" label="所有 Qoder 账号自动领取" note="每天 09:00 / 21:00 自动领取积分、兑换码与 Pro 包"/>}
+    {p.channel_kind && ACTIVITY_SCHEDULES[p.channel_kind] &&
+      (p.channel_kind !== 'zcode' || sectionOf(p) === 'zcode-cn') &&
+      <ActivitySchedule key={p.channel_kind} {...ACTIVITY_SCHEDULES[p.channel_kind]} />}
+
   </>
 
   const onPick = (pick: AddPick) => setDialog(
@@ -299,6 +318,7 @@ export default function Providers() {
         <div className="channel-tools flex flex-wrap items-center gap-2">
           <Button variant="outline" aria-label="导入与导出" title="导入与导出" onClick={() => setDialog({kind:'tools'})}><Ellipsis size={16}/></Button>
           <Button variant="outline" onClick={() => setDialog({kind:'settings'})}><SlidersHorizontal size={15}/>调度策略</Button>
+          <Button variant="outline" onClick={() => setDialog({kind:'activity'})}><CalendarClock size={15}/>自动签到</Button>
           <Button variant="outline" title="重新汇总所有渠道的本地用量，更新订阅额度请进入渠道详情" disabled={sync.isPending} onClick={() => sync.mutate()}><RefreshCw size={15} className={sync.isPending ? 'animate-spin' : ''}/>同步用量</Button>
           <Button onClick={() => setDialog({kind:'picker'})}><Plus size={16}/>添加渠道</Button>
         </div>
@@ -368,6 +388,15 @@ export default function Providers() {
         </div>
       </DialogContent></Dialog>}
       {dialog?.kind === 'model-groups' && <ModelGroupsDialog onClose={close} />}
+      {dialog?.kind === 'activity' && (
+        <Dialog open onOpenChange={close}>
+          <DialogContent title="自动签到" description="各计划应用于对应渠道类型。任务在设定时间之后随机延迟，填写 0 可关闭抖动。">
+            <div className="space-y-3">
+              {Object.values(ACTIVITY_SCHEDULES).map(schedule => <ActivitySchedule key={schedule.path} {...schedule} />)}
+            </div>
+          </DialogContent>
+        </Dialog>
+      )}
       {dialog?.kind === 'tools' && <Dialog open onOpenChange={close}><DialogContent title="导入与导出" description="导出文件包含所有渠道的明文凭证，请妥善保管。">
         <div className="flex gap-2"><Button onClick={() => setDialog({kind:'import'})}>导入渠道</Button><Button variant="outline" onClick={() => void doExport()}>导出全部渠道</Button></div>
       </DialogContent></Dialog>}

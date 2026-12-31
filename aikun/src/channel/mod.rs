@@ -7,6 +7,7 @@
 //! 注册表函数在 `aikun_channels::registry`(直接引用,避免与本模块重名)。
 
 pub mod account_info;
+pub(crate) mod activity_schedule;
 pub mod breaker;
 pub mod capacity;
 pub mod capacity_api;

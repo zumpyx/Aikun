@@ -233,7 +233,7 @@ async fn async_main() {
     // zcode 每日自动领取(签到任务;AIKUN_ZCODE_AUTO_CLAIM 可关)
     crate::zcode::scheduler::spawn_auto_claim(store.clone(), admin_service.clone(), &config);
     // MiniMax 每日自动签到(时刻和抖动可在页面改)
-    crate::channel::minimax_code::spawn_auto_checkin(store.clone(), (*config).clone());
+    crate::channel::minimax_code::spawn_auto_checkin(store.clone(), &config);
     crate::channel::workbuddy::spawn_scheduler(store.clone());
     crate::channel::qoder::spawn_scheduler(store.clone());
     let admin_routes =
@@ -256,7 +256,7 @@ async fn async_main() {
         .route("/api/providers/{id}/minimax/checkin", post(minimax_checkin))
         .route(
             "/api/settings/minimax-checkin",
-            get(minimax_schedule_get).post(minimax_schedule_set),
+            get(channel::minimax_code::schedule_get).post(channel::minimax_code::schedule_set),
         )
         .route(
             "/api/settings/routing",
@@ -321,6 +321,10 @@ async fn async_main() {
     // 由上方 auth_routes 承担;管理面(User/Admin tag)同样由生成路由承担。
     // 响应缓存设置 / 渠道容量快照(手写路由,不进 OpenAPI 生成)
     let capacity_routes = Router::new()
+        .route(
+            "/api/settings/zcode-claim",
+            get(zcode::scheduler::schedule_get).post(zcode::scheduler::schedule_set),
+        )
         .route(
             "/api/settings/model-groups",
             get(model_groups::get).put(model_groups::update),
@@ -2992,27 +2996,6 @@ async fn price_policy_set(
         .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     crate::billing::policy::set_cached(body.clone());
     Ok(axum::Json(body))
-}
-
-async fn minimax_schedule_get(
-    axum::extract::State(state): axum::extract::State<AppState>,
-) -> axum::Json<crate::channel::minimax_code::CheckinSchedule> {
-    axum::Json(crate::channel::minimax_code::load_schedule(&state.store, &state.config).await)
-}
-
-async fn minimax_schedule_set(
-    axum::extract::State(state): axum::extract::State<AppState>,
-    axum::Json(mut s): axum::Json<crate::channel::minimax_code::CheckinSchedule>,
-) -> Result<
-    axum::Json<crate::channel::minimax_code::CheckinSchedule>,
-    (axum::http::StatusCode, String),
-> {
-    s.hour = s.hour.min(23);
-    s.minute = s.minute.min(59);
-    crate::channel::minimax_code::save_schedule(&state.store, &s)
-        .await
-        .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    Ok(axum::Json(s))
 }
 
 static MINIMAX_FLOWS: std::sync::LazyLock<

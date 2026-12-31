@@ -3490,9 +3490,9 @@ async fn w7_admin_surface_benefits_models_and_activity_switch() {
         mock.since(mark)
     );
 
-    // 自动活动排程:默认开、北京时间 9:00、抖动 300 秒;可关可开,时刻与抖动可改,
-    // 越界的值收进合法范围。保存是整份覆盖(只传开关时时刻与抖动回到默认)。
-    let default = json!({"enabled": true, "hour": 9, "minute": 0, "jitter_secs": 300});
+    // 自动活动排程:默认开、北京时间 10:00、抖动 300 秒;可关可开,时刻与抖动可改,
+    // 越界的值收进合法范围。只传开关时保留原时刻和抖动。
+    let default = json!({"enabled": true, "hour": 10, "minute": 0, "jitter_secs": 300});
     let got = app.admin_get("/api/settings/workbuddy-activities").await;
     assert_eq!(got["enabled"], true, "默认开:{got}");
     assert_eq!(
@@ -3501,8 +3501,8 @@ async fn w7_admin_surface_benefits_models_and_activity_switch() {
             got["minute"].as_u64(),
             got["jitter_secs"].as_u64()
         ),
-        (Some(9), Some(0), Some(300)),
-        "默认 9:00、抖动 300 秒:{got}"
+        (Some(10), Some(0), Some(300)),
+        "默认 10:00、抖动 300 秒:{got}"
     );
     assert_eq!(
         got["last_runs"]["benefits"],
@@ -3518,7 +3518,7 @@ async fn w7_admin_surface_benefits_models_and_activity_switch() {
     .await;
     assert_eq!(
         saved,
-        json!({"enabled": false, "hour": 9, "minute": 0, "jitter_secs": 300}),
+        json!({"enabled": false, "hour": 10, "minute": 0, "jitter_secs": 300}),
         "{saved}"
     );
     assert_eq!(
@@ -3997,9 +3997,45 @@ async fn q6_account_info_models_and_activity_switch() {
         json!({"enabled": false}),
     )
     .await;
-    assert_eq!(saved, json!({"enabled": false}));
+    assert_eq!(
+        saved,
+        json!({"enabled": false, "hour": 10, "minute": 0, "jitter_secs": 300})
+    );
     assert_eq!(
         app.admin_get("/api/settings/qoder-activities").await["enabled"],
         false
     );
+}
+
+#[tokio::test]
+async fn daily_checkin_schedule_preserves_saved_values_across_restart() {
+    let mut app = TestApp::spawn().await;
+    let jwt = app.admin_token().await;
+    let paths = ["/api/settings/zcode-claim", "/api/settings/minimax-checkin"];
+    for path in paths {
+        let default = app.admin_get(path).await;
+        assert_eq!(
+            default,
+            json!({"enabled": true, "hour": 10, "minute": 0, "jitter_secs": 300})
+        );
+        admin_post(
+            &app,
+            &jwt,
+            path,
+            json!({"enabled": false, "hour": 12, "minute": 20, "jitter_secs": 90}),
+        )
+        .await;
+        let saved = admin_post(&app, &jwt, path, json!({"minute": 25})).await;
+        assert_eq!(
+            saved,
+            json!({"enabled": false, "hour": 12, "minute": 25, "jitter_secs": 90})
+        );
+    }
+    app.restart().await;
+    for path in paths {
+        assert_eq!(
+            app.admin_get(path).await,
+            json!({"enabled": false, "hour": 12, "minute": 25, "jitter_secs": 90})
+        );
+    }
 }

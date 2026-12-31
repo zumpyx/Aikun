@@ -20,6 +20,7 @@
 //! `packages/oauth-core/src/oauth-client.ts` 的 `refreshToken`：换发与设备码授权
 //! 一样要带 `scope` 与 `audience`，且响应里必须有 refresh token。
 
+use super::activity_schedule::{self, Schedule, SchedulePatch, rand_secs};
 use md5::{Digest, Md5};
 use serde_json::Value;
 
@@ -598,92 +599,48 @@ fn base64_decode(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// 自动签到设置。库里有覆盖就用覆盖，否则用启动配置。
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct CheckinSchedule {
-    pub enabled: bool,
-    pub hour: u32,
-    pub minute: u32,
-    /// 到点后的随机抖动秒数。整批先抖一次，每个账号再抖一次。
-    pub jitter_secs: u64,
-}
+const SETTING_KEY: &str = "minimax_checkin";
 
-impl CheckinSchedule {
-    pub fn from_config(c: &crate::config::AppConfig) -> Self {
-        Self {
-            enabled: c.minimax_auto_checkin,
-            hour: c.minimax_checkin_hour.min(23),
-            minute: c.minimax_checkin_minute.min(59),
-            jitter_secs: c.minimax_checkin_jitter_secs,
-        }
+fn schedule_defaults(config: &crate::config::AppConfig) -> Schedule {
+    Schedule {
+        enabled: config.minimax_auto_checkin,
+        hour: config.minimax_checkin_hour,
+        minute: config.minimax_checkin_minute,
+        jitter_secs: config.minimax_checkin_jitter_secs,
     }
 }
 
-const SETTING_KEY: &str = "minimax_checkin";
-
-pub async fn load_schedule(
-    store: &crate::store::AppStore,
-    fallback: &crate::config::AppConfig,
-) -> CheckinSchedule {
-    store
-        .channels
-        .get_setting(SETTING_KEY)
-        .await
-        .ok()
-        .flatten()
-        .and_then(|v| serde_json::from_value(v).ok())
-        .unwrap_or_else(|| CheckinSchedule::from_config(fallback))
+pub(crate) async fn schedule_get(
+    axum::extract::State(state): axum::extract::State<crate::AppState>,
+) -> Result<axum::Json<Schedule>, (axum::http::StatusCode, axum::Json<Value>)> {
+    activity_schedule::get(&state.store, SETTING_KEY, schedule_defaults(&state.config)).await
 }
 
-fn schedule_value(s: &CheckinSchedule) -> Value {
-    serde_json::json!({
-        "enabled": s.enabled,
-        "hour": s.hour,
-        "minute": s.minute,
-        "jitter_secs": s.jitter_secs,
-    })
+pub(crate) async fn schedule_set(
+    axum::extract::State(state): axum::extract::State<crate::AppState>,
+    axum::Json(patch): axum::Json<SchedulePatch>,
+) -> Result<axum::Json<Schedule>, (axum::http::StatusCode, axum::Json<Value>)> {
+    activity_schedule::save(
+        &state.store,
+        SETTING_KEY,
+        patch,
+        schedule_defaults(&state.config),
+    )
+    .await
 }
 
-pub async fn save_schedule(
-    store: &crate::store::AppStore,
-    s: &CheckinSchedule,
-) -> Result<(), String> {
-    store
-        .channels
-        .set_setting(SETTING_KEY, &schedule_value(s))
-        .await
-        .map_err(|e| e.to_string())
-}
-
-/// 每天北京时间 hour:minute 后，随机抖动再签到全部活跃 MiniMax 账号。
 pub fn spawn_auto_checkin(
     store: std::sync::Arc<crate::store::AppStore>,
-    config: crate::config::AppConfig,
+    config: &crate::config::AppConfig,
 ) {
-    tokio::spawn(async move {
-        loop {
-            let sched = load_schedule(&store, &config).await;
-            if !sched.enabled {
-                tokio::time::sleep(std::time::Duration::from_secs(300)).await;
-                continue;
-            }
-            let now = chrono::Utc::now().timestamp();
-            let wait = secs_until(sched.hour, sched.minute, now);
-            tracing::info!(
-                "minimax 自动签到:下次北京时间 {:02}:{:02}，抖动 {}s",
-                sched.hour,
-                sched.minute,
-                sched.jitter_secs
-            );
-            tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
-            let jitter = rand_secs(sched.jitter_secs);
-            if jitter > 0 {
-                tracing::info!("minimax 自动签到:抖动 {jitter}s 后开始");
-                tokio::time::sleep(std::time::Duration::from_secs(jitter)).await;
-            }
-            run_checkins(store.clone(), sched.jitter_secs).await;
-        }
-    });
+    activity_schedule::spawn(
+        store,
+        SETTING_KEY,
+        "minimax_checkin_runs",
+        schedule_defaults(config),
+        &[("checkin", 0)],
+        |store, _, jitter| run_checkins(store, jitter),
+    );
 }
 
 async fn run_checkins(store: std::sync::Arc<crate::store::AppStore>, jitter_secs: u64) {
@@ -704,7 +661,7 @@ async fn run_checkins(store: std::sync::Arc<crate::store::AppStore>, jitter_secs
     }
     tracing::info!("minimax 自动签到开始:{} 个账号", targets.len());
     for p in targets {
-        let gap = rand_secs(jitter_secs.clamp(1, 30));
+        let gap = rand_secs(jitter_secs.min(30));
         tokio::time::sleep(std::time::Duration::from_secs(gap)).await;
         // 行内 api_key 是 refresh token：换成 access token（过期前续期、轮换落库）。
         let mut row = p;
@@ -756,28 +713,6 @@ pub fn region_of_base(base_url: &str) -> Region {
     } else {
         Region::Cn
     }
-}
-
-fn secs_until(hour: u32, minute: u32, now_unix: i64) -> u64 {
-    // 换到北京时间的「当天第几秒」再算差值,对一天取正余。此前直接用 UTC 的当日秒数
-    // 相减、只补一次一天:签到时刻早于 08:00 时差值是负的,补完还是负的,转成 u64 后
-    // 调度器一睡不醒。
-    let target = i64::from(hour) * 3600 + i64::from(minute) * 60;
-    let now = (now_unix + 8 * 3600).rem_euclid(86_400);
-    let delta = (target - now).rem_euclid(86_400);
-    // 正好在点上算到明天:调用方跑完这一轮才会再算下一次
-    if delta == 0 { 86_400 } else { delta as u64 }
-}
-
-fn rand_secs(max: u64) -> u64 {
-    if max == 0 {
-        return 0;
-    }
-    let n = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.subsec_nanos() as u64)
-        .unwrap_or(0);
-    n % (max + 1)
 }
 
 /// MiniMax Code 在线登录：OAuth device code。
@@ -974,23 +909,6 @@ fn b64url(data: &[u8]) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
-
-    /// 到下一时刻的秒数:任何时刻都要落在 (0, 86400]。此前签到时刻早于北京时间 08:00
-    /// 时,当天过了点会算出负数(转成 u64 后近乎无穷大),自动签到每个进程只跑一次。
-    #[test]
-    fn secs_until_wraps_for_early_morning_slots() {
-        // 北京时间 h:m 对应的 unix 当日秒数(与时刻无关的那部分取 0)
-        let at = |h: i64, m: i64| (h * 3600 + m * 60 - 8 * 3600).rem_euclid(86_400);
-        assert_eq!(secs_until(7, 0, at(6, 59)), 60);
-        // 07:03 看当天 07:00:下一次是 23 小时 57 分后
-        assert_eq!(secs_until(7, 0, at(7, 3)), 86_400 - 180);
-        assert_eq!(secs_until(7, 0, at(7, 0)), 86_400);
-        // 默认的 08:00 与 23:30 这些原本就对的情况不变
-        assert_eq!(secs_until(8, 0, at(7, 0)), 3_600);
-        assert_eq!(secs_until(8, 0, at(9, 0)), 86_400 - 3_600);
-        assert_eq!(secs_until(23, 30, at(23, 29)), 60);
-        assert_eq!(secs_until(23, 30, at(23, 31)), 86_400 - 60);
-    }
 
     /// 向量由官方算法在 Node 里算出(encodeURIComponent + 两段 md5 字面量,
     /// 见 public-gateway.ts / matrix-account-client.ts)。

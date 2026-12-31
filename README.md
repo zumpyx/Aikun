@@ -221,6 +221,10 @@ API Key 的 `expires_at` 建议传带时区的 RFC3339;无时区的输入(如 `2
 
 **管理端**：在「运营总览」查看订阅余量、用量与调度状态，在「渠道管理」按状态和类型筛选，进入详情查看额度窗口、模型、账号与渠道专属操作。国际 API Key 预设包括 Z.ai Coding Plan、MiniMax 国际 API 和腾讯云 TokenHub 国际，凭证、计费和可用模型以相应服务为准。模型管理提供健康矩阵和流式、非流式测试。密钥管理可设置限流、每日额度与并发上限。请求日志支持筛选和查看错误详情。
 
+### 自动签到与领取
+
+在「渠道管理 → 自动签到」可以为 MiniMax、WorkBuddy、Qoder 和国内 ZCode 分别设置开关、北京时间和最大抖动。默认每天 10:00 开始，随机延迟 0 到 300 秒。WorkBuddy 和 Qoder 的第二轮领取在起始时间 12 小时后，其他活动时刻见面板。已保存的设置优先，调整后无需重启。
+
 ### 模型组与 MCP
 
 在「渠道管理 → 调度策略 → 管理模型组」中添加 `group/fast`、`group/reasoning` 等组名。每组填写可以互换的已配置模型或别名，按优先顺序排列。客户端在 Chat Completions、Anthropic Messages 或 Responses 请求中将组名作为 `model`。网关选择第一个有可调度渠道的成员，再按该成员执行渠道亲和和重试。计费和用量按实际成员记录。受模型白名单限制的 API Key 需同时允许组名和可用的成员名。
@@ -317,7 +321,7 @@ crates/
 
 ## 发布
 
-推送 `v*` 标签即可触发 GitHub Action,使用 `cargo zigbuild` 交叉编译六个目标、自动创建 Release,并构建多架构 Docker 镜像推送到 GHCR:
+推送 `dev` 和 `main` 运行 CI 检查。推送 `v*` 版本标签触发发布流程，使用 `cargo zigbuild` 交叉编译六个目标、创建 GitHub Release，并将多架构镜像推送到 GHCR，更新版本标签和 `latest`。
 
 ```bash
 git tag v0.1.0

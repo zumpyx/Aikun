@@ -396,6 +396,22 @@ pub trait ChannelStore: Send + Sync {
 
     /// 运行参数写入:按 key **整值覆盖**(不是逐字段合并)。
     async fn set_setting(&self, key: &str, value: &serde_json::Value) -> Result<(), StoreError>;
+
+    /// 仅覆盖 patch 里的字段，兼容只提交部分设置的客户端。
+    async fn merge_setting(
+        &self,
+        key: &str,
+        patch: &serde_json::Value,
+    ) -> Result<serde_json::Value, StoreError>;
+
+    /// 同一个北京时间日期的同一轮活动只由一个实例执行。
+    async fn try_start_activity(
+        &self,
+        key: &str,
+        slot: &str,
+        day: i64,
+        at: i64,
+    ) -> Result<bool, StoreError>;
 }
 
 /// EMA 读侧快照(`provider_metrics` 出参)。
@@ -2329,6 +2345,50 @@ impl ChannelStore for PgChannels {
             .await?;
         Ok(())
     }
+
+    async fn merge_setting(&self, key: &str, patch: &Json) -> Result<Json, StoreError> {
+        let row = self
+            .pool
+            .client()
+            .await?
+            .query_one(
+                "INSERT INTO settings (key, value, updated_at) VALUES ($1, $2, $3)
+             ON CONFLICT (key) DO UPDATE SET
+                 value = settings.value || EXCLUDED.value, updated_at = EXCLUDED.updated_at
+             RETURNING value",
+                &[&key, patch, &Utc::now()],
+            )
+            .await?;
+        Ok(row.try_get(0)?)
+    }
+
+    async fn try_start_activity(
+        &self,
+        key: &str,
+        slot: &str,
+        day: i64,
+        at: i64,
+    ) -> Result<bool, StoreError> {
+        let record = serde_json::json!({(slot): {"day": day, "at": at}});
+        let count = self
+            .pool
+            .client()
+            .await?
+            .execute(
+                "INSERT INTO settings (key, value, updated_at) VALUES ($1, $2, $3)
+             ON CONFLICT (key) DO UPDATE SET
+                 value = settings.value || EXCLUDED.value, updated_at = EXCLUDED.updated_at
+             WHERE COALESCE(
+                 (settings.value -> $4::text ->> 'day')::bigint,
+                 CASE WHEN jsonb_typeof(settings.value -> $4::text) = 'number'
+                   THEN ((settings.value ->> $4::text)::bigint + 28800) / 86400 END,
+                 -1
+             ) < $5",
+                &[&key, &record, &Utc::now(), &slot, &day],
+            )
+            .await?;
+        Ok(count == 1)
+    }
 }
 
 #[cfg(test)]
@@ -4224,6 +4284,39 @@ mod tests {
                 .model_mapping,
             "{}",
             "被拒的 PATCH 不落库"
+        );
+    }
+    #[tokio::test]
+    async fn activity_claim_is_persisted_per_slot_and_day() {
+        let (_db, store) = fixture().await;
+        let day = 21_000;
+        let at = day * 86_400 - 28_800 + 36_000;
+        let key = "activity_runs";
+        store
+            .set_setting(key, &json!({"claim@0": at}))
+            .await
+            .unwrap();
+        // 上一版 WorkBuddy 保存的纯时间戳同样阻止同日重复跑。
+        assert!(
+            !store
+                .try_start_activity(key, "claim@0", day, at + 60)
+                .await
+                .unwrap()
+        );
+        let (first, second) = tokio::join!(
+            store.try_start_activity(key, "claim@43200", day, at + 43_200),
+            store.try_start_activity(key, "claim@43200", day, at + 43_200),
+        );
+        assert_ne!(first.unwrap(), second.unwrap());
+        assert!(
+            store
+                .try_start_activity(key, "claim@0", day + 1, at + 86_400)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            store.get_setting(key).await.unwrap().unwrap()["claim@43200"]["at"],
+            at + 43_200
         );
     }
 }

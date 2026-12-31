@@ -3,6 +3,7 @@
 //! 只连 `qoder.com.cn`。活动只对已经是 CLAIMABLE 的项发领取，不代做桌面任务。
 //! 国际站和 VPC 域名不在这里。
 
+use super::activity_schedule::{self, Schedule, SchedulePatch};
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -1259,84 +1260,32 @@ async fn claim_handler(
     Ok(Json(claim(&client, &p.id, &token, mode).await))
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
-pub struct ActivitySchedule {
-    pub enabled: bool,
-}
+const PLAN: activity_schedule::Plan = &[("claim", 0), ("claim", 43_200), ("keepalive", 46_800)];
 
-async fn schedule_get(State(state): State<AppState>) -> Json<ActivitySchedule> {
-    Json(load_enabled(&state).await)
+async fn schedule_get(
+    State(state): State<AppState>,
+) -> Result<Json<Schedule>, (axum::http::StatusCode, Json<Value>)> {
+    activity_schedule::get(&state.store, SETTING_KEY, Schedule::DEFAULT).await
 }
 
 async fn schedule_set(
     State(state): State<AppState>,
-    Json(s): Json<ActivitySchedule>,
-) -> Result<Json<ActivitySchedule>, (axum::http::StatusCode, Json<Value>)> {
-    state
-        .store
-        .channels
-        .set_setting(SETTING_KEY, &serde_json::json!({ "enabled": s.enabled }))
-        .await
-        .map_err(|e| {
-            tracing::error!("qoder 活动计划保存失败: {e}");
-            problem(
-                axum::http::StatusCode::BAD_GATEWAY,
-                "qoder_schedule",
-                "保存失败",
-            )
-        })?;
-    Ok(Json(s))
-}
-
-/// 活动计划的开关:没存过 = 开;读失败也按开处理。
-async fn load_enabled(state: &AppState) -> ActivitySchedule {
-    ActivitySchedule {
-        enabled: load_flag(&state.store).await,
-    }
+    Json(patch): Json<SchedulePatch>,
+) -> Result<Json<Schedule>, (axum::http::StatusCode, Json<Value>)> {
+    activity_schedule::save(&state.store, SETTING_KEY, patch, Schedule::DEFAULT).await
 }
 
 pub fn spawn_scheduler(store: std::sync::Arc<crate::store::AppStore>) {
-    tokio::spawn(async move {
-        let mut fired: HashMap<String, String> = HashMap::new();
-        loop {
-            tokio::time::sleep(Duration::from_secs(20)).await;
-            let enabled = load_flag(&store).await;
-            if !enabled {
-                continue;
-            }
-            let secs = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or(0)
-                + 8 * 3600;
-            let date = secs.div_euclid(86_400).to_string();
-            let sod = secs.rem_euclid(86_400);
-            let hour = (sod / 3600) as u32;
-            let minute = ((sod % 3600) / 60) as u32;
-            let job = match (hour, minute) {
-                (9, 0) | (21, 0) => Some("claim"),
-                (22, 0) => Some("keepalive"),
-                _ => None,
-            };
-            let Some(job) = job else { continue };
-            if fired.get(job) == Some(&date) {
-                continue;
-            }
-            fired.insert(job.to_string(), date);
+    activity_schedule::spawn(
+        store,
+        SETTING_KEY,
+        "qoder_activity_runs",
+        Schedule::DEFAULT,
+        PLAN,
+        |store, job, _| async move {
             run_job(&store, job).await;
-        }
-    });
-}
-
-async fn load_flag(store: &crate::store::AppStore) -> bool {
-    store
-        .channels
-        .get_setting(SETTING_KEY)
-        .await
-        .ok()
-        .flatten()
-        .and_then(|v| v.get("enabled").and_then(Value::as_bool))
-        .unwrap_or(true)
+        },
+    );
 }
 
 async fn run_job(store: &std::sync::Arc<crate::store::AppStore>, job: &str) {
